@@ -186,6 +186,12 @@ config REALVIEW
     select DS1338 # I2C RTC+NVRAM
     select USB_OHCI_SYSBUS
 
+config NIKON_Z63
+    bool
+    default y
+    depends on TCG && AARCH64
+    select ARM_GIC
+
 config SBSA_REF
     bool
     default y

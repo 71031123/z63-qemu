@@ -10,3 +10,6 @@ include ../arm-softmmu/default.mak
 # CONFIG_SBSA_REF=n
 # CONFIG_NPCM8XX=n
 CONFIG_VMAPPLE=n
+
+# Nikon Z 6III RTOS research machine
+CONFIG_NIKON_Z63=y

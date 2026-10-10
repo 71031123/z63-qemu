@@ -92,10 +92,34 @@ Exit: the RTOS gets past `sub_402B0300` and new application code executes.
 >   the only thing that boots Linux today. Finding the real trigger is the
 >   next structural piece: it is probably the IPC bridge, and
 >   `nikon-ipc-bridge` has both ends of that path already.
+> * **The IPC hand-off was ordered wrong, and that is fixed.** LaMainApp
+>   attaches to the share_mem directory the RTOS builds -- `sub_405B08`
+>   does `memcmp(page + 8, "MASTER", 7)` and returns NULL on mismatch, at
+>   which point `CIpcPorting_Initialize` prints `...[105], error.` and the
+>   IPC layer is dead for that run. Linux reaches userspace in ~3 s; the
+>   emulated RTOS needs far longer; the stand-in started Linux at machine
+>   reset, so Linux always lost a race the body never has. Proved by
+>   killing LaMainApp and re-running it once the RTOS was up: the error
+>   disappears. `-machine li-wait-ipc` (on by default) now holds CPU3 until
+>   that header appears. **This is not the display's gate** -- see below --
+>   but it was wrong on its own terms.
 > * **The display still has no frame.** The scanout refuses with `output
 >   size is 0x0 (mode 0, from +0x132c/+0x1328)` -- unchanged. The crank has
 >   not yet reached whatever writes it. That is Phase 3 and it is now the
 >   top of the list.
+>
+>   **Menu drawing is the RTOS's job, not LaMainApp's** (corrected by the
+>   project owner). So the display path does not run through the Linux
+>   application at all, and the IPC fix above, while real, does not open
+>   it. What is known: `sub_402B20EC` writes the output size at +0x132c /
+>   +0x1328 and **never runs**; its call chain tops out after four
+>   functions in handlers that are only reached indirectly; the display
+>   subsystem's own event loop (`sub_402BCEB8`, a three-way dispatch) *is*
+>   alive and has taken all three of its branches; and the subsystem was
+>   still entering blocks it had never entered before at 99.7% of the way
+>   through a 60 s run. So it is progressing, not deadlocked -- it has not
+>   yet been given the event that sets a mode. The open question is which
+>   RTOS task sends it and what that task is waiting for.
 
 
 Repeat until the GUI task runs: locate the block, identify what it waits for,

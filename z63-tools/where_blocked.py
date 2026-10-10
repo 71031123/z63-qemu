@@ -68,7 +68,16 @@ def func_of(port, addr):
 
 
 def run(qemu, eg, seconds, log):
-    cmd = [qemu, '-machine', 'nikon-z63,rom-page-stub=on', '-cpu', 'cortex-a53',
+    # The loader and the LI payload change the answer completely, so honour
+    # the same environment smoke.sh uses rather than measuring a machine
+    # nobody runs.
+    opt = 'nikon-z63'
+    ld = os.environ.get('LOADER')
+    opt += (',loader=' + ld) if ld and os.path.exists(ld) else ',rom-page-stub=on'
+    li = os.environ.get('LI')
+    if li and os.path.exists(li):
+        opt += ',li-image=' + li + ',cpu3-entry=0xa07800000'
+    cmd = [qemu, '-machine', opt, '-cpu', 'cortex-a53',
            '-smp', '4', '-bios', eg, '-serial', 'null', '-monitor', 'none',
            '-display', 'none', '-d', 'exec', '-D', log]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,

@@ -34,7 +34,11 @@
 set -e
 cd "$(dirname "$0")/.."
 DIR=${1:?usage: smoke.sh <dir holding eg2010_0200i1.bi and li2010_0200i1.bi> [seconds]}
-WAIT=${2:-180}
+# The Linux check needs much longer than it used to: CPU3 is no longer
+# handed over at reset but when the RTOS publishes share_mem's directory,
+# which an emulated RTOS takes minutes to reach. That wait is the point --
+# see the note by Z63_SHARE_MEM_BASE -- so the budget has to cover it.
+WAIT=${2:-420}
 EG="$DIR/eg2010_0200i1.bi"
 LI="$DIR/li2010_0200i1.bi"
 if [ -n "${LOADER:-}" ] && [ -f "$LOADER" ]; then

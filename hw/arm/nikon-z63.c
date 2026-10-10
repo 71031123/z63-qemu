@@ -346,6 +346,38 @@ static const Z63ImagePlacement z63_image_in_dram[] = {
 #define Z63_LI_INITRD_ADDR  0x0A09000000ULL  /* above the device tree */
 #define Z63_LI_BLOCK_SHIFT  11               /* container blocks are 0x800 */
 
+/*
+ * share_mem, and why the Linux hand-off waits for it.
+ *
+ * The RTOS and the camera application talk through a reserved DRAM window
+ * the device tree calls `share_mem`. The RTOS builds a named-object
+ * directory at its base, and the application attaches to it by checking
+ * for the header: `sub_405B08` in LaMainApp does
+ * `memcmp(page + 8, "MASTER", 7)` and returns NULL on mismatch, at which
+ * point `CIpcPorting_Initialize` prints `...[105], error.` and the whole
+ * IPC layer is dead for that run. No IPC means no display mode set, no
+ * menus, nothing.
+ *
+ * On the body the RTOS boots first and has published the directory long
+ * before Linux userspace exists. Here the stand-in used to start Linux at
+ * machine reset, so Linux -- which reaches userspace in about 3 seconds --
+ * always lost the race against an emulated RTOS that needs tens of
+ * seconds. Measured: the error appears at 3.1 s, and killing LaMainApp and
+ * re-running it after the RTOS is up makes the error disappear entirely.
+ *
+ * So the hand-off now waits for the firmware's own signal: the appearance
+ * of that header. This is still a stand-in for whatever the body really
+ * does, but it is ordered by the firmware's progress instead of by machine
+ * reset, which is the part that was wrong.
+ *
+ * The address is the device tree's: /reserved-memory/share_mem, which the
+ * li container carries and which a running body confirms at
+ * 0xA14C00000. -machine li-wait-ipc=off restores the old immediate
+ * hand-off.
+ */
+#define Z63_SHARE_MEM_BASE  0x0A14C00000ULL
+#define Z63_SHARE_MEM_POLL_NS  (10 * 1000 * 1000)   /* 10 ms */
+
 /* The EL3 boot code dereferences a per-CPU pointer table at this address
  * (ldr x9, [0x40164000 + cpu*8]) to find each redistributor's TYPER, then
  * zeroes word 0 there to clear ProcessorSleep. The boot ROM patches the table
@@ -671,6 +703,8 @@ typedef struct NikonZ63State {
     char *snor_user_file;        /* display complex, 0x1548C000 */
     char *loader_file;           /* 0x40000000-0x40160000, the loader */
     bool image_in_dram;          /* place the image where the loader would */
+    bool li_wait_ipc;            /* hand Linux over once share_mem is built */
+    QEMUTimer *li_wait_timer;
     Z63Hdmi hdmi;              /* HDMI transmitter, 0x15496000 */
     Z63Usb usb;                /* DWC3 USB device, 0x17880000 */
 
@@ -3128,9 +3162,18 @@ static void z63_gic_release_ppis_to_nonsecure(unsigned cpu)
                  "non-secure core its own interrupts", cpu);
 }
 
-static void z63_cpu3_handoff(NikonZ63State *s, int num_cpu)
+/*
+ * The hand-off touches another vCPU's register state, so it has to run in
+ * that vCPU's own context. At machine reset that was free -- nothing was
+ * executing. Now that it can fire from a timer while the RTOS is running
+ * (see z63_li_wait_tick) it must go through async_run_on_cpu, exactly as
+ * the mailbox release path does. Writing env.pc from the timer thread
+ * instead produced a core fetching from 0x200: the state landed while the
+ * vCPU was elsewhere and was partly overwritten.
+ */
+static void z63_cpu3_handoff_on_cpu(CPUState *cs, run_on_cpu_data data)
 {
-    CPUState *cs = CPU(s->cpu[3]);
+    NikonZ63State *s = data.host_ptr;
     ARMCPU *cpu = ARM_CPU(cs);
 
     error_report("Z63_LI_BOOT: handing CPU3 to the LI payload at 0x%"
@@ -3157,6 +3200,12 @@ static void z63_cpu3_handoff(NikonZ63State *s, int num_cpu)
     cpu->power_state = PSCI_ON;
     cs->halted = false;
     s->release_status |= 1U << 3;
+}
+
+static void z63_cpu3_handoff(NikonZ63State *s, int num_cpu)
+{
+    async_run_on_cpu(CPU(s->cpu[3]), z63_cpu3_handoff_on_cpu,
+                     RUN_ON_CPU_HOST_PTR(s));
     (void)num_cpu;
 }
 
@@ -3188,14 +3237,59 @@ static const MemoryRegionOps z63_image_window_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+/*
+ * Wait for the RTOS to publish the share_mem directory, then hand CPU3 to
+ * Linux. See the note by Z63_SHARE_MEM_BASE for why this is not done at
+ * reset any more. Polling is the whole mechanism: it reads eight bytes of
+ * guest DRAM every 10 ms of virtual time and changes nothing until the
+ * firmware has written them.
+ */
+static void z63_li_wait_tick(void *opaque)
+{
+    NikonZ63State *s = opaque;
+    MachineState *machine = MACHINE(s);
+    uint8_t hdr[8] = { 0 };
+
+    cpu_physical_memory_read(Z63_SHARE_MEM_BASE + 8, hdr, sizeof(hdr));
+    if (memcmp(hdr, "MASTER", 7) != 0) {
+        timer_mod(s->li_wait_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  Z63_SHARE_MEM_POLL_NS);
+        return;
+    }
+    error_report("Z63_LI_BOOT: the RTOS has published share_mem's directory "
+                 "at 0x%09" PRIx64 " (\"MASTER\" header present) -- handing "
+                 "CPU3 to Linux now. Waiting for this is what keeps "
+                 "LaMainApp's CIpcPorting_Initialize from failing; see the "
+                 "note by Z63_SHARE_MEM_BASE.",
+                 (uint64_t)Z63_SHARE_MEM_BASE);
+    z63_cpu3_handoff(s, machine->smp.cpus);
+}
+
 static void z63_machine_reset(MachineState *machine, ResetType type)
 {
     NikonZ63State *s = NIKON_Z63(machine);
 
     qemu_devices_reset(type);
-    if (s->li_ready && s->cpu3_entry != 0 && machine->smp.cpus > 3) {
-        z63_cpu3_handoff(s, machine->smp.cpus);
+    if (!(s->li_ready && s->cpu3_entry != 0 && machine->smp.cpus > 3)) {
+        return;
     }
+    if (!s->li_wait_ipc) {
+        z63_cpu3_handoff(s, machine->smp.cpus);
+        return;
+    }
+    if (!s->li_wait_timer) {
+        s->li_wait_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                        z63_li_wait_tick, s);
+    }
+    error_report("Z63_LI_BOOT: holding CPU3 until the RTOS publishes "
+                 "share_mem's directory at 0x%09" PRIx64 ". Linux reaches "
+                 "userspace in about 3 s and the emulated RTOS needs far "
+                 "longer, so starting it at reset loses a race the body "
+                 "never has. -machine li-wait-ipc=off starts it at once.",
+                 (uint64_t)Z63_SHARE_MEM_BASE);
+    timer_mod(s->li_wait_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + Z63_SHARE_MEM_POLL_NS);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3769,6 +3863,7 @@ static void z63_machine_instance_init(Object *obj)
 
     s->soc_revision = Z63_SOC_REVISION_DEFAULT;
     s->image_in_dram = true;   /* what the loader does on the body */
+    s->li_wait_ipc = true;     /* the RTOS boots first on the body */
     s->soc_chip_id = Z63_SOC_CHIP_ID_DEFAULT;
 }
 
@@ -3879,6 +3974,20 @@ static void z63_prop_set_snor_user(Object *obj, const char *value,
 
     g_free(s->snor_user_file);
     s->snor_user_file = g_strdup(value);
+}
+
+static bool z63_prop_get_li_wait_ipc(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return s->li_wait_ipc;
+}
+
+static void z63_prop_set_li_wait_ipc(Object *obj, bool value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    s->li_wait_ipc = value;
 }
 
 static bool z63_prop_get_image_in_dram(Object *obj, Error **errp)
@@ -4010,6 +4119,16 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "z63-tools/snor_user_extract.py instead takes the real content out "
         "of a full NOR dump, which is per-unit data from a particular body. "
         "This board cannot tell the two apart; the tools record which.");
+    object_class_property_add_bool(oc, "li-wait-ipc",
+                                   z63_prop_get_li_wait_ipc,
+                                   z63_prop_set_li_wait_ipc);
+    object_class_property_set_description(oc, "li-wait-ipc",
+        "Hold CPU3 until the RTOS has published the share_mem directory "
+        "(the \"MASTER\" header at its base), instead of starting Linux at "
+        "machine reset. The camera application attaches to that directory "
+        "and gives up for good if it is not there yet, which is what a "
+        "3-second Linux boot racing a much slower emulated RTOS always "
+        "produced. On by default; off restores the immediate hand-off.");
     object_class_property_add_bool(oc, "image-in-dram",
                                    z63_prop_get_image_in_dram,
                                    z63_prop_set_image_in_dram);

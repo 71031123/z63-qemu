@@ -28,6 +28,7 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "ui/console.h"
 #include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "system/reset.h"
@@ -102,6 +103,21 @@
 #define Z63_UART_IRQ_SPI    173  /* RX */
 #define Z63_UART_TX_IRQ_SPI 176  /* TX */
 #define Z63_UART_PORT_SIZE  0x10 /* UART_PORT_SIZE in the official driver */
+/*
+ * Three ports, 0x10 apart. The count is the firmware's own: its interrupt
+ * name table at rodata 0x41847000 holds UART_0_RX, UART_1_RX, UART_2_RX at
+ * SPI 173-175 and UART_0_TX, UART_1_TX, UART_2_TX at 176-178, and nothing
+ * for a fourth. The region table gives the band 0x0f000000-0x0f200000.
+ *
+ * This model used to assert "UART_NR is 1: there is exactly one port, and
+ * the firmware's uart_init only ever touches it". The machine falsified it:
+ * sub_40C1A604 takes a second port's base out of a descriptor and brings it
+ * up -- read-modify-write of the 16-bit UA_FIFO_CONTROL at +0x0c, then
+ * UA_CONTROL bit 7, then UA_MODE bit 0 -- which stopped on 0x0f00001c, port
+ * 1's +0x0c. The old claim came from the Linux driver's UART_NR, which says
+ * how many ports Linux uses, not how many the SoC has.
+ */
+#define Z63_UART_PORTS      3
 #define Z63_UART_RX_FIFO    128  /* the driver's declared fifosize */
 
 /* Boot mailbox: the RTOS writes a 0x0400a151 block here describing each
@@ -223,6 +239,54 @@
  * (three times), so the module is linked for that base and self-references
  * depend on it. */
 #define Z63_IMAGE_LOAD_BASE  0x40160000ULL
+
+/*
+ * Where the loader leaves the image in DRAM.
+ *
+ * The firmware's *initial* translation tables do not map all of its text
+ * flat. Three windows of it are mapped into DRAM off a base 0xa15c00000,
+ * and the tables say so before any firmware code installs them: walking
+ * TTBR0_EL1 (0xa04f08000, TCR 0x280193519 -- 4 KiB granule, T0SZ 25) on a
+ * running machine gives, inside 0x40000000-0x451f8fff,
+ *
+ *     0x40000000-0x40167fff   identity
+ *     0x40168000-0x40194fff   -> PA 0xa17200000      0x2d000
+ *     0x40195000-0x40bfffff   identity
+ *     0x40c00000-0x417fffff   -> PA 0xa16600000     0xc00000
+ *     0x41800000-0x451f8fff   identity
+ *
+ * `sub_41189490`, which installs exactly these three windows, and
+ * `sub_411893F8`, which bulk-copies 0x182b000 bytes from VA 0x40200000 into
+ * the base, are never executed on the way to this state -- so the mapping
+ * is the starting condition and the image is *expected to already be in
+ * DRAM*. That is the loader's doing: its strings include "Program Load to
+ * 0x" next to the serial-NOR and card read paths.
+ *
+ * The content rule is not guessed. The firmware re-copies the first window
+ * itself -- `sub_411896D8` calls memcpy(0xa17200000, 0x40168000, 0x2d000)
+ * at 0x4163aa38 -- and a dump of that DRAM afterwards is 45/45 pages
+ * byte-identical to the image at the same VA. So each window holds the
+ * image's own bytes for its VA, and that is what this places.
+ *
+ * Declared choice: that the real loader wrote these three windows and
+ * nothing else of the image into DRAM. What is unmeasured is whether it
+ * also placed the rest (the identity-mapped span needs no copy, so the
+ * machine cannot tell) and what it left in the 0xa15c00000+0xa00000 gap
+ * below the second window. Turn this off with -machine image-in-dram=off
+ * to get the previous behaviour, in which those windows read as zeros and
+ * every branch into them fetches 0x00000000.
+ */
+typedef struct Z63ImagePlacement {
+    uint64_t va;        /* the image VA the window covers */
+    uint64_t len;
+    uint64_t pa;        /* where the firmware's tables expect to find it */
+} Z63ImagePlacement;
+
+static const Z63ImagePlacement z63_image_in_dram[] = {
+    { 0x40200000ULL, 0x00a00000ULL, 0xa15c00000ULL },
+    { 0x40c00000ULL, 0x00c00000ULL, 0xa16600000ULL },
+    { 0x40168000ULL, 0x0002d000ULL, 0xa17200000ULL },
+};
 #define Z63_IMAGE_ENTRY      Z63_IMAGE_LOAD_BASE
 #define Z63_BOOT_HEADER      Z63_IMAGE_WINDOW_BASE
 
@@ -240,6 +304,29 @@
  * 0x800000000 pair is a second, 8 GiB-spaced view of the same memory; no
  * access through it has been observed, so it is deliberately NOT mapped --
  * reaching it should stop and say so rather than quietly alias. */
+/*
+ * DSP local memory, 0x1b000000-0x1b800000.
+ *
+ * The crank stopped on sequential writes 0x1b200000, +4, +8 ... all from
+ * pc 0x04163aa38, which is the image's memcpy -- the firmware is copying a
+ * block in, which is what loading a DSP looks like. The driver cluster
+ * 0x40c2dee0-0x40c2e340 names 0x1b000000 and 0x1b200000 as bases but an
+ * offset scan finds only +0x000 at either, while the third base it names,
+ * 0x1b800000, has a real eleven-register file (nikon-z63-dsp1b80.h). A base
+ * with no register offsets that memcpy writes through is memory.
+ *
+ * Declared choice: the extent. 0x1b000000 is where the firmware's own
+ * region table starts DSP, and 0x1b800000 is the next base this driver
+ * names, so that is the span used here. Nothing measures the real size, and
+ * nothing here knows whether this is one memory or two (the two bases are
+ * 2 MiB apart). The cost of the choice is specific: .data also holds
+ * 0x1b110000 and 0x1b1b0000, which fall inside this span -- if those are
+ * registers rather than memory, this RAM hides them instead of stopping,
+ * so they are the first thing to suspect if the DSP misbehaves.
+ */
+#define Z63_DSPMEM_BASE     0x1B000000ULL
+#define Z63_DSPMEM_SIZE     0x00800000
+
 #define Z63_DRAM_BASE       0xA00000000ULL
 #define Z63_DRAM_SIZE       (1024 * MiB)
 
@@ -328,11 +415,6 @@
 #define Z63_SPI_STRIDE      0x100
 #define Z63_SPI_INST        12
 
-/* Unnamed auxiliary pair at 0x0c86e000 / 0x0c86f000. */
-#define Z63_AUX_BASE        0x0C86E000ULL
-#define Z63_AUX_STRIDE      0x1000
-#define Z63_AUX_INST        2
-#define Z63_AUX_WORDS       3 /* +0x00, +0x04, +0x10 */
 
 /* Three flat register windows in 0x0e000000..0x0e210000. Each is sized to
  * the span the firmware's own bases bound: E0 by the six bases 0x0e000000 +
@@ -424,6 +506,32 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 
 #define Z63_ROM_SIZE        Z63_IMAGE_WINDOW_SIZE
 
+#include "hw/arm/nikon-z63-spi.h"
+#include "hw/arm/nikon-z63-regwindow.h"
+#include "hw/arm/nikon-z63-storage.h"
+#include "hw/arm/nikon-z63-display.h"
+#include "hw/arm/nikon-z63-scanout.h"
+#include "hw/arm/nikon-z63-hdmi.h"
+#include "hw/arm/nikon-z63-usb.h"
+#include "hw/arm/nikon-z63-sensorif.h"
+#include "hw/arm/nikon-z63-isp-apb.h"
+#include "hw/arm/nikon-z63-spibus.h"
+#include "hw/arm/nikon-z63-aux.h"
+#include "hw/arm/nikon-z63-vpipe-ctl.h"
+#include "hw/arm/nikon-z63-blkfam.h"
+#include "hw/arm/nikon-z63-ispband.h"
+#include "hw/arm/nikon-z63-blk1524.h"
+#include "hw/arm/nikon-z63-dev1cf.h"
+#include "hw/arm/nikon-z63-codec.h"
+#include "hw/arm/nikon-z63-dev1cc.h"
+#include "hw/arm/nikon-z63-xdmac.h"
+#include "hw/arm/nikon-z63-exs1780.h"
+#include "hw/arm/nikon-z63-exs1784.h"
+#include "hw/arm/nikon-z63-blk15d8.h"
+#include "hw/arm/nikon-z63-dsp1c80.h"
+#include "hw/arm/nikon-z63-dsp1b80.h"
+#include "hw/arm/nikon-z63-spibus.h"
+
 typedef struct NikonZ63State NikonZ63State;
 
 typedef struct Z63DmaBank {
@@ -435,6 +543,7 @@ typedef struct NikonZ63State {
     MachineState parent;
 
     MemoryRegion dram;
+    MemoryRegion dspmem;
     MemoryRegion rom;
     MemoryRegion mailbox;
     MemoryRegion boot_header_ram;
@@ -444,12 +553,15 @@ typedef struct NikonZ63State {
     MemoryRegion rom_page;
     bool rom_page_stub;
 
+    bool uart_drop_reported[Z63_UART_PORTS];
+
     DeviceState *gic;
     CharFrontend serial;
     MemoryRegion uart_region;
-    qemu_irq uart_irq;      /* SPI 173: the port's RX interrupt */
-    qemu_irq uart_tx_irq;   /* SPI 176: the port's TX interrupt */
-    uint8_t uart_reg[Z63_UART_PORT_SIZE];
+    /* Per port: RX at SPI 173 + n, TX at 176 + n, from the name table. */
+    qemu_irq uart_irq[Z63_UART_PORTS];
+    qemu_irq uart_tx_irq[Z63_UART_PORTS];
+    uint8_t uart_reg[Z63_UART_PORTS][Z63_UART_PORT_SIZE];
     uint8_t uart_rx[Z63_UART_RX_FIFO];
     unsigned uart_rx_head, uart_rx_count;
 
@@ -468,6 +580,9 @@ typedef struct NikonZ63State {
 
     MemoryRegion dma_region[Z63_DMA_BANKS];
     Z63DmaBank dma_bank[Z63_DMA_BANKS];
+    qemu_irq dma_irq[Z63_DMA_CHANNELS];
+    bool dma_irq_unwired_reported;
+    qemu_irq seq_irq;       /* SPI 192 PMU: clock-sequencer completion */
     uint32_t dma_regs[Z63_DMA_CHANNELS][0x48 / 4];
 
     MemoryRegion int_latch;
@@ -485,6 +600,9 @@ typedef struct NikonZ63State {
 
     MemoryRegion gpio_top;
     uint16_t gpio_config[Z63_GPIO_BANKS][Z63_GPIO_WORDS];
+    unsigned gpio_poll_count[0x100];
+    uint32_t gpio_input_level;
+    bool gpio_input_level_set;
 
     MemoryRegion top;
     uint32_t top_words[Z63_TOP_SIZE / 4];
@@ -497,17 +615,30 @@ typedef struct NikonZ63State {
 
     MemoryRegion seq;
     uint32_t seq_words[Z63_SEQ_SIZE / 4];
+    Z63RegWindow sensorif;
+    Z63RegWindow isp_apb_1a0;
     bool seq_done;
 
     MemoryRegion id;
     MemoryRegion cfg7;
     uint32_t cfg7_words[Z63_CFG7_SIZE / 4];
 
-    MemoryRegion spi;
-    uint32_t spi_cfg[Z63_SPI_INST][3]; /* +0x48/+0x58/+0x60 of each window */
+    Z63RegWindow spibus;
 
-    MemoryRegion aux;
-    uint32_t aux_words[Z63_AUX_INST][Z63_AUX_WORDS];
+    Z63RegWindow aux;
+    Z63RegWindow vpipe_ctl;
+    Z63RegWindow exs1780;
+    Z63RegWindow exs1784;
+    Z63RegWindow blk15d8;
+    Z63RegWindow dsp1c80[ARRAY_SIZE(z63_dsp1c80)];
+    Z63RegWindow dsp1b80;
+    Z63RegWindow blkfam;
+    Z63RegWindow ispband[ARRAY_SIZE(z63_ispband)];
+    Z63RegWindow blk1524;
+    Z63RegWindow dev1cf;
+    Z63RegWindow codec;
+    Z63RegWindow dev1cc[ARRAY_SIZE(z63_dev1cc)];
+    Z63XdmacCtrl xdmac[Z63_XDMAC_CTRLS];
 
     Z63Win emio[3];
     uint32_t emio_e0_words[Z63_EMIO_E0_SIZE / 4];
@@ -527,6 +658,21 @@ typedef struct NikonZ63State {
 
     MemoryRegion upk_region;
     uint32_t upk[Z63_UPK_SIZE / 4];
+
+    Z63StorageState storage;   /* SD host band, 0x17820000 */
+    Z63Display display;
+    Z63Scanout scanout;
+    MemoryRegion work_sram;
+    MemoryRegion buffer_ext;
+    MemoryRegion snor_user;
+    hwaddr snor_report[24];
+    unsigned snor_reported;
+    uint8_t *snor_data;
+    char *snor_user_file;        /* display complex, 0x1548C000 */
+    char *loader_file;           /* 0x40000000-0x40160000, the loader */
+    bool image_in_dram;          /* place the image where the loader would */
+    Z63Hdmi hdmi;              /* HDMI transmitter, 0x15496000 */
+    Z63Usb usb;                /* DWC3 USB device, 0x17880000 */
 
     uint8_t soc_revision; /* virtual; exposed as a machine property */
     uint8_t soc_chip_id;  /* virtual; exposed as a machine property */
@@ -563,6 +709,55 @@ static const uint8_t z63_boot_header[0x40] = {
 
 /* Anything the recovered protocol does not cover stops the VM instead of
  * being papered over -- same policy as the unmodeled-access trap. */
+/*
+ * Report what this board does to the interrupt controller.
+ *
+ * A level-triggered line the model raises and never lowers looks exactly
+ * like a guest bug from the outside: a core spins in what appears to be a
+ * handler and nothing says why. This prints the first assert and the first
+ * deassert of each named line, and the assert count at the end, so a stuck
+ * line is visible instead of inferred. It is diagnostics only and changes
+ * no behaviour.
+ */
+typedef struct Z63IrqStat {
+    const char *name;
+    unsigned asserts;
+    bool seen_high, seen_low;
+} Z63IrqStat;
+
+static Z63IrqStat z63_irq_stat[16];
+static unsigned z63_irq_stat_used;
+
+static void z63_set_irq(qemu_irq line, int level, const char *name)
+{
+    Z63IrqStat *st = NULL;
+
+    for (unsigned i = 0; i < z63_irq_stat_used; i++) {
+        if (!strcmp(z63_irq_stat[i].name, name)) {
+            st = &z63_irq_stat[i];
+            break;
+        }
+    }
+    if (!st && z63_irq_stat_used < ARRAY_SIZE(z63_irq_stat)) {
+        st = &z63_irq_stat[z63_irq_stat_used++];
+        st->name = name;
+    }
+    if (st) {
+        if (level) {
+            st->asserts++;
+            if (!st->seen_high) {
+                st->seen_high = true;
+                error_report("Z63_IRQ: %s asserted (first time)", name);
+            }
+        } else if (!st->seen_low) {
+            st->seen_low = true;
+            error_report("Z63_IRQ: %s deasserted (first time), %u asserts so"
+                         " far", name, st->asserts);
+        }
+    }
+    qemu_set_irq(line, level);
+}
+
 static void z63_dma_fail(unsigned bank, hwaddr offset, const char *what,
                          uint64_t value)
 {
@@ -635,7 +830,14 @@ static void z63_dma_start(NikonZ63State *s, unsigned channel, unsigned bank)
 
     (void)span;
     r[0x10 / 4] = 2;
-    r[0x08 / 4] |= 1;
+    /*
+     * Bit 0 was the model's completion flag. The installed handler tests a
+     * different one: sub_40C1878C reads +0x08 and only treats it as a
+     * completion when 0x10 is set, then reads +0x0c for the cause. Both are
+     * set here -- 0x10 because that is what the handler reads, bit 0 because
+     * it was already here and no evidence says to remove it.
+     */
+    r[0x08 / 4] |= 0x11;
 }
 
 static uint64_t z63_dma_read(void *opaque, hwaddr offset, unsigned size)
@@ -649,6 +851,52 @@ static uint64_t z63_dma_read(void *opaque, hwaddr offset, unsigned size)
         return 0;
     }
     return s->dma_regs[b->bank * 2 + channel][reg / 4];
+}
+
+/* ------------------------------------------------------------------ */
+/* The channel's interrupt follows status & mask.                      */
+/*                                                                    */
+/* The transfer itself was already modelled: z63_dma_start copies or   */
+/* fills and sets the completion bit in +0x08. What was missing is the */
+/* line, and without it the firmware's own "main DMA complete phase-1  */
+/* hardware and interrupt entry" (0x40C18CE8) registers handlers for   */
+/* channels that can never fire, so anything waiting on a DMA event    */
+/* flag waits forever even though the bytes arrived. That is where the */
+/* boot stopped: nothing labelled ran after it.                        */
+/*                                                                    */
+/* SPI numbers come from the image's own name table, so they are not a */
+/* guess: HDMAC0_0..7 are 149..156, HDMAC1_0..7 157..164, HDMAC2_0..7  */
+/* 165..172, and this board models two channels per bank.              */
+/*                                                                    */
+/* DECLARED CHOICE: the line is driven as a level, asserted while an   */
+/* unmasked status bit is set and deasserted when the guest clears it.  */
+/* The firmware clears +0x08 write-1-to-clear in its handler, which is  */
+/* consistent with a level, but whether the real block pulses instead   */
+/* is unmeasured. Masking is taken from +0x04, whose accepted bits the  */
+/* board already restricts to Z63_DMA_IRQ_MASK.                        */
+/* ------------------------------------------------------------------ */
+
+static void z63_dma_update_irq(NikonZ63State *s, unsigned channel)
+{
+    const uint32_t *r = s->dma_regs[channel];
+    /*
+     * The 0x10 term is not gated by the mask at +0x04, because the firmware
+     * only ever writes values within 0x0b there and the handler nonetheless
+     * tests 0x10. Whether real silicon gates it is unmeasured; this is a
+     * DECLARED CHOICE and the handler's own test is the whole evidence.
+     */
+    bool level = (r[0x08 / 4] & 0x10) != 0 ||
+                 (r[0x08 / 4] & r[0x04 / 4] & Z63_DMA_IRQ_MASK) != 0;
+
+    if (s->dma_irq[channel]) {
+        z63_set_irq(s->dma_irq[channel], level, "dma");
+    } else if (level && !s->dma_irq_unwired_reported) {
+        s->dma_irq_unwired_reported = true;
+        error_report("Z63_DMA: channel %u would raise its completion "
+                     "interrupt, but this controller has no interrupt line "
+                     "in the firmware's descriptors -- see the comment at "
+                     "the dma_irq wiring. Nothing is delivered.", channel);
+    }
 }
 
 static void z63_dma_write(void *opaque, hwaddr offset, uint64_t value,
@@ -673,8 +921,12 @@ static void z63_dma_write(void *opaque, hwaddr offset, uint64_t value,
         allowed &= value <= 1;
         break;
     case 0x04:
-    case 0x08:
         allowed &= !(value & ~(uint64_t)Z63_DMA_IRQ_MASK);
+        break;
+    case 0x08:
+        /* 0x10 joins the accepted set because the model now raises it; the
+         * firmware's own writes here have only ever been within 0x0b. */
+        allowed &= !(value & ~(uint64_t)(Z63_DMA_IRQ_MASK | 0x10));
         break;
     case 0x0c:
     case 0x44:
@@ -714,14 +966,20 @@ static void z63_dma_write(void *opaque, hwaddr offset, uint64_t value,
 
     if (reg == 0x10 && value == 1) {
         z63_dma_start(s, channel, b->bank);
+        z63_dma_update_irq(s, channel);
     } else if (reg == 0x00) {
         memset(r, 0, 0x48);
         r[0] = value;
         r[0x10 / 4] = 2; /* idle */
+        z63_dma_update_irq(s, channel);
     } else if (reg == 0x10) {
         r[reg / 4] = 2; /* idle */
     } else if (reg == 0x08) {
         r[reg / 4] &= ~(uint32_t)value; /* write 1 to clear */
+        z63_dma_update_irq(s, channel);
+    } else if (reg == 0x04) {
+        r[reg / 4] = value;
+        z63_dma_update_irq(s, channel);
     } else {
         r[reg / 4] = value;
     }
@@ -736,6 +994,42 @@ static const MemoryRegionOps z63_dma_ops = {
 
 static void z63_create_dma(NikonZ63State *s)
 {
+    s->seq_irq = qdev_get_gpio_in(s->gic, Z63_GIC_SPI(Z63_SPI_PMU));
+
+    /*
+     * IDMAC: this controller's six channels are SPI 76..81.
+     *
+     * They were wired to HDMAC's lines once, which was wrong, and then left
+     * unwired because the controller's own descriptors (flat 0x451fdd58, ids
+     * 0x17a..0x17d) carry no interrupt number. The runtime handler table
+     * settles it. `sub_40C00704(intid, arg, handler)` stores {handler, arg}
+     * at 0xa02c2c750 + intid * 0x18, and dumping that table from a running
+     * machine gives 199 installed handlers. Six of them are IDMAC0_0 through
+     * IDMAC2_1 -- INTIDs 108..113, SPI 76..81 -- with handlers 0x40c1878c,
+     * 0x40c1882c, 0x40c188cc, 0x40c1896c, 0x40c18a0c and 0x40c18aac, one per
+     * channel and 0xa0 apart.
+     *
+     * And the first of them reads this controller:
+     *
+     *     sub_40C1878C:  v0 = MEMORY[0x155C0008];
+     *                    if (v0 & 0x10) { ... MEMORY[0x155C000C] ... }
+     *
+     * 0x155c0000 is z63_dma_bases[0], so the block this board models as its
+     * main DMA is IDMAC, and bank-major channel numbering lines up with the
+     * SPI order: bank 0 channels 0 and 1 are SPI 76 and 77, bank 1 is 78 and
+     * 79, bank 2 is 80 and 81.
+     *
+     * This matters well beyond the DMA. The ROM-to-RAM copy in
+     * sub_40CAB028 -- the one sub_40D710DC runs before setting ROMRAM's
+     * stage-6 bit -- waits on this completion, and ROMRAM's stage 6 is what
+     * the whole display and menu lifecycle waits for. See
+     * docs/serial-nor-resources.md for that chain.
+     */
+    for (unsigned ch = 0; ch < Z63_DMA_CHANNELS; ch++) {
+        s->dma_irq[ch] = qdev_get_gpio_in(s->gic,
+                                          Z63_GIC_SPI(Z63_SPI_IDMAC0_0 + ch));
+    }
+
     for (unsigned bank = 0; bank < Z63_DMA_BANKS; bank++) {
         s->dma_bank[bank].s = s;
         s->dma_bank[bank].bank = bank;
@@ -863,6 +1157,23 @@ static void z63_stop_write(const char *block, hwaddr addr, unsigned size,
 /* unmodified run still stops at the page and says so.                 */
 /* ------------------------------------------------------------------ */
 
+/*
+ * BUFFER_EXT, 0x840000000-0x900000000, which the region table marks RAM.
+ *
+ * It was unmapped until the init sequence got far enough to use it: once the
+ * XDMAC model let sub_40D710DC past its ROM-to-RAM copy, the kernel at
+ * 0x40168a04 wrote 0x8ffffff90 -- the top of this band, the shape of a stack
+ * -- and the machine stopped. The region table calls it RAM, so it is RAM
+ * here. QEMU allocates it lazily, so the three gigabytes cost nothing until
+ * touched.
+ */
+#define Z63_BUFFER_EXT_BASE 0x840000000ULL
+#define Z63_BUFFER_EXT_SIZE 0x0c0000000ULL
+
+/* WorkSRAM, from the region table at .data 0xa02bd2380. */
+#define Z63_WORK_SRAM_BASE  0x08200000ULL
+#define Z63_WORK_SRAM_SIZE  0x00200000
+
 #define Z63_ROMPAGE_BASE    0x08201000ULL
 #define Z63_ROMPAGE_SIZE    0x1000
 
@@ -902,8 +1213,11 @@ static uint64_t z63_rompage_read(void *opaque, hwaddr offset, unsigned size)
                      " labelled stand-in, not the ROM's behaviour",
                      (uint64_t)Z63_ROMPAGE_BASE + offset,
                      z63_rom_entries[i].caller,
-                     cpu ? cpu->env.regs[0] : 0, cpu ? cpu->env.regs[1] : 0,
-                     cpu ? cpu->env.regs[2] : 0, cpu ? cpu->env.regs[3] : 0);
+                     /* xregs, not regs: `regs` is the AArch32 view and
+                      * these cores run AArch64, so it printed the wrong
+                      * thing (and the wrong width) for every service call. */
+                     cpu ? cpu->env.xregs[0] : 0, cpu ? cpu->env.xregs[1] : 0,
+                     cpu ? cpu->env.xregs[2] : 0, cpu ? cpu->env.xregs[3] : 0);
         return UINT64_C(0xd65f03c0); /* ret */
     }
 
@@ -916,6 +1230,66 @@ static void z63_rompage_write(void *opaque, hwaddr offset, uint64_t value,
 {
     z63_stop_write("ROMPAGE", Z63_ROMPAGE_BASE + offset, size, value);
 }
+
+/*
+ * The six service entries, kept answering `ret` over the firmware's own page.
+ *
+ * WorkSRAM is RAM, so sub_40D710DC's copy from 0x40195000 lands and ROMRAM
+ * reaches its stage-6 bit -- that part is real progress and this overlay does
+ * not touch it. What it does is keep the six known entry words reading as
+ * `ret`, which is what `rom-page-stub` has always claimed to do.
+ *
+ * The reason is the loader. The copied page is genuine code, and it branches
+ * into 0x40000000-0x40160000, which the partition table calls the loader and
+ * which is in neither the update package nor the NOR dump -- both start at
+ * 0x40160000. Entering it reads zeros, which is `udf`, and the kernel logs a
+ * fault at 0x40168a04 to an address that is itself bad. Six `ret`s get the
+ * machine considerably further than that.
+ *
+ * So this is a stand-in for a **missing firmware component**, not for mask
+ * ROM; the comment above z63_rompage_read used to say the latter and was
+ * wrong. Everything outside the six words is the firmware's own page, and
+ * turning the option off gives the real page in full. See
+ * docs/serial-nor-resources.md.
+ */
+static bool z63_rompage_entry(hwaddr off)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(z63_rom_entries); i++) {
+        if (off == z63_rom_entries[i].offset) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint64_t z63_rompage_keep_read(void *opaque, hwaddr off, unsigned size)
+{
+    NikonZ63State *s = opaque;
+    const uint8_t *sram = memory_region_get_ram_ptr(&s->work_sram);
+    uint64_t v = 0;
+
+    if (size == 4 && !(off & 3) && z63_rompage_entry(off)) {
+        return UINT64_C(0xd65f03c0);          /* ret */
+    }
+    memcpy(&v, sram + (Z63_ROMPAGE_BASE - Z63_WORK_SRAM_BASE) + off, size);
+    return v;
+}
+
+static void z63_rompage_keep_write(void *opaque, hwaddr off, uint64_t value,
+                                   unsigned size)
+{
+    NikonZ63State *s = opaque;
+    uint8_t *sram = memory_region_get_ram_ptr(&s->work_sram);
+
+    memcpy(sram + (Z63_ROMPAGE_BASE - Z63_WORK_SRAM_BASE) + off, &value, size);
+}
+
+static const MemoryRegionOps z63_rompage_keep_ops = {
+    .read = z63_rompage_keep_read,
+    .write = z63_rompage_keep_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+};
 
 static const MemoryRegionOps z63_rompage_ops = {
     .read = z63_rompage_read,
@@ -995,19 +1369,26 @@ static const MemoryRegionOps z63_rompage_ops = {
 /* to get RX and TX counts in /proc/interrupts.                        */
 /* ------------------------------------------------------------------ */
 
-static void z63_uart_update_irqs(NikonZ63State *s)
+static void z63_uart_update_irqs(NikonZ63State *s, unsigned port)
 {
-    uint8_t ctl = s->uart_reg[0x01];
-    uint16_t fc = s->uart_reg[0x0c] | ((uint16_t)s->uart_reg[0x0d] << 8);
+    uint8_t ctl = s->uart_reg[port][0x01];
+    uint16_t fc = s->uart_reg[port][0x0c] |
+                  ((uint16_t)s->uart_reg[port][0x0d] << 8);
+    /* Only port 0 has a backend, so only port 0 can have a byte waiting. */
+    bool rx = port == 0 && s->uart_rx_count != 0;
 
     /* RX: held while a byte is waiting and the driver asked for it. */
-    qemu_set_irq(s->uart_irq,
-                 s->uart_rx_count != 0 && (ctl & 0x02) && (ctl & 0x10));
+    z63_set_irq(s->uart_irq[port],
+                rx && (ctl & 0x02) && (ctl & 0x10),
+                port == 0 ? "uart0-rx" :
+                port == 1 ? "uart1-rx" : "uart2-rx");
 
     /* TX: held while the driver wants room. It clears both enables in
      * stop_tx, which is what makes this self-terminating. */
-    qemu_set_irq(s->uart_tx_irq,
-                 (ctl & 0x08) && (fc & 0x0200) && (fc & 0x0400));
+    z63_set_irq(s->uart_tx_irq[port],
+                (ctl & 0x08) && (fc & 0x0200) && (fc & 0x0400),
+                port == 0 ? "uart0-tx" :
+                port == 1 ? "uart1-tx" : "uart2-tx");
 }
 
 static int z63_uart_can_receive(void *opaque)
@@ -1022,14 +1403,14 @@ static void z63_uart_receive(void *opaque, const uint8_t *buf, int size)
 
     for (int i = 0; i < size; i++) {
         if (s->uart_rx_count == sizeof(s->uart_rx)) {
-            s->uart_reg[0x03] |= 0x08; /* UA_STATUS_OVERRUN_ERR */
+            s->uart_reg[0][0x03] |= 0x08; /* UA_STATUS_OVERRUN_ERR */
             continue;
         }
         s->uart_rx[(s->uart_rx_head + s->uart_rx_count) % sizeof(s->uart_rx)] =
             buf[i];
         s->uart_rx_count++;
     }
-    z63_uart_update_irqs(s);
+    z63_uart_update_irqs(s, 0);
 }
 
 static void z63_uart_event(void *opaque, QEMUChrEvent event)
@@ -1040,19 +1421,20 @@ static uint64_t z63_uart_read(void *opaque, hwaddr addr, unsigned size)
 {
     NikonZ63State *s = opaque;
 
-    if (addr >= Z63_UART_PORT_SIZE) {
-        /* UART_NR is 1: there is exactly one port, and the firmware's
-         * uart_init only ever touches it. */
+    unsigned port = addr / Z63_UART_PORT_SIZE;
+    hwaddr off = addr % Z63_UART_PORT_SIZE;
+
+    if (port >= Z63_UART_PORTS) {
         z63_stop_read("UART", Z63_UART_BASE + addr, size);
         return 0;
     }
 
-    switch (addr) {
+    switch (off) {
     case 0x03: {
-        uint8_t st = s->uart_reg[0x03] & ~0x01; /* TX_BUSY is never true */
+        uint8_t st = s->uart_reg[port][0x03] & ~0x01; /* TX_BUSY never true */
 
         st |= 0x02;                             /* TX_EMPTY: instant TX */
-        if (s->uart_rx_count) {
+        if (port == 0 && s->uart_rx_count) {
             st |= 0x04;
         } else {
             st &= ~0x04;
@@ -1060,10 +1442,11 @@ static uint64_t z63_uart_read(void *opaque, hwaddr addr, unsigned size)
         return st;
     }
     case 0x04:
-        if (!s->uart_rx_count) {
+        if (port != 0 || !s->uart_rx_count) {
             /* The driver only reads the data register once RX_READY is
              * set, so this is an access the hardware would not see. No
-             * meaning is claimed for the value. */
+             * meaning is claimed for the value. Ports 1 and 2 have no
+             * backend, so RX_READY is never set for them. */
             return 0;
         }
         {
@@ -1071,17 +1454,25 @@ static uint64_t z63_uart_read(void *opaque, hwaddr addr, unsigned size)
 
             s->uart_rx_head = (s->uart_rx_head + 1) % sizeof(s->uart_rx);
             s->uart_rx_count--;
-            z63_uart_update_irqs(s);
+            z63_uart_update_irqs(s, 0);
             qemu_chr_fe_accept_input(&s->serial);
             return ch;
         }
     case 0x0e:
         /* Capacity in the high byte, occupancy in the low byte. Transmit
          * is instantaneous, so nothing is ever queued. */
-        return (uint64_t)s->uart_reg[0x0f] << 8;
+        return (uint64_t)s->uart_reg[port][0x0f] << 8;
     default:
-        return s->uart_reg[addr];
+        return s->uart_reg[port][off];
     }
+}
+
+/* The PC of whichever core is making the current access, for diagnostics. */
+static uint64_t z63_current_pc(void)
+{
+    CPUState *cs = current_cpu;
+
+    return cs ? ARM_CPU(cs)->env.pc : 0;
 }
 
 static void z63_uart_write(void *opaque, hwaddr addr, uint64_t value,
@@ -1090,46 +1481,86 @@ static void z63_uart_write(void *opaque, hwaddr addr, uint64_t value,
     NikonZ63State *s = opaque;
     uint8_t v = value & 0xff;
 
-    if (addr >= Z63_UART_PORT_SIZE) {
+    unsigned port = addr / Z63_UART_PORT_SIZE;
+    hwaddr off = addr % Z63_UART_PORT_SIZE;
+
+    if (port >= Z63_UART_PORTS) {
         z63_stop_write("UART", Z63_UART_BASE + addr, size, value);
         return;
     }
 
-    switch (addr) {
+    switch (off) {
     case 0x01:
         if (v & 0x80) {
-            /* UA_CONTROL_RESET is "reset & disable all" in the driver. It
-             * is treated as a command bit: the block is cleared and the
-             * bit reads back zero. The driver never reads bit 7 back after
-             * writing it, and the firmware's only reader is the
-             * `read(+0x01) | 3` in uart_init, so this particular choice is
-             * not observable from either guest and is not claimed as a
-             * measured hardware behaviour. */
-            memset(s->uart_reg, 0, sizeof(s->uart_reg));
+            /* UA_CONTROL_RESET is "reset & disable all" in the driver, and
+             * it is treated as a command bit: the bit reads back zero.
+             *
+             * It clears the block except UA_MODE (+0x00). Clearing that too
+             * was the first choice here, on the grounds that it could not be
+             * observed from either guest; that turned out to be wrong and is
+             * the reason this comment exists. The RTOS resets the port from
+             * 0x4017a014 while the LI payload holds the console, and the LI
+             * nkj driver never writes UA_MODE again -- it inherits a port the
+             * RTOS has already enabled. With UA_MODE cleared, every console
+             * character the kernel wrote to +0x04 was dropped by the transmit
+             * gate below, so Linux booted to userspace with a completely
+             * silent console. Preserving UA_MODE across the reset is the
+             * conservative choice: it keeps a port that one guest enabled
+             * usable by the other. Which registers the real block actually
+             * clears is still unmeasured. */
+            uint8_t mode = s->uart_reg[port][0x00];
+
+            memset(s->uart_reg[port], 0, Z63_UART_PORT_SIZE);
+            s->uart_reg[port][0x00] = mode;
             break;
         }
-        s->uart_reg[0x01] = v;
+        s->uart_reg[port][0x01] = v;
         break;
     case 0x03:
         if (v & 0x80) {
-            s->uart_reg[0x03] &= ~0x38; /* UA_STATUS_ERR_CLR */
+            s->uart_reg[port][0x03] &= ~0x38; /* UA_STATUS_ERR_CLR */
         }
         /* Bit 0 is written by the firmware's uart_init and has no
          * documented meaning on a status write. No effect is claimed. */
         break;
     case 0x04:
-        if (s->uart_reg[0x00] & 0x01) { /* only once UA_MODE_ENABLE is set */
+        if (!(s->uart_reg[port][0x00] & 0x01)) {
+            /* UA_MODE_ENABLE gates transmit. */
+            if (!s->uart_drop_reported[port]) {
+                s->uart_drop_reported[port] = true;
+                error_report("Z63_UART%u: transmit of 0x%02x from pc=0x%"
+                             PRIx64 " dropped because UA_MODE_ENABLE is clear"
+                             " (mode=0x%02x control=0x%02x)", port,
+                             (unsigned)(v & 0xff), z63_current_pc(),
+                             s->uart_reg[port][0x00], s->uart_reg[port][0x01]);
+            }
+        } else if (port == 0) {
             uint8_t ch = v;
 
             qemu_chr_fe_write(&s->serial, &ch, 1);
+        } else if (!s->uart_drop_reported[port]) {
+            /*
+             * Ports 1 and 2 have no backend. On a body they go somewhere --
+             * the name table says they exist and sub_40C1A604 enables one --
+             * but what is on the far end is not known here, and this machine
+             * offers one chardev. Discarding the byte is a DECLARED CHOICE:
+             * it is what a port with nothing attached does for transmit, and
+             * it is reported once per port so a guest that is talking to a
+             * peripheral this way cannot do it unnoticed.
+             */
+            s->uart_drop_reported[port] = true;
+            error_report("Z63_UART%u: transmit of 0x%02x from pc=0x%" PRIx64
+                         " discarded -- this port has no backend, see the "
+                         "comment in z63_uart_write", port,
+                         (unsigned)(v & 0xff), z63_current_pc());
         }
         break;
     default:
-        s->uart_reg[addr] = v;
+        s->uart_reg[port][off] = v;
         break;
     }
 
-    z63_uart_update_irqs(s);
+    z63_uart_update_irqs(s, port);
 }
 
 static const MemoryRegionOps z63_uart_ops = {
@@ -1266,6 +1697,38 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
     if (!z63_gpio_offset(addr, size)) {
         z63_stop_read("GPIO_TOP", Z63_GPIO_TOP_BASE + addr, size);
         return 0;
+    }
+    /*
+     * With gpio-input-level set, every bank's input register answers that
+     * word instead of what the guest last wrote. This is a MEASUREMENT
+     * KNOB, not a model: the real values are per pin and are not known
+     * here. It exists because every pin currently reads 0 -- sub_40C15BFC
+     * reads a bank base out of the runtime array at 0xa02dc41b8 and returns
+     * (*base >> pin[+8]) & 1 -- and camera switches are usually active low,
+     * so all-zero may be telling the application that every switch is
+     * closed. Flipping the whole word is the cheapest way to find out
+     * whether GPIO is the gate on the display coming up. Default 0, which
+     * is exactly the previous behaviour.
+     */
+    if (s->gpio_input_level_set && (addr % 0x100) == 0x010) {
+        return s->gpio_input_level;
+    }
+
+    /*
+     * Diagnostics for the one lead this block has given. Every register in
+     * it reads back what was written, so a register the firmware reads far
+     * more often than it writes is a register it expects the outside world
+     * to change -- a switch, a door, a battery contact. In a 40-second idle
+     * run +0x10 of bank 0 was read 161 times and always answered 0, which is
+     * the shape the memory note calls "a guest polling a model that cannot
+     * change". This names the reader so the next step is a code address
+     * rather than a guess. It is removed once that is known.
+     */
+    if (addr == 0x010 && ++s->gpio_poll_count[addr / 4] == 20) {
+        error_report("Z63_GPIO_TOP: +0x010 read 20 times, last from "
+                     "pc=0x%" PRIx64 ", always answering 0x%x -- an input "
+                     "this model never changes", z63_current_pc(),
+                     s->gpio_config[0][4]);
     }
     return s->gpio_config[addr / 0x100][(addr % 0x100) / 4];
 }
@@ -1606,12 +2069,44 @@ static void z63_seq_write(void *opaque, hwaddr addr, uint64_t value,
     }
     s->seq_words[addr / 4] = value;
 
-    if (addr == 0x000 && value == Z63_SEQ_CMD &&
-        s->seq_words[0x040 / 4] == Z63_SEQ_CONFIG) {
-        /* The sequencer accepted a command that followed its configuration. */
+    /* A start command is 0xAA00 in the upper half with two request bits
+     * below it. The narrow 0xAA02-after-0xCDCE0C34 pairing the boot code was
+     * reversed from is kept, but the display path writes
+     * 0xAA00 | (2 * b) | a from 0x40C2F300 with its own computed +0x040
+     * value, so the general form has to be accepted or that command is
+     * silently ignored.
+     *
+     * Completion is signalled two ways because the firmware uses both. The
+     * status bit at +0x00c is what the boot code polls. The interrupt is what
+     * the display path needs: 0x40C2F300 programs +0x020, +0x040, +0x010 and
+     * +0x008, writes the start command, and then -- because 0x40C2F4E8 passes
+     * a null callback -- blocks in sub_40D32638 on an event flag only the
+     * sequencer's handler sets. Without the line the module entry round stops
+     * there, in the sixth of its twenty-one modules, and nothing downstream
+     * ever starts.
+     *
+     * SPI 192, PMU, is not a guess: the firmware's own PLL resource and IRQ
+     * constructor at 0x40C2F120 installs its handler with `MOV W0, #0xE0`
+     * into sub_40C00704, which takes a GIC INTID, and INTID 224 is SPI 192.
+     *
+     * DECLARED CHOICE: completion is immediate and always successful, and the
+     * line is held as a level until the guest acknowledges at +0x010 with the
+     * done bit -- the same write the status bit already keys on. How long the
+     * real sequencer takes, and whether it can refuse a command, are
+     * unmeasured. */
+    if (addr == 0x000 &&
+        ((value & 0xff00) == 0xaa00 ||
+         (value == Z63_SEQ_CMD &&
+          s->seq_words[0x040 / 4] == Z63_SEQ_CONFIG))) {
         s->seq_done = true;
+        if (s->seq_irq) {
+            z63_set_irq(s->seq_irq, 1, "sequencer");
+        }
     } else if (addr == 0x010 && (value & Z63_SEQ_DONE)) {
         s->seq_done = false;
+        if (s->seq_irq) {
+            z63_set_irq(s->seq_irq, 0, "sequencer");
+        }
     }
 }
 
@@ -1620,6 +2115,81 @@ static const MemoryRegionOps z63_seq_ops = {
     .write = z63_seq_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+
+/* ------------------------------------------------------------------ */
+/* SNOR_USER: the serial NOR beyond the firmware image                  */
+/*                                                                    */
+/* The SoC's own region table calls 0x45980000-0x48000000 SNOR_USER,    */
+/* and the image carries its partition map at rodata 0x4531fd24 --      */
+/* 0x28 per entry, starting with the loader at 0x40000000 and the      */
+/* SOLID image at 0x40160000, then eighteen-plus partitions inside     */
+/* SNOR_USER. Those partitions hold factory-written, per-unit bodies:  */
+/* parameter tables, calibration, sequence resources. They are in no   */
+/* firmware package, so this board has nothing to put there.           */
+/*                                                                    */
+/* It used to fall inside the 128 MiB image window and read back as    */
+/* zeros, which is why nothing stopped and also why nothing worked:    */
+/* the readers validate a body before using it and zeros fail. The     */
+/* ROMRAM subsystem (event flag 71, named in the image at 0x44b13d6c)  */
+/* therefore never reaches its stage-6 bit, and everything downstream  */
+/* of it -- the display subscriber, the menus -- never starts. The     */
+/* whole chain is in docs/serial-nor-resources.md.                     */
+/*                                                                    */
+/* Giving it its own region changes no value: it still reads zero.     */
+/* What it adds is that the board can now say *who* reads it and       */
+/* *where*, which is the evidence needed before putting any synthetic  */
+/* body here. Each distinct partition is reported once, with the       */
+/* offset and the PC.                                                 */
+/* ------------------------------------------------------------------ */
+
+#define Z63_SNOR_USER_BASE   0x45980000ULL
+#define Z63_SNOR_USER_SIZE   0x02680000
+#define Z63_SNOR_REPORTS     24
+
+static uint64_t z63_snor_user_read(void *opaque, hwaddr addr, unsigned size)
+{
+    NikonZ63State *s = opaque;
+    hwaddr partition = addr & ~0x1ffffULL;   /* 128 KiB, the common size */
+    uint64_t v = 0;
+    unsigned i;
+
+    if (s->snor_data && addr + size <= Z63_SNOR_USER_SIZE) {
+        memcpy(&v, s->snor_data + addr, size);
+    }
+
+    for (i = 0; i < s->snor_reported; i++) {
+        if (s->snor_report[i] == partition) {
+            return v;
+        }
+    }
+    if (s->snor_reported < Z63_SNOR_REPORTS) {
+        s->snor_report[s->snor_reported++] = partition;
+        error_report("Z63_SNOR_USER: read of 0x%09" HWADDR_PRIx
+                     " (partition +0x%06" HWADDR_PRIx ") from pc=0x%09" PRIx64
+                     " size %u -> 0x%" PRIx64 "%s",
+                     Z63_SNOR_USER_BASE + addr, partition, z63_current_pc(),
+                     size, v,
+                     s->snor_data ? "" : " -- this region is empty on this "
+                     "board; see docs/serial-nor-resources.md");
+    }
+    return v;
+}
+
+static void z63_snor_user_write(void *opaque, hwaddr addr, uint64_t value,
+                                unsigned size)
+{
+    z63_stop_write("SNOR_USER (serial NOR is not writable here)",
+                   Z63_SNOR_USER_BASE + addr, size, value);
+}
+
+static const MemoryRegionOps z63_snor_user_ops = {
+    .read = z63_snor_user_read,
+    .write = z63_snor_user_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 /* ------------------------------------------------------------------ */
@@ -1717,177 +2287,8 @@ static const MemoryRegionOps z63_cfg7_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-/* ------------------------------------------------------------------ */
-/* SPI controller at 0x0e700000                                        */
-/*                                                                    */
-/* 40c14420 walks a DRAM table twelve times, 0x100 apart, and for each  */
-/* entry that is flagged present it does:                               */
-/*                                                                    */
-/*   n  = table[entry].index                                            */
-/*   p  = 0x0e700000 + n * 0x100                                        */
-/*   p[0x60] |= 1                          -- power the chip select up  */
-/*   drv[i] = 0x0e700000[i].0x48 & 0x1ff   -- read back its setting     */
-/*                                                                    */
-/* The Linux device tree has a node named spi@0x0e700500, and its       */
-/* property names include cs_pdr_addr and cs_pdr_bit -- chip-select     */
-/* power-down address and bit -- with cs_pdr_addr = 0x58 and            */
-/* cs_pdr_bit = 0xc. The node's reg property is <0 0xe700500 0 0x100    */
-/* 0 0xd151000 0 0x500>, so the window is the 0x100 the loop walks and  */
-/* the second reg is exactly the five GPIO banks modelled above.        */
-/*                                                                    */
-/* An earlier version of this comment claimed the 0x60 write was the    */
-/* chip-select power control. The device tree falsifies that: the       */
-/* power-down register is +0x58, and the firmware's write is +0x60. So  */
-/* +0x58 is accepted on the device tree's authority alone -- no         */
-/* firmware access to it has been observed -- while +0x60 and +0x48     */
-/* rest on the firmware, and none of the three has a claimed meaning.   */
-/*                                                                    */
-/* The bus carries an Infineon SLB9670 TPM 2.0, node slb9670@0 on this  */
-/* controller. That is why a TPM is expected to answer later; nothing   */
-/* here models it, and a TPM command that needs a real response will    */
-/* stop and say so rather than be invented.                             */
-/*                                                                    */
-/* The +0x48 read is stored into a DRAM config block, so a              */
-/* never-written window hands back 0; the model does not assert that 0  */
-/* is what silicon reports, and no reset value is invented for it.      */
-/* ------------------------------------------------------------------ */
 
-/* Returns the slot for +0x48, +0x58 or +0x60, false for anything else. */
-static bool z63_spi_slot(hwaddr addr, unsigned *inst, unsigned *slot)
-{
-    hwaddr off;
 
-    if (addr >= (hwaddr)Z63_SPI_INST * Z63_SPI_STRIDE) {
-        return false;
-    }
-    *inst = addr / Z63_SPI_STRIDE;
-    off = addr % Z63_SPI_STRIDE;
-    if (off == 0x48) {
-        *slot = 0;
-        return true;
-    }
-    if (off == 0x58) {
-        *slot = 1;
-        return true;
-    }
-    if (off == 0x60) {
-        *slot = 2;
-        return true;
-    }
-    return false;
-}
-
-static uint64_t z63_spi_read(void *opaque, hwaddr addr, unsigned size)
-{
-    NikonZ63State *s = opaque;
-    unsigned inst, slot;
-
-    if (size != 4 || (addr & 3) || !z63_spi_slot(addr, &inst, &slot)) {
-        z63_stop_read("SPI", Z63_SPI_BASE + addr, size);
-        return 0;
-    }
-    return s->spi_cfg[inst][slot];
-}
-
-static void z63_spi_write(void *opaque, hwaddr addr, uint64_t value,
-                          unsigned size)
-{
-    NikonZ63State *s = opaque;
-    unsigned inst, slot;
-
-    if (size != 4 || (addr & 3) || !z63_spi_slot(addr, &inst, &slot)) {
-        z63_stop_write("SPI", Z63_SPI_BASE + addr, size, value);
-        return;
-    }
-    s->spi_cfg[inst][slot] = value;
-}
-
-static const MemoryRegionOps z63_spi_ops = {
-    .read = z63_spi_read,
-    .write = z63_spi_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
-};
-
-/* ------------------------------------------------------------------ */
-/* Unnamed auxiliary pair at 0x0c86e000 and 0x0c86f000                  */
-/*                                                                    */
-/* 40c157d4 builds two of these from 40c157dc/40c157e0 and touches      */
-/* exactly three words in each, all at the end of the function:         */
-/*                                                                    */
-/*   [0x0c86e000] = 0xffffffff   [0x0c86e004] = 0   [0x0c86e010] = -1  */
-/*   [0x0c86f000] = 0xffffffff   [0x0c86f004] = 0   [0x0c86f010] = -1  */
-/*                                                                    */
-/* Everything before that builds a descriptor table in DRAM at          */
-/* 0xa02dc41a8 whose entries are pointers into the pin-configuration    */
-/* banks at 0x0d151000 (base+0, +4, +8, +0xc, +0x14, and the second     */
-/* bank at +0x100). So the driver pairs a GPIO-register descriptor list  */
-/* with these two blocks, but nothing here says what the blocks are.    */
-/*                                                                    */
-/* The name is therefore not established. Neither Linux device tree     */
-/* mentions 0x0c86e000 or 0x0c86f000, and a scan of every movz/movk     */
-/* constant in 0x0c800000..0x0c900000 finds only 0x0c850000 (IPC),      */
-/* 0x0c851000 (the ipcu node), 0x0c86a010 and this pair. The block is    */
-/* modelled as what the code addresses and no more: three words per      */
-/* instance, two instances 0x1000 apart, plain storage and no claimed    */
-/* semantics for the all-ones writes.                                   */
-/* ------------------------------------------------------------------ */
-
-static bool z63_aux_slot(hwaddr addr, unsigned *inst, unsigned *slot)
-{
-    hwaddr off;
-
-    if (addr >= (hwaddr)Z63_AUX_INST * Z63_AUX_STRIDE) {
-        return false;
-    }
-    *inst = addr / Z63_AUX_STRIDE;
-    off = addr % Z63_AUX_STRIDE;
-    switch (off) {
-    case 0x000:
-        *slot = 0;
-        return true;
-    case 0x004:
-        *slot = 1;
-        return true;
-    case 0x010:
-        *slot = 2;
-        return true;
-    default:
-        return false;
-    }
-}
-
-static uint64_t z63_aux_read(void *opaque, hwaddr addr, unsigned size)
-{
-    NikonZ63State *s = opaque;
-    unsigned inst, slot;
-
-    if (size != 4 || (addr & 3) || !z63_aux_slot(addr, &inst, &slot)) {
-        z63_stop_read("AUX", Z63_AUX_BASE + addr, size);
-        return 0;
-    }
-    return s->aux_words[inst][slot];
-}
-
-static void z63_aux_write(void *opaque, hwaddr addr, uint64_t value,
-                          unsigned size)
-{
-    NikonZ63State *s = opaque;
-    unsigned inst, slot;
-
-    if (size != 4 || (addr & 3) || !z63_aux_slot(addr, &inst, &slot)) {
-        z63_stop_write("AUX", Z63_AUX_BASE + addr, size, value);
-        return;
-    }
-    s->aux_words[inst][slot] = value;
-}
-
-static const MemoryRegionOps z63_aux_ops = {
-    .read = z63_aux_read,
-    .write = z63_aux_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
-};
 
 /* ------------------------------------------------------------------ */
 /* Three flat register windows in 0x0e000000..0x0e210000                */
@@ -2290,6 +2691,67 @@ static void z63_release_write(void *opaque, hwaddr offset, uint64_t value,
             return;
         }
         if (s->release_status & (1U << i)) {
+            /*
+             * The firmware now gets far enough to release CPU3 itself.
+             *
+             * That release is the real RTOS->Linux hand-off; the li-boot
+             * path above is a stand-in for it, and it ran earlier because
+             * the firmware used to die long before this point. Reaching
+             * here is therefore progress, not a fault -- provided the
+             * firmware wants CPU3 where the stand-in already put it.
+             *
+             * So compare, and only stop if they disagree. Restarting CPU3
+             * is not an option either way: it is running Linux by now, and
+             * resetting its PC would destroy a booted kernel to re-do a
+             * hand-off that has already happened.
+             */
+            if (i == 3 && s->cpu3_entry != 0) {
+                static bool reported;
+
+                if (entry == s->cpu3_entry) {
+                    if (!reported) {
+                        error_report("Z63_RELEASE CPU3: the firmware released "
+                                     "it at 0x%" PRIx64 ", which is where "
+                                     "-machine cpu3-entry put it. The "
+                                     "stand-in was right and CPU3 is left "
+                                     "running; the hand-off is now the "
+                                     "firmware's own.", entry);
+                        reported = true;
+                    }
+                    continue;
+                }
+                /*
+                 * They disagree, and the firmware's answer is the
+                 * interesting one: it asks for CPU3 at the RTOS image
+                 * entry, i.e. it is claiming CPU3 as a fourth RTOS core,
+                 * not handing it to Linux. So -machine cpu3-entry is
+                 * early, and whatever the body really does to start Linux
+                 * happens later and by some other means -- that is an open
+                 * question, written up in docs/plan.md.
+                 *
+                 * The stand-in is kept rather than obeyed, because it is
+                 * the only thing that gets Linux booted at all today and a
+                 * booted Linux is worth more than a tidier hand-off. This
+                 * is a DECLARED CHOICE and the one place this board lets a
+                 * stand-in outrank the firmware, so it says so every time
+                 * and names both addresses.
+                 */
+                if (!reported) {
+                    error_report("Z63_RELEASE CPU3: the firmware asked for "
+                                 "0x%" PRIx64 " -- the RTOS image entry, so "
+                                 "it wants CPU3 as a fourth RTOS core -- "
+                                 "while -machine cpu3-entry already started "
+                                 "it at 0x%" PRIx64 " for Linux. DECLARED "
+                                 "CHOICE: the stand-in is kept and CPU3 "
+                                 "stays in Linux. What the body really does "
+                                 "to start Linux is not known; see "
+                                 "docs/plan.md. Drop cpu3-entry to watch "
+                                 "the firmware's own release instead.",
+                                 entry, s->cpu3_entry);
+                    reported = true;
+                }
+                continue;
+            }
             error_report("Z63_RELEASE CPU%d released twice -- stopping", i);
             qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_GUEST_PANIC,
                                                    3);
@@ -2609,6 +3071,63 @@ static void z63_load_li(NikonZ63State *s)
 /* that follows z63_init.                                               */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Secure-side GIC hand-over for the non-secure core                   */
+/*                                                                     */
+/* The GIC has the security extensions (GICD_TYPER.SecurityExtn is 1), */
+/* the RTOS runs at Secure EL1, and the LI payload runs at Non-secure  */
+/* EL1. Every interrupt therefore starts out owned by the secure side, */
+/* and a non-secure write to GICR_IGROUPR0 is ignored (RAZ/WI) for an  */
+/* interrupt that is still secure. Linux's gic_cpu_init() does exactly */
+/* that write to claim its SGIs and PPIs as Group 1 Non-secure, so     */
+/* without a secure-side hand-over its timer PPI is never non-secure,  */
+/* never enabled, and the core takes no interrupt at all: the kernel   */
+/* reaches rest_init(), parks in cpu_do_idle() and is never woken, so  */
+/* the driver initcalls that would bind a console never run.           */
+/*                                                                     */
+/* That hand-over is part of what the mask ROM's release path (service */
+/* 0x082013e0) does on the real SoC, and that ROM is in no firmware    */
+/* component, so this is a LABELLED STAND-IN for its externally        */
+/* visible effect, in the same spirit as the rest of this hand-off:    */
+/* CPU3's own SGI/PPI frame is moved to Group 1 Non-secure, written    */
+/* through the device's normal MMIO path with secure attributes. The   */
+/* other cores' frames and every SPI are left exactly as the RTOS      */
+/* programmed them, so nothing the secure side owns changes.           */
+/* ------------------------------------------------------------------ */
+
+#define Z63_GICR_SGI_IGROUPR0  0x0080
+#define Z63_GICR_SGI_IGRPMODR0 0x0D00
+
+static void z63_gic_release_ppis_to_nonsecure(unsigned cpu)
+{
+    const hwaddr sgi = Z63_GIC_REDIST_BASE + (hwaddr)cpu * 0x20000 + 0x10000;
+    const uint32_t group1 = 0xffffffffU;   /* IGROUPR0  = 1 for all 32 */
+    const uint32_t grpmod = 0x00000000U;   /* IGRPMODR0 = 0 -> Group 1 NS */
+    const MemTxAttrs secure = { .secure = 1 };
+    MemTxResult r;
+
+    r = address_space_write(&address_space_memory,
+                            sgi + Z63_GICR_SGI_IGROUPR0,
+                            secure, &group1, sizeof(group1));
+    if (r != MEMTX_OK) {
+        error_report("Z63_LI_BOOT: GICR_IGROUPR0 for CPU%u did not accept the "
+                     "secure hand-over (MemTxResult %d)", cpu, r);
+        return;
+    }
+    r = address_space_write(&address_space_memory,
+                            sgi + Z63_GICR_SGI_IGRPMODR0,
+                            secure, &grpmod, sizeof(grpmod));
+    if (r != MEMTX_OK) {
+        error_report("Z63_LI_BOOT: GICR_IGRPMODR0 for CPU%u did not accept the "
+                     "secure hand-over (MemTxResult %d)", cpu, r);
+        return;
+    }
+    error_report("Z63_LI_BOOT: CPU%u's 32 SGIs/PPIs moved to Group 1 "
+                 "Non-secure from the secure side -- a labelled stand-in for "
+                 "the part of mask ROM service 0x082013e0 that hands the "
+                 "non-secure core its own interrupts", cpu);
+}
+
 static void z63_cpu3_handoff(NikonZ63State *s, int num_cpu)
 {
     CPUState *cs = CPU(s->cpu[3]);
@@ -2631,12 +3150,43 @@ static void z63_cpu3_handoff(NikonZ63State *s, int num_cpu)
      * from the RTOS's Linux loader at 0x40c9ce30) which is unavailable. */
     arm_emulate_firmware_reset(cs, 1);
 
+    /* The same ROM service also hands the non-secure core its interrupts. */
+    z63_gic_release_ppis_to_nonsecure(3);
+
     cpu->env.pc = s->cpu3_entry;
     cpu->power_state = PSCI_ON;
     cs->halted = false;
     s->release_status |= 1U << 3;
     (void)num_cpu;
 }
+
+/* ------------------------------------------------------------------ */
+/* The image window is NOR, and NOR is read-only at run time.          */
+/*                                                                    */
+/* The eg module is executed in place from this window -- its own      */
+/* patcher calls 0x40160000 XIP_BASE -- and the RTOS's initial         */
+/* translation table agrees: the 1 GiB block covering 0x40000000 is    */
+/* the only one in the whole table with AP=2, EL1 read-only, while     */
+/* every DRAM block above 0x800000000 is AP=0.                         */
+/*                                                                    */
+/* Mapping it as plain RAM let a guest store to 0x4016xxxx succeed     */
+/* here and fail on the body, which is the worst kind of difference:   */
+/* it only shows up after flashing. A ROM device keeps reads at RAM    */
+/* speed, still allows the machine's own memcpy into the backing, and  */
+/* stops on a guest write with the offending PC.                       */
+/* ------------------------------------------------------------------ */
+
+static void z63_image_window_write(void *opaque, hwaddr addr, uint64_t value,
+                                   unsigned size)
+{
+    z63_stop_write("IMAGE-WINDOW (NOR is read-only)",
+                   Z63_IMAGE_WINDOW_BASE + addr, size, value);
+}
+
+static const MemoryRegionOps z63_image_window_ops = {
+    .write = z63_image_window_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
 
 static void z63_machine_reset(MachineState *machine, ResetType type)
 {
@@ -2701,16 +3251,67 @@ static void z63_init(MachineState *machine)
 
     /* The boot ROM's service page, only when explicitly asked for. Without
      * it, reaching the page stops the VM and says where from. */
+    /*
+     * WorkSRAM, 0x08200000-0x08400000 in the SoC's own region table.
+     *
+     * This used to be unmapped except for one refusing page at 0x08201000,
+     * on the premise that the boot ROM's service page is mask ROM that no
+     * firmware component contains. That premise is wrong, and the firmware
+     * says so: sub_40D710DC copies 0x1000 bytes from **0x40195000 in the eg
+     * image** to 0x08201000 and then uses the page. The page's code ships in
+     * the package; what was missing was somewhere to put it.
+     *
+     * So WorkSRAM is RAM here and the firmware installs its own service
+     * page. The rom-page-stub option still pre-fills the six known entries
+     * with `ret`, because they are called before that copy runs, but it is
+     * now a pre-fill of RAM the firmware is free to overwrite rather than a
+     * region that refuses to be written.
+     *
+     * The boot mailbox at 0x0821f000 is a page of this same WorkSRAM, so
+     * it keeps its own region and priority and this one goes underneath.
+     */
+    memory_region_init_ram(&s->buffer_ext, NULL, "z63-buffer-ext",
+                           Z63_BUFFER_EXT_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, Z63_BUFFER_EXT_BASE, &s->buffer_ext);
+
+    memory_region_init_ram(&s->work_sram, NULL, "z63-work-sram",
+                           Z63_WORK_SRAM_SIZE, &error_fatal);
+    memory_region_add_subregion_overlap(sysmem, Z63_WORK_SRAM_BASE,
+                                       &s->work_sram, -1);
+
     if (s->rom_page_stub) {
-        error_report("Z63: boot-ROM service page 0x%08" PRIx64 " is being "
-                     "answered by a labelled stub (`ret` at the six known "
-                     "entries, stop anywhere else). This is a stand-in for "
-                     "mask ROM that is not in any firmware package, not a "
-                     "model of it -- see the comment above z63_rompage_read.",
-                     (uint64_t)Z63_ROMPAGE_BASE);
-        memory_region_init_io(&s->rom_page, OBJECT(machine), &z63_rompage_ops,
-                              s, "z63-boot-rom-page", Z63_ROMPAGE_SIZE);
-        memory_region_add_subregion(sysmem, Z63_ROMPAGE_BASE, &s->rom_page);
+        /*
+         * Pre-fill the six known service entries with `ret` in WorkSRAM.
+         *
+         * These are called before sub_40D710DC installs the real page from
+         * 0x40195000, so something has to be there first; the real boot ROM
+         * presumably leaves its own copy. This writes four bytes per entry
+         * into ordinary RAM and nothing else, so the firmware's own copy
+         * overwrites it in full. It is a pre-fill, not a device: a service
+         * whose return value matters will get 0 from x0 and that is not a
+         * model of anything.
+         */
+        void *sram = memory_region_get_ram_ptr(&s->work_sram);
+        hwaddr page = Z63_ROMPAGE_BASE - Z63_WORK_SRAM_BASE;
+
+        for (size_t i = 0; i < ARRAY_SIZE(z63_rom_entries); i++) {
+            uint32_t ret = cpu_to_le32(0xd65f03c0);
+
+            memcpy((char *)sram + page + z63_rom_entries[i].offset,
+                   &ret, sizeof(ret));
+        }
+        memory_region_init_io(&s->rom_page, OBJECT(machine),
+                              &z63_rompage_keep_ops, s, "z63-boot-rom-page",
+                              Z63_ROMPAGE_SIZE);
+        memory_region_add_subregion_overlap(sysmem, Z63_ROMPAGE_BASE,
+                                            &s->rom_page, 1);
+        error_report("Z63: the %zu boot-ROM service entries at 0x%08" PRIx64
+                     " answer `ret`; the rest of the page is whatever the "
+                     "firmware copies there. This stands in for the loader "
+                     "at 0x40000000, which is in no input -- see "
+                     "docs/serial-nor-resources.md. A service whose return "
+                     "value matters is not modelled.",
+                     ARRAY_SIZE(z63_rom_entries), (uint64_t)Z63_ROMPAGE_BASE);
     }
 
     /* Boot mailbox: 4 KiB of RAM the CPU-release handshake reads back. The
@@ -2723,9 +3324,44 @@ static void z63_init(MachineState *machine)
     /* The RTOS image window is RAM on the real camera (and the header
      * declares it 128 MiB). Model it as RAM: self-modifying code, the
      * runtime log area and the boot ROM's patched tables all live here. */
-    memory_region_init_ram(&s->rom, NULL, "z63-image-window", Z63_ROM_SIZE,
+    memory_region_init_rom_device(&s->rom, NULL, &z63_image_window_ops, s,
+                                  "z63-image-window", Z63_ROM_SIZE,
                            &error_fatal);
     memory_region_add_subregion(sysmem, Z63_IMAGE_WINDOW_BASE, &s->rom);
+
+    /* SNOR_USER on top of the image window: same zeros, but now the board
+     * reports who reads it. See the comment above z63_snor_user_read. */
+    if (s->snor_user_file) {
+        gsize len = 0;
+        g_autofree char *buf = NULL;
+        GError *gerr = NULL;
+
+        if (!g_file_get_contents(s->snor_user_file, &buf, &len, &gerr)) {
+            error_report("Z63_SNOR_USER: %s", gerr->message);
+            exit(1);
+        }
+        if (len != Z63_SNOR_USER_SIZE) {
+            error_report("Z63_SNOR_USER: %s is %" G_GSIZE_FORMAT " bytes; "
+                         "this region is 0x%x. Nothing is padded or "
+                         "truncated here -- build the file with "
+                         "z63-tools/snor_user_input.py.",
+                         s->snor_user_file, len, Z63_SNOR_USER_SIZE);
+            exit(1);
+        }
+        s->snor_data = g_memdup2(buf, len);
+        /* The board cannot tell a real body dump from synthetic framing, so
+         * it states the file and says nothing about which it is. The tool
+         * that produced it records that, and docs/serial-nor-resources.md
+         * says why it matters. */
+        error_report("Z63_SNOR_USER: loaded %s (%#x bytes) -- see "
+                     "docs/serial-nor-resources.md for what this region is "
+                     "and how the file was produced.",
+                     s->snor_user_file, Z63_SNOR_USER_SIZE);
+    }
+    memory_region_init_io(&s->snor_user, OBJECT(machine), &z63_snor_user_ops,
+                          s, "z63-snor-user", Z63_SNOR_USER_SIZE);
+    memory_region_add_subregion_overlap(sysmem, Z63_SNOR_USER_BASE,
+                                        &s->snor_user, 1);
 
     /* A small scratch page around the boot header in case the boot ROM
      * re-reads it from an SRAM alias; harmless if never touched. */
@@ -2745,9 +3381,12 @@ static void z63_init(MachineState *machine)
     memory_region_add_subregion(sysmem, Z63_UART_BASE, &s->uart_region);
     /* Both of the port's interrupts, in the driver's order: index 0 is the
      * rx irq (SPI 173) and index 1 is tx_irq (SPI 176). */
-    s->uart_irq = qdev_get_gpio_in(s->gic, Z63_GIC_SPI(Z63_UART_IRQ_SPI));
-    s->uart_tx_irq = qdev_get_gpio_in(s->gic,
-                                      Z63_GIC_SPI(Z63_UART_TX_IRQ_SPI));
+    for (unsigned port = 0; port < Z63_UART_PORTS; port++) {
+        s->uart_irq[port] = qdev_get_gpio_in(
+            s->gic, Z63_GIC_SPI(Z63_UART_IRQ_SPI + port));
+        s->uart_tx_irq[port] = qdev_get_gpio_in(
+            s->gic, Z63_GIC_SPI(Z63_UART_TX_IRQ_SPI + port));
+    }
 
     z63_create_dma(s);
 
@@ -2800,15 +3439,139 @@ static void z63_init(MachineState *machine)
                           "z63-cfg7", Z63_CFG7_SIZE);
     memory_region_add_subregion(sysmem, Z63_CFG7_BASE, &s->cfg7);
 
-    /* SPI controller (see z63_spi_read). */
-    memory_region_init_io(&s->spi, OBJECT(machine), &z63_spi_ops, s,
-                          "z63-spi", (uint64_t)Z63_SPI_INST * Z63_SPI_STRIDE);
-    memory_region_add_subregion(sysmem, Z63_SPI_BASE, &s->spi);
+    /* Serial-bus controllers: twelve instances 0x100 apart, the register
+     * set taken from the driver rather than from what had been seen. The
+     * evidence, including the one offset that rests on the Linux device
+     * tree instead of on the firmware, is in nikon-z63-spibus.h. */
+    z63_regwindow_init_strided(OBJECT(machine), sysmem, &s->spibus, "SPI-BUS",
+                               Z63_SPI_BASE,
+                               (unsigned)Z63_SPI_INST * Z63_SPI_STRIDE,
+                               Z63_SPI_STRIDE, z63_spibus_offsets,
+                               ARRAY_SIZE(z63_spibus_offsets));
 
-    /* Unnamed auxiliary pair (see z63_aux_read). */
-    memory_region_init_io(&s->aux, OBJECT(machine), &z63_aux_ops, s,
-                          "z63-aux", (uint64_t)Z63_AUX_INST * Z63_AUX_STRIDE);
-    memory_region_add_subregion(sysmem, Z63_AUX_BASE, &s->aux);
+    /* SD host controllers (see docs/storage-registers.md). */
+    /* Two blocks whose register sets were read out of the firmware; see
+     * nikon-z63-regwindow.h for the contract and each header for the
+     * evidence behind its offset set. */
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->sensorif, "SENSOR-IF",
+                       Z63_SENSORIF_BASE, Z63_SENSORIF_SIZE,
+                       z63_sensorif_offsets,
+                       ARRAY_SIZE(z63_sensorif_offsets));
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->isp_apb_1a0,
+                       "ISP-APB-DEV-0x1A0", Z63_ISP_APB_1A0_BASE,
+                       Z63_ISP_APB_DEV_SIZE, z63_isp_apb_offsets,
+                       ARRAY_SIZE(z63_isp_apb_offsets));
+
+    /* The two windows docs/storage-registers.md section 8 separates from the
+     * SD HAL. They were left unmapped on purpose until the crank reached
+     * them; it now has, at 0x17800118 from pc 0x40c5dfd0. */
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->exs1780, "EXS1780",
+                       Z63_EXS1780_BASE, Z63_EXS1780_SIZE,
+                       z63_exs1780_offsets,
+                       ARRAY_SIZE(z63_exs1780_offsets));
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->exs1784, "EXS1784",
+                       Z63_EXS1784_BASE, Z63_EXS1784_SIZE,
+                       z63_exs1784_offsets,
+                       ARRAY_SIZE(z63_exs1784_offsets));
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->blk15d8, "BLK-0x15D8",
+                       Z63_BLK15D8_BASE, Z63_BLK15D8_SIZE,
+                       z63_exs15d8_offsets,
+                       ARRAY_SIZE(z63_exs15d8_offsets));
+    memory_region_init_ram(&s->dspmem, NULL, "z63-dsp-mem",
+                           Z63_DSPMEM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, Z63_DSPMEM_BASE, &s->dspmem);
+
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->dsp1b80, "DSP-0x1B800000",
+                       Z63_DSP1B80_BASE, Z63_DSP1B80_SIZE,
+                       z63_dsp1b80_offsets,
+                       ARRAY_SIZE(z63_dsp1b80_offsets));
+    for (size_t i = 0; i < ARRAY_SIZE(z63_dsp1c80); i++) {
+        z63_regwindow_init(OBJECT(machine), sysmem, &s->dsp1c80[i],
+                           z63_dsp1c80[i].name, z63_dsp1c80[i].base,
+                           Z63_DSP1C80_SIZE, z63_dsp1c80_offsets,
+                           ARRAY_SIZE(z63_dsp1c80_offsets));
+    }
+
+    z63_create_storage(&s->storage, OBJECT(machine), sysmem);
+
+    /* Display complex (see docs/display-registers.md). */
+    z63_display_init(OBJECT(machine), sysmem, &s->display);
+    /* The consumer for that register file: see nikon-z63-scanout.h for the
+     * register meanings and for what it refuses to do. */
+    z63_scanout_init(&s->display, &s->scanout);
+
+    /* HDMI transmitter: DDC/E-DDC master, packet slots, PHY page.
+     * See docs/hdmi-registers.md. */
+    z63_hdmi_init(OBJECT(machine), sysmem, &s->hdmi);
+
+    /* DWC3 USB in device mode plus its EXS and PHY glue.
+     * See docs/usb-registers.md. */
+    z63_usb_init(OBJECT(machine), sysmem, &s->usb);
+
+    /* The auxiliary pair, register set taken from the driver rather than
+     * from the accesses that happened to have been seen. See
+     * nikon-z63-aux.h, including why that set is wider than this block. */
+    z63_regwindow_init_strided(OBJECT(machine), sysmem, &s->aux, "AUX",
+                               Z63_AUX_BASE, Z63_AUX_SIZE, Z63_AUX_STRIDE,
+                               z63_aux_offsets, ARRAY_SIZE(z63_aux_offsets));
+
+    /* The block named by the single runtime pointer at 0xa02e7b0c0. See
+     * nikon-z63-vpipe-ctl.h. */
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->vpipe_ctl, "VPIPE-CTL",
+                       Z63_VPCTL_BASE, Z63_VPCTL_SIZE, z63_vpipe_ctl_offsets,
+                       ARRAY_SIZE(z63_vpipe_ctl_offsets));
+
+    /* One five-instance family on a 0x40000 stride, bounded below by the
+     * firmware's device table and above by the display controller. See
+     * nikon-z63-blkfam.h. */
+    z63_regwindow_init_strided(OBJECT(machine), sysmem, &s->blkfam, "BLK-FAM",
+                               Z63_BLKFAM_BASE, Z63_BLKFAM_SIZE,
+                               Z63_BLKFAM_STRIDE, z63_blkfam_offsets,
+                               ARRAY_SIZE(z63_blkfam_offsets));
+
+    /* The instances behind the runtime pointer array at 0xa02dc47xx. The
+     * list is in nikon-z63-ispband.h and grows by one line per stop,
+     * because the array is in BSS and cannot be enumerated statically. */
+    for (size_t i = 0; i < ARRAY_SIZE(z63_ispband); i++) {
+        z63_regwindow_init(OBJECT(machine), sysmem, &s->ispband[i],
+                           z63_ispband[i].name, z63_ispband[i].base,
+                           Z63_ISPBAND_SIZE, z63_ispband_offsets,
+                           ARRAY_SIZE(z63_ispband_offsets));
+        /* Dense: these two are register files the firmware fills with a
+         * loop whose extent is an argument -- 0x40c23974 onward writes
+         * base + 0x284 + 0x10k for k < W1. An enumerated set has a hole at
+         * every k the immediates do not reach, and each hole is a false
+         * stop. See the dense note in nikon-z63-regwindow.h. */
+        s->ispband[i].dense = true;
+    }
+
+    /* The block behind the pointer slot at 0xa02dc3d88, same driver as the
+     * AUX pair. See nikon-z63-blk1524.h. */
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->blk1524, "BLK-0x15240000",
+                       Z63_BLK1524_BASE, Z63_BLK1524_SIZE,
+                       z63_blk1524_offsets, ARRAY_SIZE(z63_blk1524_offsets));
+
+    /* Devices 0x1cf and 0x1d0, a pair the firmware's device table names
+     * together. See nikon-z63-dev1cf.h. */
+    z63_regwindow_init_strided(OBJECT(machine), sysmem, &s->dev1cf,
+                               "DEV-0x1CF", Z63_DEV1CF_BASE, Z63_DEV1CF_SIZE,
+                               Z63_DEV1CF_STRIDE, z63_dev1cf_offsets,
+                               ARRAY_SIZE(z63_dev1cf_offsets));
+
+    /* The CODEC block, offsets read off the call sites of its generic
+     * accessor pair. See nikon-z63-codec.h. */
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->codec, "CODEC",
+                       Z63_CODEC_BASE, Z63_CODEC_SIZE, z63_codec_offsets,
+                       ARRAY_SIZE(z63_codec_offsets));
+
+    /* Devices 0x1cc, 0x1cd and 0x1ce, one table group with one register
+     * set. See nikon-z63-dev1cc.h. */
+    for (size_t i = 0; i < ARRAY_SIZE(z63_dev1cc); i++) {
+        z63_regwindow_init(OBJECT(machine), sysmem, &s->dev1cc[i],
+                           z63_dev1cc[i].name, z63_dev1cc[i].base,
+                           Z63_DEV1CC_SIZE, z63_dev1cc_offsets,
+                           ARRAY_SIZE(z63_dev1cc_offsets));
+    }
 
     /* Register windows in 0x0e000000..0x0e210000 (see z63_win_read). The
      * gaps between them are deliberately left unmapped so an address in a
@@ -2830,22 +3593,18 @@ static void z63_init(MachineState *machine)
         }
     }
 
-    /* The 0x0c850000 / 0x16808000 bank pair (see Z63_PAIR_A_BASE). Same
-     * accessor as the EMIO windows: accepted whole and stored word by word. */
-    {
-        Z63Win *w = s->pair;
-        unsigned i;
-
-        w[0].name = "PAIR-A"; w[0].base = Z63_PAIR_A_BASE;
-        w[0].size = Z63_PAIR_A_SIZE; w[0].words = s->pair_a_words;
-        w[1].name = "PAIR-B"; w[1].base = Z63_PAIR_B_BASE;
-        w[1].size = Z63_PAIR_B_SIZE; w[1].words = s->pair_b_words;
-        for (i = 0; i < Z63_PAIR_INST; i++) {
-            memory_region_init_io(&w[i].region, OBJECT(machine), &z63_win_ops,
-                                  &w[i], w[i].name, w[i].size);
-            memory_region_add_subregion(sysmem, w[i].base, &w[i].region);
-        }
-    }
+    /*
+     * The 0x0c850000 and 0x16807000 banks are the two XDMAC controllers.
+     * They used to be plain storage called PAIR-A and PAIR-B; the firmware's
+     * own descriptors at 0xa0280d388 name their channels, register bases and
+     * interrupts, and nikon-z63-xdmac.h has the evidence and the limits.
+     */
+    z63_xdmac_init(OBJECT(machine), sysmem, s->gic, &s->xdmac[0],
+                   "XDMAC-PERI", Z63_PAIR_A_BASE, Z63_PAIR_A_SIZE, 0x10,
+                   Z63_GIC_SPI(Z63_SPI_PERI_XDMAC_0), s->pair_a_words);
+    z63_xdmac_init(OBJECT(machine), sysmem, s->gic, &s->xdmac[1],
+                   "XDMAC-EXS", Z63_PAIR_B_BASE, Z63_PAIR_B_SIZE, 0x1010,
+                   Z63_GIC_SPI(Z63_SPI_EXS_XDMAC_0), s->pair_b_words);
 
     /* Video pipeline register array (see z63_vpipe_read). */
     memory_region_init_io(&s->vpipe_region, OBJECT(machine), &z63_vpipe_ops, s,
@@ -2895,20 +3654,108 @@ static void z63_init(MachineState *machine)
                      (uint64_t)Z63_TOP_BASE, s->soc_revision, s->soc_chip_id);
 
         memcpy(ram + (Z63_IMAGE_LOAD_BASE - Z63_IMAGE_WINDOW_BASE), buf, len);
-        g_free(buf);
         error_report("Z63: loaded %zu bytes at 0x%08" PRIx64
                      ", entry rvbar=0x%08" PRIx64,
                      (size_t)len, (uint64_t)Z63_IMAGE_LOAD_BASE,
                      (uint64_t)Z63_IMAGE_ENTRY);
 
-        /* Boot ROM patches, applied after the copy (see above). */
-        memcpy(ram, z63_boot_header, sizeof(z63_boot_header));
+        /*
+         * The loader band, 0x40000000-0x40160000.
+         *
+         * With -machine loader=<file> this is the body's own content and the
+         * boot header comes with it. Without it the band is zeros and only
+         * the synthesised 0x40-byte header stands in -- which is enough to
+         * boot the image but not enough to call into the band, because the
+         * image's boot-ROM service page does exactly that.
+         */
+        if (s->loader_file) {
+            gchar *lbuf = NULL;
+            gsize llen = 0;
+            GError *lerr = NULL;
+            const size_t want = Z63_IMAGE_LOAD_BASE - Z63_IMAGE_WINDOW_BASE;
+
+            if (!g_file_get_contents(s->loader_file, &lbuf, &llen, &lerr)) {
+                error_report("Z63: cannot read loader '%s': %s",
+                             s->loader_file, lerr->message);
+                exit(1);
+            }
+            if (llen != want && llen < want) {
+                error_report("Z63: loader '%s' is %zu bytes; needs either "
+                             "exactly 0x%zx or a dump of the window from "
+                             "0x40000000 that is at least that long",
+                             s->loader_file, (size_t)llen, want);
+                exit(1);
+            }
+            if (memcmp(lbuf, z63_boot_header, sizeof(z63_boot_header)) != 0) {
+                error_report("Z63: loader '%s' disagrees with the boot header "
+                             "this board synthesises; the file is from a "
+                             "different build or is not a dump of "
+                             "0x40000000. Refusing to guess which is right.",
+                             s->loader_file);
+                exit(1);
+            }
+            memcpy(ram, lbuf, want);
+            g_free(lbuf);
+            error_report("Z63: loaded the loader band 0x%08" PRIx64
+                         "-0x%08" PRIx64 " from '%s' (header matches)",
+                         (uint64_t)Z63_IMAGE_WINDOW_BASE,
+                         (uint64_t)Z63_IMAGE_LOAD_BASE, s->loader_file);
+        } else {
+            /* Boot ROM patches, applied after the copy (see above). */
+            memcpy(ram, z63_boot_header, sizeof(z63_boot_header));
+            error_report("Z63: no -machine loader=<file>: 0x%08" PRIx64
+                         "-0x%08" PRIx64 " reads as zeros and only the "
+                         "0x%zx-byte boot header stands in",
+                         (uint64_t)Z63_IMAGE_WINDOW_BASE,
+                         (uint64_t)Z63_IMAGE_LOAD_BASE,
+                         sizeof(z63_boot_header));
+        }
+
+        /* The loader's "Program Load" step -- see z63_image_in_dram. */
+        if (s->image_in_dram) {
+            uint8_t *dram = memory_region_get_ram_ptr(&s->dram);
+
+            for (size_t i = 0; i < ARRAY_SIZE(z63_image_in_dram); i++) {
+                const Z63ImagePlacement *w = &z63_image_in_dram[i];
+                uint64_t img_off = w->va - Z63_IMAGE_LOAD_BASE;
+                uint64_t n = w->len;
+
+                if (w->va < Z63_IMAGE_LOAD_BASE || img_off >= len) {
+                    error_report("Z63: image window 0x%08" PRIx64 " is not "
+                                 "inside this image -- not placed",
+                                 w->va);
+                    continue;
+                }
+                if (img_off + n > len) {
+                    n = len - img_off;
+                }
+                if (w->pa < Z63_DRAM_BASE ||
+                    w->pa + n > Z63_DRAM_BASE + Z63_DRAM_SIZE) {
+                    error_report("Z63: DRAM destination 0x%09" PRIx64
+                                 " is outside the modelled window -- "
+                                 "not placed", w->pa);
+                    continue;
+                }
+                memcpy(dram + (w->pa - Z63_DRAM_BASE), buf + img_off, n);
+                error_report("Z63: placed image VA 0x%08" PRIx64 "+0x%" PRIx64
+                             " at PA 0x%09" PRIx64 " (the loader's job; the "
+                             "firmware's initial page tables map it there)",
+                             w->va, n, w->pa);
+            }
+        }
+        g_free(buf);
+        /* Written into the backing, not through the address space: the
+         * window is a ROM device now, so an address-space write would be a
+         * guest write to NOR and would stop the machine. It is also the
+         * truthful shape -- on the body this table is part of the flashed
+         * image or comes from RAM; nothing writes NOR at run time. */
         for (int i = 0; i < num_cpu; i++) {
             uint64_t typer_addr = Z63_GIC_REDIST_BASE + (uint64_t)i * 0x20000
                                   + 0x14;
             uint64_t typer_le = cpu_to_le64(typer_addr);
-            cpu_physical_memory_write(Z63_CPU_TABLE_ADDR + i * 8,
-                                      &typer_le, sizeof(typer_le));
+
+            memcpy(ram + (Z63_CPU_TABLE_ADDR - Z63_IMAGE_WINDOW_BASE) + i * 8,
+                   &typer_le, sizeof(typer_le));
         }
     } else {
         error_report("Z63: -bios <eg2010_0200i1.bi> is required");
@@ -2921,6 +3768,7 @@ static void z63_machine_instance_init(Object *obj)
     NikonZ63State *s = NIKON_Z63(obj);
 
     s->soc_revision = Z63_SOC_REVISION_DEFAULT;
+    s->image_in_dram = true;   /* what the loader does on the body */
     s->soc_chip_id = Z63_SOC_CHIP_ID_DEFAULT;
 }
 
@@ -2989,6 +3837,77 @@ static void z63_prop_set_li_image(Object *obj, const char *value, Error **errp)
 
     g_free(s->li_image);
     s->li_image = g_strdup(value);
+}
+
+static void z63_prop_get_gpio_input(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    uint64_t value = s->gpio_input_level;
+
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void z63_prop_set_gpio_input(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    uint64_t value;
+
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+    if (value > UINT32_MAX) {
+        error_setg(errp, "gpio-input-level must fit in 32 bits");
+        return;
+    }
+    s->gpio_input_level = value;
+    s->gpio_input_level_set = true;
+}
+
+static char *z63_prop_get_snor_user(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->snor_user_file);
+}
+
+static void z63_prop_set_snor_user(Object *obj, const char *value,
+                                   Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->snor_user_file);
+    s->snor_user_file = g_strdup(value);
+}
+
+static bool z63_prop_get_image_in_dram(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return s->image_in_dram;
+}
+
+static void z63_prop_set_image_in_dram(Object *obj, bool value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    s->image_in_dram = value;
+}
+
+static char *z63_prop_get_loader(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->loader_file);
+}
+
+static void z63_prop_set_loader(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->loader_file);
+    s->loader_file = g_strdup(value);
 }
 
 static bool z63_prop_get_rom_page_stub(Object *obj, Error **errp)
@@ -3068,6 +3987,53 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "Members are identified by content and the device tree is patched "
         "with the initramfs range before it is written; no CPU is started. "
         "Nothing is fabricated: an unrecognised container is a fatal error.");
+    object_class_property_add(oc, "gpio-input-level", "uint64",
+                              z63_prop_get_gpio_input,
+                              z63_prop_set_gpio_input, NULL, NULL);
+    object_class_property_set_description(oc, "gpio-input-level",
+        "Answer every GPIO bank's input register (+0x010) with this word "
+        "instead of what the guest last wrote. A measurement knob, not a "
+        "model: the real values are per pin and are not known here. Use it "
+        "to find out whether an input this board holds at zero is gating "
+        "something, then replace it with the pin's actual value. Unset by "
+        "default, which keeps the previous behaviour exactly.");
+    object_class_property_add_str(oc, "snor-user", z63_prop_get_snor_user,
+                                  z63_prop_set_snor_user);
+    object_class_property_set_description(oc, "snor-user",
+        "A 0x2680000-byte image for the serial NOR beyond the firmware "
+        "(0x45980000-0x48000000, SNOR_USER). Those partitions hold "
+        "factory-written per-unit bodies that are in no firmware package, so "
+        "without this the region reads as zeros and the readers reject every "
+        "body. z63-tools/snor_user_input.py builds the minimum the firmware's "
+        "own validator checks -- four bytes of `ENDM` per partition trailer "
+        "and nothing else, which is framing and not calibration. "
+        "z63-tools/snor_user_extract.py instead takes the real content out "
+        "of a full NOR dump, which is per-unit data from a particular body. "
+        "This board cannot tell the two apart; the tools record which.");
+    object_class_property_add_bool(oc, "image-in-dram",
+                                   z63_prop_get_image_in_dram,
+                                   z63_prop_set_image_in_dram);
+    object_class_property_set_description(oc, "image-in-dram",
+        "Place the image in DRAM at the three addresses the firmware's own "
+        "initial page tables map parts of its text to (0xa15c00000, "
+        "0xa16600000, 0xa17200000). On the body the loader does this; this "
+        "board otherwise only puts the image in the NOR window, so those "
+        "windows read as zeros and a branch into them fetches 0x00000000. "
+        "See z63_image_in_dram for the measured map and what is a declared "
+        "choice. On by default; off reproduces the earlier behaviour.");
+    object_class_property_add_str(oc, "loader", z63_prop_get_loader,
+                                  z63_prop_set_loader);
+    object_class_property_set_description(oc, "loader",
+        "The 0x160000 bytes below the SOLID image (0x40000000-0x40160000), "
+        "which the partition table calls the loader. It is not in the update "
+        "package -- that holds only the image and the Linux component -- so "
+        "without this the band reads as zeros and anything the image calls "
+        "down there executes `udf`. Give either exactly 0x160000 bytes or a "
+        "whole dump of the window from 0x40000000, of which the first "
+        "0x160000 is used. The boot header the board otherwise synthesises "
+        "comes from the file instead, and the board checks the two agree. "
+        "A dump read out of a running body is that body's resident loader, "
+        "which is not the same thing as what is in its flash at reset.");
     object_class_property_add_bool(oc, "rom-page-stub",
                                    z63_prop_get_rom_page_stub,
                                    z63_prop_set_rom_page_stub);

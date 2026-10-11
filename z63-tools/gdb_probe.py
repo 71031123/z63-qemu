@@ -15,6 +15,11 @@ on /tmp/bt-qmp.sock while it runs. Environment:
   DUMP=n       also dump n bytes of the stack as u32
   KEYS="t:keys;t:keys"  set -machine mcu-keys at t seconds (host time)
   WATCH=a:n    write watchpoint (unreliable in this setup -- see plan.md)
+  ATTACH=1     do not start QEMU: attach to a machine already running with
+               -gdb tcp:127.0.0.1:41234 (<qemu> <machine opts> <eg> are
+               ignored; pass "-"), and detach at the end, which resumes it.
+               The A53s are the stub's process 1, attached by default; the
+               body MCU's M4 is process 2 (z63-tools/mcu_probe.py).
 
 Hits on any CPU are reported; the breakpoint is stepped over and re-armed.
 """
@@ -32,11 +37,13 @@ qemu, mopts, eg, secs, addrs = sys.argv[1:6]
 maxhits = int(sys.argv[6]) if len(sys.argv) > 6 else 4
 addrs = [int(a, 16) for a in addrs.split(",") if a]
 port = 41234
-q = subprocess.Popen([qemu, "-machine", mopts, "-cpu", "cortex-a53", "-smp", "4",
-                      "-bios", eg, "-serial", "null", "-monitor", "none",
-                      "-display", "none", "-gdb", "tcp:127.0.0.1:%d" % port, "-S",
-                      "-qmp", "unix:/tmp/bt-qmp.sock,server=on,wait=off"],
-                     stdout=subprocess.DEVNULL, stderr=open("/tmp/bt.log", "w"))
+ATTACH = os.environ.get("ATTACH")
+q = None if ATTACH else subprocess.Popen(
+    [qemu, "-machine", mopts, "-cpu", "cortex-a53", "-smp", "4",
+     "-bios", eg, "-serial", "null", "-monitor", "none",
+     "-display", "none", "-gdb", "tcp:127.0.0.1:%d" % port, "-S",
+     "-qmp", "unix:/tmp/bt-qmp.sock,server=on,wait=off"],
+    stdout=subprocess.DEVNULL, stderr=open("/tmp/bt.log", "w"))
 
 class Rsp:
     def __init__(self):
@@ -65,6 +72,8 @@ class Rsp:
 
 r = Rsp()
 r.cmd("qSupported")
+if ATTACH:
+    r.cmd("?")
 for a in addrs:
     print("Z1", hex(a), r.cmd("Z1,%x,4" % a))
 WATCH = os.environ.get("WATCH")        # "addr:len" write watchpoint
@@ -149,4 +158,11 @@ while time.time() < deadline and hits < maxhits:
     if WATCH:
         r.cmd("Z2,%s,%s" % (wa, wl))
     r.send(b"c")
-q.kill()
+if q:
+    q.kill()
+else:
+    r.s.sendall(b"\x03")                # running: stop it before talking
+    r.recv(timeout=10)
+    for a in addrs:
+        r.cmd("z1,%x,4" % a)
+    r.cmd("D")                          # resumes the machine

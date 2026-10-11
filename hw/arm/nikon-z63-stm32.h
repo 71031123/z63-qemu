@@ -105,6 +105,7 @@ typedef struct Z63Stm32Spi {
     uint32_t seen;                  /* probe: one bit per register touched */
     uint32_t dr;                    /* last word handed back on a DR read */
     uint64_t words_out, words_in;   /* probe: DR writes / reads */
+    unsigned enables;               /* CR1.SPE 0 -> 1, for the log */
     /* The peer on the other end of this bus, if one is wired up. A word
      * written to DR is handed to it and the word it returns is what the
      * next DR read sees -- which is what full duplex means. NULL is an
@@ -230,15 +231,19 @@ static const int z63_stm32_tim_irq[4] = { 28, 29, 30, 50 };
  * TIM1/TIM8 extras -- RCR, BDTR, complementary outputs -- are not
  * modelled). APB2 timers run at 180 MHz, APB1 ones at 90 MHz. irq < 0
  * names a shared vector: -1 is 25 (TIM1_UP/TIM10), -2 is 44 (TIM8_UP/
- * TIM13). The application reads TIM11 at pc 0x080522ca. */
+ * TIM13). The application reads TIM11 at pc 0x080522ca. cc is TIM1's and
+ * TIM8's separate capture/compare vector (27, 46): the SbCtl task's 5000-
+ * tick transfer timeout is a TIM1 channel 2 match, which on the update
+ * vector reached nobody. */
 static const struct {
     const char *name;
     hwaddr base;
     int irq;
     uint64_t hz;
+    int cc;
 } z63_stm32_tim_more[10] = {
-    { "tim1",  0x40010000, -1, 180000000 },
-    { "tim8",  0x40010400, -2, 180000000 },
+    { "tim1",  0x40010000, -1, 180000000, 27 },
+    { "tim8",  0x40010400, -2, 180000000, 46 },
     { "tim9",  0x40014000, 24, 180000000 },
     { "tim10", 0x40014400, -1, 180000000 },
     { "tim11", 0x40014800, 26, 180000000 },
@@ -1593,6 +1598,21 @@ static void z63_stm32_spi_note(Z63Stm32Spi *sp, hwaddr off, bool write)
                  (unsigned)off, z63_stm32_pc());
 }
 
+/* The SPI's interrupt (RM0386 26.3.11), level-sensitive as on the part:
+ * TXE with CR2.TXEIE or RXNE with CR2.RXNEIE, while CR1.SPE is set. Both
+ * flags always read set here (see the SR read below), so enabling either
+ * interrupt enters the handler at once and a HAL interrupt-driven transfer
+ * moves one word per entry until it disables the interrupt again. That is
+ * how the SbCtl task's transfers on SPI3 finish; without the line its HAL
+ * send waited for a TXE interrupt that never came. No error is ever
+ * raised, so ERRIE alone asserts nothing -- which matters for SPI1/2/4,
+ * whose CR2 holds ERRIE beside their DMA enables. */
+static void z63_stm32_spi_irq_update(Z63Stm32Spi *sp)
+{
+    qemu_set_irq(sp->irq, (sp->r[Z63_SPI_CR1 / 4] & 0x40) &&
+                          (sp->r[Z63_SPI_CR2 / 4] & 0xc0));
+}
+
 static uint64_t z63_stm32_spi_read(void *opaque, hwaddr off, unsigned size)
 {
     Z63Stm32Spi *sp = opaque;
@@ -1631,6 +1651,7 @@ static void z63_stm32_spi_write(void *opaque, hwaddr off, uint64_t value,
          * peer the bus is unconnected, and an unconnected MISO reads 0. */
         sp->words_out++;
         sp->dr = sp->peer ? sp->peer(sp->peer_opaque, sp->inst, value) : 0;
+        z63_stm32_spi_irq_update(sp);
         return;
     }
     if (off < sizeof(sp->r)) {
@@ -1641,10 +1662,15 @@ static void z63_stm32_spi_write(void *opaque, hwaddr off, uint64_t value,
             /* Enabling the SPI raises a request line, as on the part; if a
              * stream is already armed for this instance, that is the moment
              * the link starts moving. */
-            error_report("Z63_STM32: SPI%u enabled (CR1.SPE set) pc=0x%08x",
-                         sp->inst + 1, z63_stm32_pc());
+            if (++sp->enables <= 4) {
+                error_report("Z63_STM32: SPI%u enabled (CR1.SPE set) "
+                             "pc=0x%08x%s", sp->inst + 1, z63_stm32_pc(),
+                             sp->enables == 4 ? " (further enables not "
+                             "named)" : "");
+            }
             z63_stm32_dma_kick(sp->mcu);
         }
+        z63_stm32_spi_irq_update(sp);
         return;
     }
     z63_stm32_stop("SPI", z63_stm32_spi_base[sp->inst] + off, size, true,
@@ -2438,6 +2464,9 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
         SysBusDevice *sbd;
 
         object_initialize_child(owner, name, &m->tim[i], TYPE_STM32F2XX_TIMER);
+        /* See "ccr-wraps" in hw/timer/stm32f2xx_timer.c: the switch
+         * service's first snapshot is a TIM10 match beyond ARR. */
+        qdev_prop_set_bit(DEVICE(&m->tim[i]), "ccr-wraps", true);
         qdev_prop_set_uint64(DEVICE(&m->tim[i]), "clock-frequency",
                              Z63_STM32_TIM_HZ);
         sbd = SYS_BUS_DEVICE(&m->tim[i]);
@@ -2488,6 +2517,9 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
 
         object_initialize_child(owner, name, &m->tim_more[i],
                                 TYPE_STM32F2XX_TIMER);
+        /* See "ccr-wraps" in hw/timer/stm32f2xx_timer.c: the switch
+         * service's first snapshot is a TIM10 match beyond ARR. */
+        qdev_prop_set_bit(DEVICE(&m->tim_more[i]), "ccr-wraps", true);
         qdev_prop_set_uint64(DEVICE(&m->tim_more[i]), "clock-frequency",
                              z63_stm32_tim_more[i].hz);
         sbd = SYS_BUS_DEVICE(&m->tim_more[i]);
@@ -2504,6 +2536,10 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
             line = qdev_get_gpio_in(DEVICE(&m->tim_or[g]), shared[g]++);
         }
         sysbus_connect_irq(sbd, 0, line);
+        if (z63_stm32_tim_more[i].cc) {
+            sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(armv7m,
+                                               z63_stm32_tim_more[i].cc));
+        }
     }
 
     /* serial[i], when given, is the host end of USART i (the standalone

@@ -28,6 +28,7 @@
 #include "hw/timer/stm32f2xx_timer.h"
 #include "migration/vmstate.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu/module.h"
 
 #ifndef STM_TIMER_ERR_DEBUG
@@ -58,6 +59,21 @@ static void stm32f2xx_timer_set_alarm(STM32F2XXTimerState *s, int64_t now);
  * channel-1-only version this replaces fired every CCR1 * (PSC + 1) ticks
  * from the write, which for CCRx = CNT + n is a delay of CNT + n.)
  *
+ * One declared deviation, off unless the board sets "ccr-wraps": with it, a
+ * CCRx beyond ARR matches at CCRx mod (ARR + 1) instead of never. The
+ * Z 6III body MCU's switch service arms TIM10 (ARR = 499) at CCR1 = CNT +
+ * 500 for the first snapshot of its switches, and nothing else takes that
+ * snapshot or sends the EXPEED a key report; RM0386 says such a match
+ * never happens, yet the camera evidently gets its key report. Until that
+ * is explained, the board asks for the reading that makes the firmware's
+ * "one period later" mean what it plainly intends. Each channel that uses
+ * it is named once on stderr.
+ *
+ * The match interrupt goes out on sysbus IRQ 1 when that is connected --
+ * TIM1 and TIM8 have a capture/compare vector of their own on the part
+ * (TIM1_CC, TIM8_CC) -- and on IRQ 0 with the update event otherwise, which
+ * is the one vector the general-purpose timers have.
+ *
  * Matches are settled lazily: cc_seen_ns is the time up to which they have
  * been accounted, and stm32f2xx_timer_cc_sync() settles (cc_seen_ns, now]
  * before SR is read and before any register is written, with the settings
@@ -84,8 +100,25 @@ static bool stm32f2xx_timer_oc(STM32F2XXTimerState *s, unsigned ch)
 {
     uint32_t ccmr = ch < 2 ? s->tim_ccmr1 : s->tim_ccmr2;
 
-    return !((ccmr >> (8 * (ch & 1))) & 3) &&
-           stm32f2xx_timer_ccr(s, ch) <= s->tim_arr;
+    if ((ccmr >> (8 * (ch & 1))) & 3) {
+        return false;                           /* an input channel */
+    }
+    if (stm32f2xx_timer_ccr(s, ch) <= s->tim_arr) {
+        return true;
+    }
+    if (!s->ccr_wraps) {
+        return false;                           /* RM0386: never reached */
+    }
+    if (!(s->ccr_wraps_named & (1u << ch))) {
+        s->ccr_wraps_named |= 1u << ch;
+        g_autofree char *path = object_get_canonical_path(OBJECT(s));
+
+        warn_report("%s: CCR%u = %u is beyond ARR = %u; matching it at "
+                    "CCR mod (ARR + 1), the declared deviation \"ccr-wraps\" "
+                    "asks for", path, ch + 1, stm32f2xx_timer_ccr(s, ch),
+                    s->tim_arr);
+    }
+    return true;
 }
 
 static inline int64_t stm32f2xx_ns_to_ticks(STM32F2XXTimerState *s, int64_t t);
@@ -108,7 +141,8 @@ static uint64_t stm32f2xx_timer_cc_due(STM32F2XXTimerState *s, unsigned ch,
     if (pos < 0) {
         pos += period;
     }
-    d = ((int64_t)stm32f2xx_timer_ccr(s, ch) - pos + period) % period;
+    d = ((int64_t)(stm32f2xx_timer_ccr(s, ch) % period) - pos + period) %
+        period;
     return d ? d : period;
 }
 
@@ -130,7 +164,7 @@ static void stm32f2xx_timer_cc_sync(STM32F2XXTimerState *s, int64_t now)
         }
     }
     if (irq) {
-        qemu_irq_pulse(s->irq);
+        qemu_irq_pulse(s->cc_irq ? s->cc_irq : s->irq);
     }
 }
 
@@ -270,9 +304,20 @@ static uint64_t stm32f2xx_timer_read(void *opaque, hwaddr offset,
         return s->tim_ccmr2;
     case TIM_CCER:
         return s->tim_ccer;
-    case TIM_CNT:
-        return stm32f2xx_ns_to_ticks(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) -
-               s->tick_offset;
+    case TIM_CNT: {
+        /* The counter runs 0..ARR and wraps (RM0386 18.3.2), so that is
+         * what it reads: the firmware's delays are CCRx = CNT + n, and an
+         * unwrapped count put them anywhere in the 16-bit range. */
+        int64_t c = stm32f2xx_ns_to_ticks(s,
+                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) - s->tick_offset;
+        int64_t period = (int64_t)s->tim_arr + 1;
+
+        if (!s->tim_arr) {
+            return c;
+        }
+        c %= period;
+        return c < 0 ? c + period : c;
+    }
     case TIM_PSC:
         return s->tim_psc;
     case TIM_ARR:
@@ -433,6 +478,8 @@ static const VMStateDescription vmstate_stm32f2xx_timer = {
 };
 
 static const Property stm32f2xx_timer_properties[] = {
+    DEFINE_PROP_BOOL("ccr-wraps", struct STM32F2XXTimerState, ccr_wraps,
+                     false),
     DEFINE_PROP_UINT64("clock-frequency", struct STM32F2XXTimerState,
                        freq_hz, 1000000000),
 };
@@ -442,6 +489,7 @@ static void stm32f2xx_timer_init(Object *obj)
     STM32F2XXTimerState *s = STM32F2XXTIMER(obj);
 
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->cc_irq);
 
     memory_region_init_io(&s->iomem, obj, &stm32f2xx_timer_ops, s,
                           "stm32f2xx_timer", 0x400);

@@ -77,7 +77,7 @@ Five independent confirmations, each from the code:
 
 | Window | Driven by | What it is |
 |---|---|---|
-| 0x17800000–0x178010FF | 0x40c5deb4–0x40c5e934 | **Not storage.** Disjoint code region; see §8 |
+| 0x17800000–0x17802FFF | 0x40c5cf9c–0x40c5e9a0 | **NAND flash controller** (Cadence HPNFC), SPI 105 `EXS_NF`; not the card path. See §8 and `nikon-z63-nand.h` |
 | **0x17820000–0x17820FFF** | 0x4028d24c–0x4029acfc | **SDIO**: SD host controller, standard set at +0x000, vendor/PHY at +0x100–0x250 |
 | **0x17828000–0x178281FF** | 0x4028ecd4, 0x4029b834, 0x402a2bf0, 0x402a2d14 | **UHS2_1 lower page**, most likely the F_SDH30 set of the UHS-II slot. Five registers used |
 | **0x17828200–0x178283FF** | 0x4029b154–0x402a39a8 | **UHS2_1 / F_SDH40**: SD-4.x standard set at +0x000 with the UHS-II block at +0x080, vendor at +0x100 |
@@ -343,10 +343,17 @@ The three other windows in 0x17800000–0x17900000 are driven by a code
 region that shares nothing with the SD HAL (0x4028c000–0x402a4000). The
 split is clean — not one function touches both:
 
-* **0x17800000–0x178010FF**, driven by 0x40c5deb4–0x40c5e934. Example:
+* **0x17800000–0x17802FFF**, driven by 0x40c5cf9c–0x40c5e9a0. Example:
   0x40c5e230 writes 0x17800114 = 0x80000000, 0x17800130 = 0xFF,
   0x17800154 = 0xFF, 0x17800440 = 0x0001005F and routes two bits of
-  0x17800814 into 0x1780043C. No identification attempted.
+  0x17800814 into 0x1780043C. **Identified later: a Cadence NAND flash
+  controller** (the block Linux's `cadence-nand-controller.c` drives) --
+  CMD_REG0..3 at +0x000, CMD_STATUS at +0x014 with COMP/FAIL at bits 15/14,
+  CTRL_STATUS INIT_COMP at +0x118 bit 9, COMMON_SET at +0x1008, PHY at
+  +0x2000 -- on SPI 105, which the image's name table calls `EXS_NF`. It
+  holds the firmware's own "ANAND" store, driven by task STSQNAND. It is
+  storage after all, just not the card path. `hw/arm/nikon-z63-nand.h` has
+  the evidence and the model.
 * **0x17840000–0x17842840**, driven by 0x40c5ea9c–0x40c6023c. Example:
   0x40c5ea9c decodes 0x17840600 bits 6,7,15,16,17 into a small state code
   and writes 0x20000 back to clear one. The brief lists 0x17840058 and

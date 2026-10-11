@@ -69,10 +69,34 @@
  * completion sets is not established -- the handler keeps all four and tests
  * none -- so bit 0 is used and nothing is claimed about the other three.
  *
- * The configuration fields at +0x0c, +0x10 and +0x14 are stored and ignored:
- * they describe burst size, address increment and endianness, and this model
- * copies bytes in order regardless. A transfer whose correctness depends on
- * them will be wrong, and nothing here would notice.
+ * Addresses
+ * ---------
+ * Source and destination are bus addresses. Below 0x40000000 a bus address
+ * is the physical one -- the firmware's own converter, sub_402015B8, returns
+ * those unchanged. Above, they go through the controller's NoC window
+ * group (nikon-z63-noc.h): sub_40CAA5FC registers group 1's windows (ids
+ * 16-27) and group 2's (ids 28-39) for the two controllers, reads on even
+ * slots and writes on odd ones, which is ../z9-qemu's reading of the same
+ * SoC (PERI on group 1, EXS on group 2). Until the windows existed every
+ * DRAM buffer reached this model untranslated, which only worked because
+ * the failed window lookup left the CPU address in place.
+ *
+ * One DECLARED CHOICE: a source inside the image window
+ * (0x40000000-0x48000000) that no window turns into DRAM is read where it
+ * stands. That is sub_40D710DC's copy of 0x40195000, through windows the
+ * firmware points at 0xF00000000 (ids 16, 17, 22, 23) -- an aperture whose
+ * meaning on the DMA side is not measured. Anything else unresolved stops.
+ *
+ * The configuration words at +0x0c (source) and +0x10 (destination) are,
+ * per sub_40C1B4D8: width log2 in bits 17:16, burst in 11:8, bit 2 address
+ * fixed, bit 0 unknown. Only bit 2 of the source is acted on: sub_40CAB55C,
+ * the DMA memset, broadcasts its byte into the channel's 8-byte slot at
+ * 0x16807f00 + 8 * channel and points a fixed, 8-byte-wide source at it
+ * (0x30f04 against the destination's 0x30f00), so a fixed source repeats one
+ * width unit across the transfer -- and must be that slot, since it is the
+ * only fixed source the firmware is known to use. A fixed destination
+ * stops. Burst and endianness are ignored; a transfer that depends on them
+ * will be wrong and nothing here would notice.
  */
 
 #ifndef HW_ARM_NIKON_Z63_XDMAC_H
@@ -87,7 +111,11 @@
 #define Z63_XDMAC_R_LEN      0x00
 #define Z63_XDMAC_R_SRC      0x04
 #define Z63_XDMAC_R_DST      0x08
+#define Z63_XDMAC_R_SCFG     0x0c
+#define Z63_XDMAC_R_DCFG     0x10
 #define Z63_XDMAC_R_CTRL     0x18
+#define Z63_XDMAC_FIXED      (1u << 2)
+#define Z63_XDMAC_FILL_SLOTS 0x16807f00ULL     /* 8 bytes per channel */
 #define Z63_XDMAC_R_STATUS   0x20
 /*
  * The run bits are 0 and 1, not bit 28.
@@ -124,7 +152,42 @@ typedef struct Z63XdmacCtrl {
     uint32_t *words;
     qemu_irq irq[Z63_XDMAC_CHANS];
     bool reported[Z63_XDMAC_CHANS];
+    Z63Noc *noc;
+    unsigned noc_group;
 } Z63XdmacCtrl;
+
+/* A transfer address, as this controller's master sees it (see header). */
+static bool z63_xdmac_backed(hwaddr pa, uint64_t len)
+{
+    MemoryRegionSection sec = memory_region_find(get_system_memory(), pa, len);
+    bool ok = sec.mr && int128_get64(sec.size) == len &&
+              (memory_region_is_ram(sec.mr) || memory_region_is_romd(sec.mr));
+
+    if (sec.mr) {
+        memory_region_unref(sec.mr);
+    }
+    return ok;
+}
+
+static bool z63_xdmac_addr(Z63XdmacCtrl *c, uint32_t bus, uint64_t len,
+                           bool write, hwaddr *pa)
+{
+    if (bus < 0x40000000) {
+        /* Physical -- but a device here would be a device feeding DMA,
+         * which no model in this board does, so only memory passes. */
+        *pa = bus;
+        return z63_xdmac_backed(bus, len);
+    }
+    if (z63_noc_translate(c->noc, c->noc_group, write, bus, len, pa) &&
+        *pa >= Z63_DRAM_BASE && *pa + len <= Z63_DRAM_BASE + Z63_DRAM_SIZE) {
+        return true;
+    }
+    if (!write && (uint64_t)bus + len <= 0x48000000) {
+        *pa = bus;                              /* the image window */
+        return true;
+    }
+    return false;
+}
 
 static bool z63_xdmac_channel(Z63XdmacCtrl *c, hwaddr off, unsigned *chan,
                               unsigned *reg)
@@ -157,8 +220,9 @@ static void z63_xdmac_run(Z63XdmacCtrl *c, unsigned chan)
     uint32_t *r = c->words + (c->ch_base +
                               chan * Z63_XDMAC_CH_STRIDE) / 4;
     uint64_t len = (uint64_t)r[Z63_XDMAC_R_LEN / 4] + 1;
-    uint64_t src = r[Z63_XDMAC_R_SRC / 4];
-    uint64_t dst = r[Z63_XDMAC_R_DST / 4];
+    uint32_t sbus = r[Z63_XDMAC_R_SRC / 4];
+    uint32_t dbus = r[Z63_XDMAC_R_DST / 4];
+    hwaddr src, dst;
 
     if (len > Z63_XDMAC_MAX) {
         z63_stop_write("XDMAC (transfer length)", c->base +
@@ -166,17 +230,56 @@ static void z63_xdmac_run(Z63XdmacCtrl *c, unsigned chan)
                        4, len - 1);
         return;
     }
+    uint32_t scfg = r[Z63_XDMAC_R_SCFG / 4], dcfg = r[Z63_XDMAC_R_DCFG / 4];
+    unsigned unit = 1u << ((scfg >> 16) & 3);
+    bool fill = scfg & Z63_XDMAC_FIXED;
+
+    src = sbus;                     /* a fill reads its slot in place */
+
+    if ((dcfg & Z63_XDMAC_FIXED) ||
+        (fill && !(sbus >= Z63_XDMAC_FILL_SLOTS &&
+                   sbus + unit <= Z63_XDMAC_FILL_SLOTS + 8 * 8))) {
+        error_report("Z63_XDMAC: %s channel %u: fixed address (source 0x%08x "
+                     "cfg 0x%x, destination cfg 0x%x) outside the memset "
+                     "path this model knows", c->name, chan, sbus, scfg, dcfg);
+        z63_stop_write("XDMAC (address mode)", c->base + c->ch_base +
+                       chan * Z63_XDMAC_CH_STRIDE + Z63_XDMAC_R_CTRL, 4,
+                       r[Z63_XDMAC_R_CTRL / 4]);
+        return;
+    }
+    if ((!fill && !z63_xdmac_addr(c, sbus, len, false, &src)) ||
+        !z63_xdmac_addr(c, dbus, len, true, &dst)) {
+        error_report("Z63_XDMAC: %s channel %u: %" PRIu64 " bytes 0x%08x -> "
+                     "0x%08x, an address no NoC window of group %u resolves",
+                     c->name, chan, len, sbus, dbus, c->noc_group);
+        z63_stop_write("XDMAC (bus address)", c->base + c->ch_base +
+                       chan * Z63_XDMAC_CH_STRIDE + Z63_XDMAC_R_CTRL, 4,
+                       r[Z63_XDMAC_R_CTRL / 4]);
+        return;
+    }
     if (!c->reported[chan]) {
         c->reported[chan] = true;
         error_report("Z63_XDMAC: %s channel %u first transfer, %" PRIu64
-                     " bytes 0x%09" PRIx64 " -> 0x%09" PRIx64
-                     " (SPI %u). Synchronous; see nikon-z63-xdmac.h.",
-                     c->name, chan, len, src, dst, c->first_intid + chan);
+                     " bytes bus 0x%08x -> 0x%08x = 0x%09" PRIx64 " -> 0x%09"
+                     PRIx64 " (SPI %u). Synchronous; see nikon-z63-xdmac.h.",
+                     c->name, chan, len, sbus, dbus, (uint64_t)src,
+                     (uint64_t)dst, c->first_intid + chan);
     }
     {
         g_autofree uint8_t *buf = g_malloc(len);
 
-        cpu_physical_memory_read(src, buf, len);
+        if (fill) {
+            uint8_t pat[8];
+
+            /* The slot is this window's own storage, so read it there. */
+            address_space_read(&address_space_memory, sbus,
+                               MEMTXATTRS_UNSPECIFIED, pat, unit);
+            for (uint64_t i = 0; i < len; i++) {
+                buf[i] = pat[i % unit];     /* a short tail is truncated */
+            }
+        } else {
+            cpu_physical_memory_read(src, buf, len);
+        }
         cpu_physical_memory_write(dst, buf, len);
     }
     r[Z63_XDMAC_R_LEN / 4] = 0;           /* the handler reads the remainder */
@@ -256,8 +359,11 @@ static const MemoryRegionOps z63_xdmac_ops = {
 static void z63_xdmac_init(Object *owner, MemoryRegion *sysmem, DeviceState *gic,
                            Z63XdmacCtrl *c, const char *name, hwaddr base,
                            unsigned size, unsigned ch_base,
-                           unsigned first_intid, uint32_t *words)
+                           unsigned first_intid, uint32_t *words,
+                           Z63Noc *noc, unsigned noc_group)
 {
+    c->noc = noc;
+    c->noc_group = noc_group;
     c->name = name;
     c->base = base;
     c->size = size;

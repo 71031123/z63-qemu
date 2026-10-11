@@ -8,10 +8,20 @@ waits for the shell prompt, sends each command and prints what comes back.
     LOADER=<dump of 0x40000000> z63-tools/guest_sh.py <components-dir> \
         'ls -l /dev' 'dmesg | tail -20'
 
+With NAND=<image> (and SNOR_USER=<body>) the firmware starts Linux itself:
+the RTOS reads it out of the NAND and hands CPU3 over (nand_provision.py
+makes the image). A shell needs the DEBUG image -- li_debug_console.py --
+because the shipped device tree disables the serial console. Without NAND
+the board's old stand-in loads li directly, which the firmware's own
+hand-off now fights; see z63-tools/frontier.
+
+QEMU_ARGS adds QEMU options (e.g. '-trace gicv3_redist_send_sgi') and
+QEMU_LOG names a file for QEMU's stderr.
+
 Nothing here pokes the guest's memory or pretends a device works: it is the
 same shell a person would get on the body's serial console.
 """
-import os, socket, subprocess, sys, time, tempfile, signal
+import os, shlex, socket, subprocess, sys, time, tempfile, signal
 
 d = sys.argv[1]
 cmds = sys.argv[2:] or ['uname -a']
@@ -23,11 +33,19 @@ sock_path = tempfile.mktemp(prefix='/tmp/z63s', suffix='.sock')
 
 opt = 'nikon-z63'
 opt += (',loader=' + loader) if loader and os.path.exists(loader) else ',rom-page-stub=on'
-opt += ',li-image=%s,cpu3-entry=0xa07800000' % li
+if os.environ.get('SNOR_USER'):
+    opt += ',snor-user=' + os.environ['SNOR_USER']
+if os.environ.get('NAND'):
+    opt += ',nand=' + os.environ['NAND']
+else:
+    opt += ',li-image=%s,cpu3-entry=0xa07800000' % li
 p = subprocess.Popen([qemu, '-machine', opt, '-cpu', 'cortex-a53', '-smp', '4',
                       '-bios', eg, '-serial', 'unix:%s,server=on,wait=off' % sock_path,
-                      '-monitor', 'none', '-display', 'none'],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      '-monitor', 'none', '-display', 'none']
+                     + shlex.split(os.environ.get('QEMU_ARGS', '')),
+                     stdout=subprocess.DEVNULL,
+                     stderr=open(os.environ['QEMU_LOG'], 'w')
+                     if os.environ.get('QEMU_LOG') else subprocess.DEVNULL)
 try:
     for _ in range(100):
         if os.path.exists(sock_path):

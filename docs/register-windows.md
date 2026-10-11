@@ -271,12 +271,14 @@ the state the next round starts from rather than an impression.
   constructor, entry and **start**. The start round had never run before.
   z8-qemu drives these rounds over GDB; this board no longer needs to.
 * **189 tasks exist, named.** Walking the TCB array at 0xa04cf8078 (stride
-  0x480, `+0x10` is `p_tinib`, and the TINIB's `+0x08` exinf carries the
-  name) gives `DISPVDSR`, `DISPOFF`, `TFTDIR`, `TFTEVFSR`, `HDMISRV`,
+  0x80, `+0x10` is `p_tinib`; the TINIB's `+0x08` exinf points at SOLID's
+  task object, whose name is at `+0x1d` -- `z63-tools/tasks.py`) gives `DISPVDSR`, `DISPOFF`, `TFTDIR`, `TFTEVFSR`, `HDMISRV`,
   `HDMIOBS`, `EYEDEV`, `TEMPSRV`, `FILESRV`, `FILESVP`, `FILEWM`, `FILEWP`,
   `CARDPS0/1`, `FILSVEV3/4`, `DSPS0/1/2`, `EXPRTSND`, `EXPRTRCV`,
   `IMPFRCTL`, `IMPFRCTM`, `IPUS` and the rest.
-* **They are idle, not deadlocked.** State low byte: 88 waiting on a data
+* **They are idle, not deadlocked.** (Superseded: measured after the
+  loader round, CPU0 was in a NAND poll that starved its whole core. See
+  "Status, NAND round" in `plan.md`.) State low byte: 88 waiting on a data
   queue, 48 on a mailbox, 40 dormant, 4 runnable, 3 delayed, 2 on an event
   flag. All three RTOS cores sit in the idle task's `WFI` at 0x40190bd8. The
   whole machine makes 4,661 MMIO reads in 40 seconds. Nothing is spinning;
@@ -740,7 +742,7 @@ loop that forces it quoted above the call.
 
 | Window | Base | Shape | Header |
 |---|---|---|---|
-| EXS1780 | 0x17800000 | materialised constant | `nikon-z63-exs1780.h` |
+| EXS1780 | 0x17800000 | materialised constant; since replaced by a behavioural model of the NAND controller it turned out to be | `nikon-z63-nand.h` |
 | EXS1784 | 0x17840000 | materialised constant | `nikon-z63-exs1784.h` |
 | BLK-0x15D8 | 0x15d80000 | materialised constant | `nikon-z63-blk15d8.h` |
 | DSP x3 | 0x1c800000, 0x1d800000, 0x1fc00000 | descriptor `[handle+8]`, bases named by the driver's own handle init at 0x40c0a254 | `nikon-z63-dsp1c80.h` |

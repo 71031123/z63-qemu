@@ -191,6 +191,7 @@ config NIKON_Z63
     default y
     depends on TCG && AARCH64
     select ARM_GIC
+    select SDHCI
 
 config SBSA_REF
     bool

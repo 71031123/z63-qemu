@@ -29,7 +29,13 @@
 # branches into 0x40000000-0x40160000 and finds nothing. Pass it in LOADER
 # (a dump of the window from 0x40000000); the board then needs no stub.
 #
+# SNOR_USER is the per-unit SNOR_USER body (z63-tools/snor_user_extract.py
+# from a full NOR dump). Without it configuration object 28 reads 0 and the
+# module lifecycle desynchronises before it reaches the frontier, so the
+# frontier is recorded with it set.
+#
 #   LOADER=../nikon/out/z63/rtos/eg_z63_0x40000000.bin \
+#   SNOR_USER=snor_user.bin \
 #       z63-tools/smoke.sh <components-dir> [seconds]
 set -e
 cd "$(dirname "$0")/.."
@@ -47,12 +53,20 @@ else
     OPT="rom-page-stub=on"
     echo "note: no LOADER=<dump of 0x40000000>; falling back to the stub."
 fi
+if [ -n "${SNOR_USER:-}" ] && [ -f "$SNOR_USER" ]; then
+    OPT="$OPT,snor-user=$SNOR_USER"
+else
+    echo "note: no SNOR_USER=<per-unit body>; the frontier assumes one."
+fi
 QEMU=./build/qemu-system-aarch64
 [ -x "$QEMU" ] || { echo "no $QEMU -- build first"; exit 1; }
 [ -f "$EG" ] || { echo "no $EG"; exit 1; }
 
 RUN=$(mktemp -d)
-trap 'pkill -f "machine nikon-z63" 2>/dev/null; rm -rf "$RUN"' EXIT
+# Kill only what this script started: a machine someone has open in a
+# window (z63-tools/gui.sh) is not ours to stop.
+RTOS=; FULL=
+trap 'kill $RTOS $FULL 2>/dev/null; rm -rf "$RUN"' EXIT
 
 echo "== 1/2  RTOS alone"
 "$QEMU" -machine "nikon-z63,$OPT" -cpu cortex-a53 -smp 4 \

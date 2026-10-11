@@ -29,7 +29,9 @@
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "ui/console.h"
+#include "ui/input.h"
 #include "qapi/visitor.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "system/reset.h"
 #include "system/runstate.h"
@@ -70,8 +72,12 @@
  * on CPU3). The EL3 boot code wakes CPU3's SGI frame at 0xd140000. */
 #define Z63_GIC_REDIST_BASE 0x0D080000ULL
 #define Z63_NUM_CPU         4
-/* num-irq = internal(32) + SPI lines. DTB-observed max SPI is 216. */
-#define Z63_GIC_NUM_IRQ     256
+/* num-irq = internal(32) + SPI lines, a multiple of 32. The image's own
+ * interrupt-name table (nikon-z63-spi.h) runs to SPI 278 (VMAP, INTID 310);
+ * the Linux DTB only reaches 216, which is what 256 was sized from, and
+ * that left the capture blocks' lines (MIPU 0x10d, MVD 0x134, ...) past
+ * the SPI range, where QEMU takes a line for a PPI and asserts on it. */
+#define Z63_GIC_NUM_IRQ     320
 
 /* GIC GPIO line arithmetic. QEMU's gicv3_set_irq (hw/intc/arm_gicv3.c)
  * gives the layout itself:
@@ -80,13 +86,13 @@
  *     [N..N+31]       PPI/SGI for CPU 0
  *     [N+32..N+63]    PPI/SGI for CPU 1   ...
  *
- * with N = num-irq - GIC_INTERNAL, i.e. 256 - 32 = 224 here. So an SPI n
+ * with N = num-irq - GIC_INTERNAL, i.e. 320 - 32 = 288 here. So an SPI n
  * is line n (not n + 32), and a PPI p of CPU i is line N + i * 32 + p.
  *
  * Both of those were wrong until a WFI deadlock exposed them: the boot
  * armed the virtual timer at 40179df0 and then every CPU sat in the idle
  * loop forever, because PPI 27 was being delivered on line 59 -- SPI 27,
- * a line nothing raises -- instead of line 224 + i * 32 + 27. The UART
+ * a line nothing raises -- instead of line N + i * 32 + 27. The UART
  * SPI was wrong the same way, off by 32. */
 #define Z63_GIC_INTERNAL    32
 #define Z63_GIC_SPI(irq)    (irq)
@@ -327,6 +333,28 @@ static const Z63ImagePlacement z63_image_in_dram[] = {
 #define Z63_DSPMEM_BASE     0x1B000000ULL
 #define Z63_DSPMEM_SIZE     0x00800000
 
+/*
+ * The other DSP memories: the first 8 MiB of the DSP region's 16 MiB slots.
+ *
+ * Measured once the XDMAC translated its bus addresses: through its DMA API
+ * (sub_40C1B4D8, called back from 0x40caafec) the firmware copies 64 KiB
+ * from DRAM to 0x1c200000, 64 KiB to 0x1d200000 and 32 KiB to 0x1f200000
+ * -- each at +0x200000 in its 16 MiB slot, which is where sub_40C2DEF8 puts
+ * the first DSP's program memory (0x1b200000, its data memory at slot +0).
+ * The register files are elsewhere in each slot (0x1c800000, 0x1d800000,
+ * 0x1fc00000), so this is a slot layout, not an offset from them: a first
+ * guess of "registers - 0x600000" placed the last one at 0x1f600000 and the
+ * copy to 0x1f200000 refuted it.
+ *
+ * DECLARED CHOICE, with the first one's caveat: the 8 MiB extent is the
+ * first slot's, itself unmeasured, and a register inside these spans would
+ * be hidden instead of stopping. Slot 0x1e000000 has no measured access
+ * and stays unmapped.
+ */
+static const hwaddr z63_dspmem_more[] = {
+    0x1C000000ULL, 0x1D000000ULL, 0x1F000000ULL,
+};
+
 #define Z63_DRAM_BASE       0xA00000000ULL
 #define Z63_DRAM_SIZE       (1024 * MiB)
 
@@ -540,6 +568,8 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 
 #include "hw/arm/nikon-z63-spi.h"
 #include "hw/arm/nikon-z63-regwindow.h"
+#include "hw/arm/nikon-z63-z9lab.h"
+#include "hw/arm/nikon-z63-stm32.h"
 #include "hw/arm/nikon-z63-storage.h"
 #include "hw/arm/nikon-z63-display.h"
 #include "hw/arm/nikon-z63-scanout.h"
@@ -556,13 +586,27 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 #include "hw/arm/nikon-z63-dev1cf.h"
 #include "hw/arm/nikon-z63-codec.h"
 #include "hw/arm/nikon-z63-dev1cc.h"
+#include "hw/arm/nikon-z63-noc.h"
 #include "hw/arm/nikon-z63-xdmac.h"
-#include "hw/arm/nikon-z63-exs1780.h"
+#include "hw/arm/nikon-z63-nand.h"
+#include "hw/arm/nikon-z63-gfx.h"
 #include "hw/arm/nikon-z63-exs1784.h"
 #include "hw/arm/nikon-z63-blk15d8.h"
 #include "hw/arm/nikon-z63-dsp1c80.h"
 #include "hw/arm/nikon-z63-dsp1b80.h"
 #include "hw/arm/nikon-z63-spibus.h"
+static uint64_t z63_current_pc(void);
+#include "hw/arm/nikon-z63-extint.h"
+#include "hw/arm/nikon-z63-hdmac.h"
+#include "hw/arm/nikon-z63-i2c.h"
+#include "hw/arm/nikon-z63-imu.h"
+#include "hw/arm/nikon-z63-sio.h"
+#include "hw/arm/nikon-z63-mcu.h"
+#include "hw/arm/nikon-z63-stm32.h"    /* the MCU itself, as the board's peer */
+#include "hw/arm/nikon-z63-wlsd.h"
+#include "hw/arm/nikon-z63-stream154c.h"
+#include "hw/arm/nikon-z63-dev199.h"
+#include "hw/arm/nikon-z63-ispfam.h"
 
 typedef struct NikonZ63State NikonZ63State;
 
@@ -570,12 +614,31 @@ typedef struct Z63DmaBank {
     NikonZ63State *s;
     unsigned bank;
 } Z63DmaBank;
+/*
+ * A handshake wire between the two chips (mcu-wires=). One end is a pin of
+ * the body MCU (nikon-z63-stm32.h), the other a bit of one of the EXPEED's
+ * GPIO_TOP data words: the firmware's pin descriptors name a port and a
+ * bit, and port p's data word is word p of bank 0 (see z63_gpio_read), so
+ * a wire is (bank, bit) on that side. The level is whatever the driving
+ * chip last put there -- the MCU's ODR for its pins, the EXPEED's own GPIO
+ * storage for its ports -- which is all a level-sensitive handshake line
+ * needs. It is a wire, not a direction: either side may be the driver, as
+ * the two firmwares' own uses decide.
+ */
+typedef struct Z63McuWire {
+    uint8_t a53_bank, a53_bit;
+    uint8_t mcu_port, mcu_pin;
+} Z63McuWire;
+
+#define Z63_MCU_WIRES_MAX 16
+
 
 typedef struct NikonZ63State {
     MachineState parent;
 
     MemoryRegion dram;
     MemoryRegion dspmem;
+    MemoryRegion dspmem_more[3];
     MemoryRegion rom;
     MemoryRegion mailbox;
     MemoryRegion boot_header_ram;
@@ -655,11 +718,20 @@ typedef struct NikonZ63State {
     MemoryRegion cfg7;
     uint32_t cfg7_words[Z63_CFG7_SIZE / 4];
 
-    Z63RegWindow spibus;
+    Z63Sio sio;                /* serial-bus controllers, nikon-z63-sio.h */
+    Z63ExtInt extint;          /* EXT_INT edge detector, nikon-z63-extint.h */
+    Z63Mcu mcu;                /* synthetic MCU peer, nikon-z63-mcu.h */
+    Z63RegWindow wlsd_vendor;  /* Linux's SDIO host, nikon-z63-wlsd.h */
+    Z63RegWindow top_sel;      /* TOP +0x500 */
+    Z63RegWindow stream154c;   /* nikon-z63-stream154c.h */
+    Z63RegWindow dev199;       /* nikon-z63-dev199.h */
+    Z63RegWindow ispfam[17];   /* nikon-z63-ispfam.h */
 
     Z63RegWindow aux;
     Z63RegWindow vpipe_ctl;
-    Z63RegWindow exs1780;
+    Z63Nand nand;              /* NAND flash controller, 0x17800000 */
+    Z63Gfx gfx;                /* graphics engine, 0x15540000 */
+    Z63Noc noc;                /* the NoC windows inside vpipe[] */
     Z63RegWindow exs1784;
     Z63RegWindow blk15d8;
     Z63RegWindow dsp1c80[ARRAY_SIZE(z63_dsp1c80)];
@@ -673,6 +745,9 @@ typedef struct NikonZ63State {
     Z63XdmacCtrl xdmac[Z63_XDMAC_CTRLS];
 
     Z63Win emio[3];
+    Z63Hdmac hdmac;            /* 0x0e100000, in place of EMIO-E1 */
+    Z63I2c i2c;                /* 0x0e005000, over EMIO-E0's last page */
+    Z63Imu imu;                /* the posture sensor on I2C bank 3 */
     uint32_t emio_e0_words[Z63_EMIO_E0_SIZE / 4];
     uint32_t emio_e1_words[Z63_EMIO_E1_SIZE / 4];
     uint32_t emio_e2_words[Z63_EMIO_E2_SIZE / 4];
@@ -702,8 +777,28 @@ typedef struct NikonZ63State {
     uint8_t *snor_data;
     char *snor_user_file;        /* display complex, 0x1548C000 */
     char *loader_file;           /* 0x40000000-0x40160000, the loader */
+    char *nand_file;             /* the NAND chip; erased without it */
     bool image_in_dram;          /* place the image where the loader would */
     bool li_wait_ipc;            /* hand Linux over once share_mem is built */
+    bool noc_windows;            /* provision the NoC bus windows */
+    bool mcu_peer;               /* attach the synthetic MCU peer */
+    char *mcu_image;             /* the MCU's own image; nikon-z63-stm32.h */
+    char *mcu_pins;              /* MCU input levels to drive at reset */
+    char *mcu_spi_peer;          /* which SPI is on which serial instance */
+    char *mcu_wires;             /* handshake wires, mcu-wires= */
+    Z63McuWire wires[Z63_MCU_WIRES_MAX];
+    unsigned n_wires;
+    bool wires_parsed;
+    struct Z63McuSpiLink *mcu_spi_link;   /* the bridges, when mcu-spi-peer= */
+    Z63Stm32 real_mcu;           /* the MCU itself, when mcu_image is set */
+    bool real_mcu_built;
+    bool storage_caps_stub;      /* SD capability words, declared values */
+    char *scanout_dump;          /* host-side PPM of the scanout */
+    char *sio_sink;              /* write-only serial sinks, nikon-z63-sio.h */
+    bool z9_capture;             /* nikon-z63-z9lab.h */
+    char *z9_capture_props;
+    char *z9_capture_raw;
+    char *mcu_keys;              /* held keys, nikon-z63-mcu.h */
     QEMUTimer *li_wait_timer;
     Z63Hdmi hdmi;              /* HDMI transmitter, 0x15496000 */
     Z63Usb usb;                /* DWC3 USB device, 0x17880000 */
@@ -1086,6 +1181,11 @@ static void z63_create_dma(NikonZ63State *s)
 static uint64_t z63_unmapped_read(void *opaque, hwaddr addr, unsigned size)
 {
     ARMCPU *cpu = ARM_CPU(current_cpu);
+    uint64_t value;
+
+    if (z63_front_read(addr, size, &value)) {
+        return value;
+    }
     error_report("Z63_UNMAPPED read  addr=0x%09" HWADDR_PRIx " size=%u pc=0x%09" PRIx64
                  " -- stopping (unmodeled device?)", addr, size,
                  cpu ? cpu->env.pc : 0);
@@ -1097,6 +1197,10 @@ static void z63_unmapped_write(void *opaque, hwaddr addr, uint64_t value,
                                unsigned size)
 {
     ARMCPU *cpu = ARM_CPU(current_cpu);
+
+    if (z63_front_write(addr, value, size)) {
+        return;
+    }
     error_report("Z63_UNMAPPED write addr=0x%09" HWADDR_PRIx " size=%u value=0x%" PRIx64
                  " pc=0x%09" PRIx64 " -- stopping (unmodeled device?)",
                  addr, size, value, cpu ? cpu->env.pc : 0);
@@ -1724,6 +1828,118 @@ static bool z63_gpio_offset(hwaddr addr, unsigned size)
            (addr % 0x100) / 4 < Z63_GPIO_WORDS;
 }
 
+/* "B12=a3:2+E3=a3:3+D12=a4:3": this MCU pin and this EXPEED port bit are
+ * the same wire. The separator is "+" because "," belongs to -machine;
+ * inside an entry ":" separates the port bit's two numbers. Parsed once,
+ * and every wire is reported, so a wrong pairing is visible in the log
+ * rather than only in a stall - the same rule mcu-spi-peer= follows. */
+static void z63_wires_parse(NikonZ63State *s)
+{
+    g_auto(GStrv) items;
+
+    s->wires_parsed = true;
+    s->n_wires = 0;
+    if (!s->mcu_wires || !*s->mcu_wires) {
+        return;
+    }
+    items = g_strsplit_set(s->mcu_wires, "+", -1);
+    for (char **it = items; *it; it++) {
+        Z63McuWire w;
+        char mcu[8] = "", wire[8] = "";
+        char port;
+        unsigned pin;
+
+        if (!**it) {
+            continue;
+        }
+        if (sscanf(*it, "%7[^=]=%7s", mcu, wire) != 2 ||
+            sscanf(mcu, "%c%u", &port, &pin) != 2 ||
+            (port = g_ascii_toupper(port)) < 'A' || port > 'K' || pin > 15 ||
+            sscanf(wire, "a%u:%u", &w.a53_bank, &w.a53_bit) != 2 ||
+            w.a53_bank >= Z63_GPIO_BANKS || w.a53_bit > 15) {
+            error_report("mcu-wires: '%s' is not <port><pin>=a<port>:<bit> "
+                         "(e.g. B12=a3:2); ignoring it", *it);
+            continue;
+        }
+        if (s->n_wires == Z63_MCU_WIRES_MAX) {
+            error_report("mcu-wires: more than %u wires; '%s' ignored",
+                         Z63_MCU_WIRES_MAX, *it);
+            continue;
+        }
+        w.mcu_port = port - 'A';
+        w.mcu_pin = pin;
+        s->wires[s->n_wires++] = w;
+        error_report("Z63_MCU_WIRE: P%c%u <-> EXPEED port %u bit %u "
+                     "(declared, see mcu-wires=)",
+                     port, pin, w.a53_bank, w.a53_bit);
+    }
+}
+
+/* What the MCU is putting on a wired line: its ODR bit, the reading a pin
+ * configured as an output gives. Asked every time the EXPEED reads that
+ * port, which needs no callback and cannot miss a change. */
+static uint16_t z63_wires_mcu_levels(NikonZ63State *s, unsigned bank,
+                                     uint16_t value)
+{
+    for (unsigned i = 0; s->real_mcu_built && i < s->n_wires; i++) {
+        Z63McuWire *w = &s->wires[i];
+
+        if (w->a53_bank == bank &&
+            ((s->real_mcu.gpio[w->mcu_port].moder >> (2 * w->mcu_pin)) & 3)
+            == 1) {
+            /* Only an output of the MCU drives the line. A wire whose MCU
+             * end is an input is driven by the EXPEED, and there the
+             * EXPEED's own storage is already the answer -- overlaying the
+             * MCU's ODR bit would mask what the firmware itself put there. */
+            unsigned level = (s->real_mcu.gpio[w->mcu_port].odr >>
+                              w->mcu_pin) & 1;
+
+            value = (value & ~(1u << w->a53_bit)) | (level << w->a53_bit);
+        }
+    }
+    return value;
+}
+
+/* The EXPEED wrote a wired port: hand the bit to the MCU's pin, which is
+ * what that firmware would see on the part (through SYSCFG to EXTI, see
+ * z63_stm32_gpio_drive). */
+static void z63_wires_drive_mcu(NikonZ63State *s, unsigned bank,
+                                uint16_t value)
+{
+    for (unsigned i = 0; s->real_mcu_built && i < s->n_wires; i++) {
+        Z63McuWire *w = &s->wires[i];
+
+        if (w->a53_bank == bank) {
+            z63_stm32_gpio_drive(&s->real_mcu.gpio[w->mcu_port], w->mcu_pin,
+                                 (value >> w->a53_bit) & 1);
+        }
+    }
+}
+
+/* The MCU changed an output pin: on the board that is an edge into the
+ * EXPEED's EXT_INT block (nikon-z63-extint.h). The firmware's own line
+ * descriptors put EXT_INT_n on port 3 bit n, which is why a bank-3 wire
+ * drives line = bit; port 4 has no line named by anything read so far, and
+ * its one wired bit (the ACK line) is polled rather than waited on, so it
+ * is left to the readable level. z63_mcu_lines() does the same job for the
+ * synthetic peer. */
+static void z63_wires_pin_out(void *opaque, unsigned port, unsigned pin,
+                              bool level)
+{
+    NikonZ63State *s = opaque;
+
+    if (!s->wires_parsed) {
+        z63_wires_parse(s);
+    }
+    for (unsigned i = 0; i < s->n_wires; i++) {
+        Z63McuWire *w = &s->wires[i];
+
+        if (w->mcu_port == port && w->mcu_pin == pin && w->a53_bank == 3) {
+            z63_extint_set(&s->extint, w->a53_bit, level);
+        }
+    }
+}
+
 static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
 {
     NikonZ63State *s = opaque;
@@ -1745,7 +1961,22 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
      * is exactly the previous behaviour.
      */
     if (s->gpio_input_level_set && (addr % 0x100) == 0x010) {
-        return s->gpio_input_level;
+        return s->mcu_peer ? z63_mcu_gpio(&s->mcu, 4, s->gpio_input_level)
+                           : s->gpio_input_level;
+    }
+    /* The pins the MCU drives (nikon-z63-mcu.h): port p's data word is at
+     * 4 * p in the first bank. With the real MCU the same wires come from
+     * mcu-wires=, which overlays only the bits that are wired. */
+    if (s->mcu_peer && (addr == 0x00c || addr == 0x010)) {
+        return z63_mcu_gpio(&s->mcu, addr / 4,
+                            s->gpio_config[0][addr / 4]);
+    }
+    if (!s->wires_parsed) {
+        z63_wires_parse(s);
+    }
+    if (s->real_mcu_built && addr < 0x100 && !(addr % 4)) {
+        return z63_wires_mcu_levels(s, addr / 4,
+                                    s->gpio_config[0][addr / 4]);
     }
 
     /*
@@ -1781,6 +2012,15 @@ static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
     config = &s->gpio_config[addr / 0x100][(addr % 0x100) / 4];
     mask = value >> 16;
     *config = (*config & ~mask) | ((uint16_t)value & mask);
+    if (s->mcu_peer && addr < 0x100 && !(addr % 4)) {
+        z63_mcu_gpio_out(&s->mcu, addr / 4, *config);
+    }
+    if (!s->wires_parsed) {
+        z63_wires_parse(s);
+    }
+    if (addr < 0x100 && !(addr % 4)) {
+        z63_wires_drive_mcu(s, addr / 4, *config);
+    }
 }
 
 static const MemoryRegionOps z63_gpio_ops = {
@@ -3296,6 +3536,231 @@ static void z63_machine_reset(MachineState *machine, ResetType type)
 /* Machine init                                                        */
 /* ------------------------------------------------------------------ */
 
+/* The display window's keyboard, as camera buttons (nikon-z63-mcu.h). */
+static void z63_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
+{
+    NikonZ63State *s = NIKON_Z63(qdev_get_machine());
+    InputKeyEvent *key;
+
+    if (evt->type != INPUT_EVENT_KIND_KEY || !s->mcu_peer || !s->mcu.queue) {
+        return;
+    }
+    key = evt->u.key.data;
+    z63_mcu_kbd(&s->mcu, qemu_input_key_value_to_qcode(key->key), key->down);
+}
+
+static const QemuInputHandler z63_kbd_handler = {
+    .name  = "Nikon Z 6III buttons",
+    .mask  = INPUT_EVENT_MASK_KEY,
+    .event = z63_kbd_event,
+};
+
+/* ------------------------------------------------------------------ */
+/* The real MCU's end of the serial link                               */
+/* ------------------------------------------------------------------ */
+/*
+ * nikon-z63-sio.h: the MCU is wired to serial instances 0 and 1, the
+ * firmware runs both in PIO mode, and the MCU -- not the EXPEED --
+ * supplies the clock. Running the MCU's own image (nikon-z63-stm32.h)
+ * puts a real SPI master on the far side of that: a word written to
+ * SPI<n>.DR is one clocking step, and the word the instance shifts out in
+ * exchange is what the MCU's next DR read returns. Both directions are
+ * one call to z63_sio_clock() -- full duplex, exactly as SPI is.
+ *
+ * WHICH SPI IS WHICH INSTANCE IS A DECLARED CHOICE, not a measurement.
+ * mcu-spi-peer= names it ("1:0+4:1" = SPI1 on serial 0, SPI4 on serial 1),
+ * and the pairing is logged at init and every word after it, so a wrong
+ * guess shows up on the first transfer instead of being inferred from a
+ * hang. Nothing is bridged unless the property is set.
+ */
+typedef struct Z63McuSpiLink {
+    Z63Stm32 *mcu;                  /* the real MCU, nikon-z63-stm32.h */
+    Z63Sio *sio;
+    unsigned spi_inst;              /* 0 = SPI1 */
+    unsigned sio_inst;              /* which serial instance it is on */
+    uint64_t words;
+    bool pumping;                   /* re-entrancy guard */
+    uint32_t why;                   /* which guard reported */
+} Z63McuSpiLink;
+
+/* One exchange's two words. `tx` is what the MCU puts on the wire and `rx`
+ * is what comes back; z63_sio_clock() hands the SIO's word to the callback
+ * and takes the return as the word shifted in. */
+typedef struct Z63McuSpiXfer {
+    uint16_t tx, rx;
+} Z63McuSpiXfer;
+
+static uint16_t z63_mcu_spi_shift(void *opaque, unsigned inst, uint16_t out)
+{
+    Z63McuSpiXfer *x = opaque;
+
+    x->rx = out;
+    return x->tx;
+}
+
+static void z63_mcu_link_note(Z63McuSpiLink *l, uint16_t out, uint16_t in)
+{
+    l->words++;
+    if (l->words <= 32) {
+        error_report("Z63_MCU_LINK: SPI%u/serial %u word %" PRIu64
+                     ": MCU out 0x%04x, MCU in 0x%04x",
+                     l->spi_inst + 1, l->sio_inst, l->words, out, in);
+    }
+}
+
+/* The CPU path: the firmware read or wrote SPI.DR itself. */
+static uint16_t z63_real_mcu_spi_peer(void *opaque, unsigned inst,
+                                      uint16_t out)
+{
+    Z63McuSpiLink *l = opaque;
+    Z63McuSpiXfer x = { .tx = out, .rx = 0 };
+
+    z63_sio_clock(l->sio, l->sio_inst, 1, z63_mcu_spi_shift, &x);
+    z63_mcu_link_note(l, out, x.rx);
+    return x.rx;
+}
+
+/*
+ * The DMA path, which is the one the image actually uses: the probe shows
+ * DMA2 stream 0 armed on 0x4001300c (SPI1_DR) for 256 items and DMA1
+ * stream 4 on 0x4000380c (SPI2_DR). The DMA controller in this model only
+ * moves memory<->memory (z63_stm32_dma_item), so the peripheral is what
+ * has to pull -- this is that pull, for the serial link.
+ *
+ * Two shapes, because the firmware uses both:
+ *   - a TX stream is armed: take a word from memory and clock it out;
+ *   - only an RX stream is armed: clock only while the SIO actually has a
+ *     word waiting, or the transfer would fill SRAM with the zeroes an
+ *     idle bus returns.
+ * A word comes back into memory only when an RX stream is armed to take
+ * it, which is what an unread DR does on the part.
+ */
+static void z63_mcu_link_pump(Z63McuSpiLink *l)
+{
+    uint32_t par = z63_stm32_spi_base[l->spi_inst] + 0x0c;      /* DR */
+    Z63SioPio *pio = &l->sio->pio[l->sio_inst];
+
+    if (l->pumping) {
+        return;
+    }
+    /* Say once which condition kept the link quiet: without this, a silent
+     * bridge looks the same whether the SPI is off, the instance is off, or
+     * nobody called. Named per reason, so a run that starts working later
+     * does not read as if it always had. */
+    if (!(l->mcu->spi[l->spi_inst].r[0] & 0x40)) {              /* SPE */
+        if (!(l->why & 1)) {
+            l->why |= 1;
+            error_report("Z63_MCU_LINK: SPI%u is not enabled (CR1.SPE "
+                         "clear) -- the link waits", l->spi_inst + 1);
+        }
+        return;
+    }
+    if (!pio->active) {
+        if (!(l->why & 2)) {
+            l->why |= 2;
+            error_report("Z63_MCU_LINK: serial instance %u is not enabled "
+                         "-- the link waits", l->sio_inst);
+        }
+        return;
+    }
+    if (!(l->why & 4)) {
+        l->why |= 4;
+        error_report("Z63_MCU_LINK: SPI%u and serial %u are both up -- "
+                     "clocking", l->spi_inst + 1, l->sio_inst);
+    }
+    l->pumping = true;
+    for (;;) {
+        Z63McuSpiXfer x = { .tx = 0, .rx = 0 };
+        uint32_t v = 0;
+
+        unsigned items = z63_stm32_dma_item_bytes(l->mcu, par, true);
+
+        if (items) {
+            if (!z63_stm32_dma_tx(l->mcu, par, &v)) {
+                break;
+            }
+            if (items == 1) {
+                /* An 8-bit stream: this side's word is two frames, low
+                 * byte first (SPI1 runs LSBFIRST). */
+                uint32_t hi = 0;
+
+                if (!z63_stm32_dma_tx(l->mcu, par, &hi)) {
+                    break;
+                }
+                v |= (hi & 0xff) << 8;
+            }
+            x.tx = v;
+        } else if (!pio->tx_queued) {
+            break;                  /* nothing to send, nothing waiting */
+        }
+        z63_sio_clock(l->sio, l->sio_inst, 1, z63_mcu_spi_shift, &x);
+        z63_mcu_link_note(l, x.tx, x.rx);
+        items = z63_stm32_dma_item_bytes(l->mcu, par, false);
+        if (items == 1) {
+            /* One 16-bit word is two byte-sized frames on the way in; the
+             * firmware armed 256 items for a 128-word frame, which is how
+             * that shows. Feeding it one item per word halved every frame
+             * and left the MCU unable to validate anything. */
+            z63_stm32_dma_rx(l->mcu, par, x.rx & 0xff);
+            z63_stm32_dma_rx(l->mcu, par, (x.rx >> 8) & 0xff);
+        } else if (items) {
+            z63_stm32_dma_rx(l->mcu, par, x.rx);
+        }
+    }
+    l->pumping = false;
+}
+
+/* The SIO calls this when an instance has words and nobody has clocked
+ * them -- the same hook nikon-z63-mcu.h's synthetic peer uses. */
+static void z63_mcu_link_kick(void *opaque, unsigned inst)
+{
+    z63_mcu_link_pump(opaque);
+}
+
+static void z63_mcu_links_pump(void *opaque)
+{
+    NikonZ63State *s = opaque;
+
+    for (unsigned i = 0; i < Z63_STM32_SPI_N; i++) {
+        if (s->mcu_spi_link[i].sio) {
+            z63_mcu_link_pump(&s->mcu_spi_link[i]);
+        }
+    }
+}
+
+/* "1:0+4:1" -> SPI1 on serial 0, SPI4 on serial 1. Pairs are separated by
+ * "+" and not "," because -machine splits its own value on commas. */
+static void z63_mcu_spi_peer_setup(NikonZ63State *s, const char *spec)
+{
+    g_auto(GStrv) pairs = g_strsplit(spec ? spec : "", "+", -1);
+
+    for (char **it = pairs; *it && **it; it++) {
+        unsigned spi, sio;
+
+        if (sscanf(*it, "%u:%u", &spi, &sio) != 2 || spi < 1 ||
+            spi > 6 || sio >= Z63_SPI_INST) {
+            error_report("mcu-spi-peer: '%s' is not <spi>:<serial> with spi "
+                         "1..6 and serial 0..%u -- ignored", *it,
+                         Z63_SPI_INST - 1);
+            continue;
+        }
+        s->mcu_spi_link[spi - 1].mcu = &s->real_mcu;
+        s->mcu_spi_link[spi - 1].sio = &s->sio;
+        s->mcu_spi_link[spi - 1].spi_inst = spi - 1;
+        s->mcu_spi_link[spi - 1].sio_inst = sio;
+        z63_stm32_spi_peer(&s->real_mcu, spi - 1, z63_real_mcu_spi_peer,
+                           &s->mcu_spi_link[spi - 1]);
+        /* Clock it from whichever side speaks first: the MCU arming a
+         * stream, or the SIO finding words with no one to clock them. */
+        s->sio.kick[sio] = z63_mcu_link_kick;
+        s->sio.kick_opaque[sio] = &s->mcu_spi_link[spi - 1];
+        s->real_mcu.link_kick = z63_mcu_links_pump;
+        s->real_mcu.link_kick_opaque = s;
+        error_report("Z63_MCU_LINK: SPI%u <-> serial instance %u "
+                     "(declared, see mcu-spi-peer=)", spi, sio);
+    }
+}
+
 static void z63_init(MachineState *machine)
 {
     NikonZ63State *s = (NikonZ63State *)machine;
@@ -3513,6 +3978,16 @@ static void z63_init(MachineState *machine)
                           "z63-cgn", Z63_CGN_SIZE);
     memory_region_add_subregion(sysmem, Z63_CGN_BASE, &s->cgn);
 
+    /* One more TOP word, past the peripheral control words: selector modes
+     * packed by sub_40C2EFD0 (mode 1 writes 0x8000 | n, mode 2 0xc000 |
+     * fields, else 0), reached once the MCU-driven start runs. ../z9-qemu
+     * retains the same word for its 40c2ebd0. Storage only. */
+    {
+        static const uint16_t top_sel[] = { 0x000 };
+        z63_regwindow_init(OBJECT(machine), sysmem, &s->top_sel, "TOP-SEL",
+                           0x0D150500ULL, 4, top_sel, ARRAY_SIZE(top_sel));
+    }
+
     /* Peripheral control words (see z63_pctl_write). */
     memory_region_init_io(&s->pctl, OBJECT(machine), &z63_pctl_ops, s,
                           "z63-peripheral-control", Z63_PCTL_WORDS * 4);
@@ -3537,11 +4012,7 @@ static void z63_init(MachineState *machine)
      * set taken from the driver rather than from what had been seen. The
      * evidence, including the one offset that rests on the Linux device
      * tree instead of on the firmware, is in nikon-z63-spibus.h. */
-    z63_regwindow_init_strided(OBJECT(machine), sysmem, &s->spibus, "SPI-BUS",
-                               Z63_SPI_BASE,
-                               (unsigned)Z63_SPI_INST * Z63_SPI_STRIDE,
-                               Z63_SPI_STRIDE, z63_spibus_offsets,
-                               ARRAY_SIZE(z63_spibus_offsets));
+    z63_sio_init(OBJECT(machine), sysmem, s->gic, &s->sio);
 
     /* SD host controllers (see docs/storage-registers.md). */
     /* Two blocks whose register sets were read out of the firmware; see
@@ -3558,11 +4029,10 @@ static void z63_init(MachineState *machine)
 
     /* The two windows docs/storage-registers.md section 8 separates from the
      * SD HAL. They were left unmapped on purpose until the crank reached
-     * them; it now has, at 0x17800118 from pc 0x40c5dfd0. */
-    z63_regwindow_init(OBJECT(machine), sysmem, &s->exs1780, "EXS1780",
-                       Z63_EXS1780_BASE, Z63_EXS1780_SIZE,
-                       z63_exs1780_offsets,
-                       ARRAY_SIZE(z63_exs1780_offsets));
+     * them, at 0x17800118 from pc 0x40c5dfd0. The first is the NAND flash
+     * controller, whose COMP bit a register file could never set; see
+     * nikon-z63-nand.h. */
+    z63_nand_init(OBJECT(machine), sysmem, s->gic, &s->nand, s->nand_file);
     z63_regwindow_init(OBJECT(machine), sysmem, &s->exs1784, "EXS1784",
                        Z63_EXS1784_BASE, Z63_EXS1784_SIZE,
                        z63_exs1784_offsets,
@@ -3574,6 +4044,15 @@ static void z63_init(MachineState *machine)
     memory_region_init_ram(&s->dspmem, NULL, "z63-dsp-mem",
                            Z63_DSPMEM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, Z63_DSPMEM_BASE, &s->dspmem);
+    for (unsigned i = 0; i < ARRAY_SIZE(z63_dspmem_more); i++) {
+        g_autofree char *name = g_strdup_printf("z63-dsp-mem-%x",
+                                                (unsigned)(z63_dspmem_more[i] >> 20));
+
+        memory_region_init_ram(&s->dspmem_more[i], NULL, name,
+                               Z63_DSPMEM_SIZE, &error_fatal);
+        memory_region_add_subregion(sysmem, z63_dspmem_more[i],
+                                    &s->dspmem_more[i]);
+    }
 
     z63_regwindow_init(OBJECT(machine), sysmem, &s->dsp1b80, "DSP-0x1B800000",
                        Z63_DSP1B80_BASE, Z63_DSP1B80_SIZE,
@@ -3586,13 +4065,24 @@ static void z63_init(MachineState *machine)
                            ARRAY_SIZE(z63_dsp1c80_offsets));
     }
 
+    s->storage.caps_stub = s->storage_caps_stub;
     z63_create_storage(&s->storage, OBJECT(machine), sysmem);
+    z63_wlsd_init(OBJECT(machine), sysmem, s->gic, &s->wlsd_vendor);
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->dev199,
+                       "ISP-APB-DEV-0x199", Z63_DEV199_BASE, Z63_DEV199_SIZE,
+                       z63_dev199_offsets, ARRAY_SIZE(z63_dev199_offsets));
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(z63_ispfam_devs) != ARRAY_SIZE(s->ispfam));
+    z63_ispfam_init(OBJECT(machine), sysmem, s->ispfam);
+    z63_regwindow_init_strided(OBJECT(machine), sysmem, &s->stream154c,
+                               "STREAM154C", Z63_STRM_BASE, Z63_STRM_SIZE,
+                               Z63_STRM_STRIDE, z63_strm_offsets,
+                               ARRAY_SIZE(z63_strm_offsets));
 
     /* Display complex (see docs/display-registers.md). */
-    z63_display_init(OBJECT(machine), sysmem, &s->display);
+    z63_display_init(OBJECT(machine), sysmem, s->gic, &s->display);
     /* The consumer for that register file: see nikon-z63-scanout.h for the
      * register meanings and for what it refuses to do. */
-    z63_scanout_init(&s->display, &s->scanout);
+    z63_scanout_init(&s->display, &s->scanout, s->scanout_dump);
 
     /* HDMI transmitter: DDC/E-DDC master, packet slots, PHY page.
      * See docs/hdmi-registers.md. */
@@ -3608,6 +4098,50 @@ static void z63_init(MachineState *machine)
     z63_regwindow_init_strided(OBJECT(machine), sysmem, &s->aux, "AUX",
                                Z63_AUX_BASE, Z63_AUX_SIZE, Z63_AUX_STRIDE,
                                z63_aux_offsets, ARRAY_SIZE(z63_aux_offsets));
+    /* Its first words in each bank are the EXT_INT edge detector, which
+     * is behaviour; see nikon-z63-extint.h. Then the MCU on top of it and
+     * of the serial bus. */
+    z63_extint_init(OBJECT(machine), sysmem, s->gic, &s->extint);
+    /* The peer on the other end of instances 0/1: either the synthetic one
+     * that answers at the transport level (nikon-z63-mcu.h), or the MCU's
+     * own image, run on a Cortex-M4 beside the A53s (nikon-z63-stm32.h).
+     * mcu-image= names the latter and replaces the former. */
+    if (s->mcu_image) {
+        z63_stm32_init(&s->real_mcu, OBJECT(machine), s->mcu_image, NULL,
+                       &error_fatal);
+        s->real_mcu_built = true;
+        /* The real MCU replaces the synthetic peer, and mcu-peer=on is only
+         * a default: until this line the GPIO block's peer overlay answered
+         * the EXPEED's port reads from an object nothing had initialised,
+         * which is why mcu-image= on its own left the handshake pins
+         * reading 0 no matter what the MCU was doing. */
+        s->mcu_peer = false;
+        /* mcu-pins=G7=1,C5=0 drives the MCU's own inputs, standing in for
+         * the wires the EXPEED holds. Without it the MCU's floating inputs
+         * read 0 and the handshake never starts. nikon-z63-stm32.h. */
+        if (s->mcu_pins) {
+            z63_stm32_pins(&s->real_mcu, s->mcu_pins, &error_fatal);
+        }
+        /* The link, if the wiring is declared: nikon-z63-stm32.h's SPI on
+         * one side, this board's serial instances on the other. */
+        if (s->mcu_spi_peer) {
+            s->mcu_spi_link = g_new0(struct Z63McuSpiLink, Z63_STM32_SPI_N);
+            z63_mcu_spi_peer_setup(s, s->mcu_spi_peer);
+        }
+        /* The wires' other half: an MCU output pin changing level is an
+         * edge into the EXPEED's EXT_INT block, which is what wakes that
+         * side's tasks (z63_wires_pin_out). A wire that only moved the
+         * readable bit would be a wire the firmware never notices. */
+        s->real_mcu.pin_out = z63_wires_pin_out;
+        s->real_mcu.pin_out_opaque = s;
+    } else if (s->mcu_peer) {
+        z63_mcu_init(&s->mcu, &s->sio, &s->extint);
+    }
+    if (s->mcu_image || s->mcu_peer) {
+        qemu_input_handler_activate(
+            qemu_input_handler_register(NULL, &z63_kbd_handler));
+    }
+    z63_sio_sinks(&s->sio, s->sio_sink);
 
     /* The block named by the single runtime pointer at 0xa02e7b0c0. See
      * nikon-z63-vpipe-ctl.h. */
@@ -3667,6 +4201,15 @@ static void z63_init(MachineState *machine)
                            ARRAY_SIZE(z63_dev1cc_offsets));
     }
 
+    /* ../z9-qemu's capture models, asked before the windows above where
+     * they cover the same addresses. Opt-in; see nikon-z63-z9lab.h. */
+    if (s->z9_capture &&
+        !z63_z9lab_init(OBJECT(machine), s->gic, Z63_DRAM_SIZE,
+                        s->z9_capture_props, s->z9_capture_raw,
+                        &error_fatal)) {
+        return;
+    }
+
     /* Register windows in 0x0e000000..0x0e210000 (see z63_win_read). The
      * gaps between them are deliberately left unmapped so an address in a
      * gap stops as unmapped rather than being absorbed into a bank. */
@@ -3681,11 +4224,21 @@ static void z63_init(MachineState *machine)
         w[2].name = "EMIO-E2"; w[2].base = Z63_EMIO_E2_BASE;
         w[2].size = Z63_EMIO_E2_SIZE; w[2].words = s->emio_e2_words;
         for (i = 0; i < 3; i++) {
+            if (i == 1) {
+                /* E1 is the HDMAC now: nikon-z63-hdmac.h, same storage. */
+                continue;
+            }
             memory_region_init_io(&w[i].region, OBJECT(machine), &z63_win_ops,
                                   &w[i], w[i].name, w[i].size);
             memory_region_add_subregion(sysmem, w[i].base, &w[i].region);
         }
     }
+    z63_hdmac_init(OBJECT(machine), sysmem, s->gic, &s->hdmac,
+                   s->emio_e1_words, &s->noc);
+    z63_imu_init(&s->imu);
+    z63_i2c_init(OBJECT(machine), sysmem, s->gic, &s->i2c, &z63_imu_endpoint,
+                 &s->imu);
+    s->sio.hdmac = &s->hdmac;
 
     /*
      * The 0x0c850000 and 0x16807000 banks are the two XDMAC controllers.
@@ -3695,15 +4248,31 @@ static void z63_init(MachineState *machine)
      */
     z63_xdmac_init(OBJECT(machine), sysmem, s->gic, &s->xdmac[0],
                    "XDMAC-PERI", Z63_PAIR_A_BASE, Z63_PAIR_A_SIZE, 0x10,
-                   Z63_GIC_SPI(Z63_SPI_PERI_XDMAC_0), s->pair_a_words);
+                   Z63_GIC_SPI(Z63_SPI_PERI_XDMAC_0), s->pair_a_words,
+                   &s->noc, 1);
     z63_xdmac_init(OBJECT(machine), sysmem, s->gic, &s->xdmac[1],
                    "XDMAC-EXS", Z63_PAIR_B_BASE, Z63_PAIR_B_SIZE, 0x1010,
-                   Z63_GIC_SPI(Z63_SPI_EXS_XDMAC_0), s->pair_b_words);
+                   Z63_GIC_SPI(Z63_SPI_EXS_XDMAC_0), s->pair_b_words,
+                   &s->noc, 2);
 
     /* Video pipeline register array (see z63_vpipe_read). */
     memory_region_init_io(&s->vpipe_region, OBJECT(machine), &z63_vpipe_ops, s,
                           "z63-video-pipeline", Z63_VPIPE_SIZE);
     memory_region_add_subregion(sysmem, Z63_VPIPE_BASE, &s->vpipe_region);
+    /* Its NoC windows, and the graphics engine that reaches DRAM through
+     * them; nikon-z63-noc.h has why the windows are provisioned here. */
+    s->noc.words = s->vpipe;
+    s->noc.base = Z63_VPIPE_BASE;
+    s->noc.size = Z63_VPIPE_SIZE;
+    if (s->noc_windows) {
+        z63_noc_provision(&s->noc);
+        error_report("Z63: NoC bus windows provisioned (../z9-qemu's "
+                     "hypothesis: 128 MiB, 512 MiB for groups 1/2/15, 1 GiB "
+                     "for 16) -- a declared choice standing in for the "
+                     "loader's unmeasured setup; -machine noc-windows=off "
+                     "disables it");
+    }
+    z63_gfx_init(OBJECT(machine), sysmem, &s->gfx, &s->noc);
 
     /* Five sibling blocks, one subregion per instance (see z63_sib_read).
      * The region spans the whole family so an access between instances
@@ -3864,6 +4433,23 @@ static void z63_machine_instance_init(Object *obj)
     s->soc_revision = Z63_SOC_REVISION_DEFAULT;
     s->image_in_dram = true;   /* what the loader does on the body */
     s->li_wait_ipc = true;     /* the RTOS boots first on the body */
+    s->noc_windows = true;     /* the loader's windows; nikon-z63-noc.h */
+    s->mcu_peer = true;        /* nikon-z63-mcu.h */
+    /* The handshake wiring the two firmwares' own tables name (see
+     * Z63McuWire, and analysis/emulation/00-what-must-be-modeled.md 13):
+     * MCU PB12 (pin id 28) -> EXPEED port 3 bit 2 (TX_READY), PE3 (67) ->
+     * port 3 bit 3 (RX_READY), PD12 (60) -> port 4 bit 3 (ACK), and
+     * EXPEED pin 54 = port 4 bit 7 -> MCU PG6. The EXPEED raises pin 54 in
+     * the MCU module's init and in its "port open" sequence, and the MCU
+     * takes it as EXTI line 6 (SYSCFG_EXTICR2 sends line 6 to port G and the
+     * live EXTI_IMR has bit 6 set), where the link module's callback posts
+     * the "link established" flag bit that the transmit loop waits for --
+     * without this wire that loop retries its 128-word frame on a timeout
+     * for ever. Only meaningful with mcu-image=; the synthetic peer answers
+     * those ports itself. Overridable with mcu-wires=. */
+    s->mcu_wires = g_strdup("B12=a3:2+E3=a3:3+D12=a4:3+G6=a4:7");
+    s->sio_sink = g_strdup("9"); /* the rear panel; nikon-z63-sio.h */
+    s->storage_caps_stub = true; /* nikon-z63-storage.h, declared values */
     s->soc_chip_id = Z63_SOC_CHIP_ID_DEFAULT;
 }
 
@@ -3960,6 +4546,21 @@ static void z63_prop_set_gpio_input(Object *obj, Visitor *v, const char *name,
     s->gpio_input_level_set = true;
 }
 
+static char *z63_prop_get_nand(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->nand_file);
+}
+
+static void z63_prop_set_nand(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->nand_file);
+    s->nand_file = g_strdup(value);
+}
+
 static char *z63_prop_get_snor_user(Object *obj, Error **errp)
 {
     NikonZ63State *s = NIKON_Z63(obj);
@@ -3974,6 +4575,163 @@ static void z63_prop_set_snor_user(Object *obj, const char *value,
 
     g_free(s->snor_user_file);
     s->snor_user_file = g_strdup(value);
+}
+
+static bool z63_prop_get_noc_windows(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->noc_windows;
+}
+
+static void z63_prop_set_noc_windows(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->noc_windows = value;
+}
+
+static char *z63_prop_get_scanout_dump(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->scanout_dump);
+}
+
+static void z63_prop_set_scanout_dump(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->scanout_dump);
+    s->scanout_dump = g_strdup(value);
+}
+
+static bool z63_prop_get_camctl(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->mcu.camctl_reply;
+}
+
+static void z63_prop_set_camctl(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->mcu.camctl_reply = value;
+}
+
+static bool z63_prop_get_z9_capture(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->z9_capture;
+}
+
+static void z63_prop_set_z9_capture(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->z9_capture = value;
+}
+
+static char *z63_prop_get_z9_capture_props(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->z9_capture_props ? s->z9_capture_props :
+                    z63_z9lab_default_props);
+}
+
+static void z63_prop_set_z9_capture_props(Object *obj, const char *value,
+                                          Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->z9_capture_props);
+    s->z9_capture_props = g_strdup(value);
+}
+
+static char *z63_prop_get_z9_capture_raw(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->z9_capture_raw ?
+                    NIKON_Z63(obj)->z9_capture_raw : "");
+}
+
+static void z63_prop_set_z9_capture_raw(Object *obj, const char *value,
+                                        Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->z9_capture_raw);
+    s->z9_capture_raw = g_strdup(value);
+}
+
+static bool z63_prop_get_capsync(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->mcu.capsync;
+}
+
+static void z63_prop_set_capsync(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->mcu.capsync = value;
+}
+
+static char *z63_prop_get_imu_mg(Object *obj, Error **errp)
+{
+    Z63Imu *m = &NIKON_Z63(obj)->imu;
+
+    return g_strdup_printf("%d:%d:%d", m->mg[0], m->mg[1], m->mg[2]);
+}
+
+static void z63_prop_set_imu_mg(Object *obj, const char *value, Error **errp)
+{
+    z63_imu_set_mg(&NIKON_Z63(obj)->imu, value, errp);
+}
+
+static char *z63_prop_get_mcu_keys(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->mcu_keys ? NIKON_Z63(obj)->mcu_keys : "");
+}
+
+static void z63_prop_set_mcu_keys(Object *obj, const char *value,
+                                  Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    /* Before the machine is built this is the report sent after the boot
+     * sequence; afterwards (qom-set) it is sent at once. */
+    if (s->mcu_peer && s->mcu.queue) {
+        if (!z63_mcu_keys(&s->mcu, value, errp)) {
+            return;
+        }
+    } else {
+        g_free(s->mcu.keys_at_boot);
+        s->mcu.keys_at_boot = g_strdup(value);
+    }
+    g_free(s->mcu_keys);
+    s->mcu_keys = g_strdup(value);
+}
+
+static char *z63_prop_get_sio_sink(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->sio_sink);
+}
+
+static void z63_prop_set_sio_sink(Object *obj, const char *value,
+                                  Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->sio_sink);
+    s->sio_sink = g_strdup(value);
+}
+
+static bool z63_prop_get_storage_caps_stub(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->storage_caps_stub;
+}
+
+static void z63_prop_set_storage_caps_stub(Object *obj, bool value,
+                                           Error **errp)
+{
+    NIKON_Z63(obj)->storage_caps_stub = value;
+}
+
+static bool z63_prop_get_mcu_peer(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->mcu_peer;
+}
+
+static void z63_prop_set_mcu_peer(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->mcu_peer = value;
 }
 
 static bool z63_prop_get_li_wait_ipc(Object *obj, Error **errp)
@@ -4017,6 +4775,68 @@ static void z63_prop_set_loader(Object *obj, const char *value, Error **errp)
 
     g_free(s->loader_file);
     s->loader_file = g_strdup(value);
+}
+
+static char *z63_prop_get_mcu_image(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->mcu_image);
+}
+
+static void z63_prop_set_mcu_image(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->mcu_image);
+    s->mcu_image = g_strdup(value);
+}
+
+static char *z63_prop_get_mcu_spi_peer(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->mcu_spi_peer);
+}
+
+static void z63_prop_set_mcu_spi_peer(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->mcu_spi_peer);
+    s->mcu_spi_peer = g_strdup(value);
+}
+
+static char *z63_prop_get_mcu_pins(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->mcu_pins);
+}
+
+static void z63_prop_set_mcu_pins(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->mcu_pins);
+    s->mcu_pins = g_strdup(value);
+}
+
+static char *z63_prop_get_mcu_wires(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->mcu_wires);
+}
+
+static void z63_prop_set_mcu_wires(Object *obj, const char *value,
+                                   Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->mcu_wires);
+    s->mcu_wires = g_strdup(value);
 }
 
 static bool z63_prop_get_rom_page_stub(Object *obj, Error **errp)
@@ -4074,7 +4894,13 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
     mc->no_floppy = 1;
     mc->no_parallel = 1;
     mc->default_ram_size = Z63_DRAM_SIZE;
-    mc->minimum_page_bits = 12;
+    /* 4 KiB pages, unless mcu-image= puts the body MCU beside the A53s: its
+     * Cortex-M4 asks for 1 KiB (target/arm/cpu.c, the MPU branch) and the
+     * page size cannot be lowered once cpu_exec_init_all() has fixed it --
+     * which happens while the machine is created, before any -machine
+     * property is applied. So the choice has to be made here, and 1 KiB is
+     * the size an arm board that states nothing gets anyway. */
+    mc->minimum_page_bits = 10;
 
     object_class_property_add(oc, "soc-revision", "uint8",
                               z63_prop_get_soc_revision,
@@ -4119,6 +4945,141 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "z63-tools/snor_user_extract.py instead takes the real content out "
         "of a full NOR dump, which is per-unit data from a particular body. "
         "This board cannot tell the two apart; the tools record which.");
+    object_class_property_add_str(oc, "nand", z63_prop_get_nand,
+                                  z63_prop_set_nand);
+    object_class_property_set_description(oc, "nand",
+        "A file to be the NAND chip on the controller at 0x17800000: "
+        "1024 blocks of 64 pages of 2048 + 64 bytes (0x8400000 bytes). An "
+        "empty or missing file is created erased. Program and erase are "
+        "written back, so what the firmware stores there survives the run. "
+        "Without it the chip is erased at every start -- a chip as it leaves "
+        "the factory, not this body's, which the firmware's store treats as "
+        "holding nothing yet. nikon-z63-nand.h has the layout and what is a "
+        "declared choice.");
+    object_class_property_add_bool(oc, "noc-windows",
+                                   z63_prop_get_noc_windows,
+                                   z63_prop_set_noc_windows);
+    object_class_property_set_description(oc, "noc-windows",
+        "Provision the NoC bus windows at reset (start and size of each DMA "
+        "aperture), which the loader sets on the body and the RTOS only "
+        "reads back. The values are ../z9-qemu's hypothesis for the same "
+        "SoC, not measurements; see nikon-z63-noc.h. On by default.");
+    object_class_property_add_str(oc, "scanout-dump",
+                                  z63_prop_get_scanout_dump,
+                                  z63_prop_set_scanout_dump);
+    object_class_property_set_description(oc, "scanout-dump",
+        "Write the composed scanout frame to this file as a binary PPM about "
+        "once a second -- a host-side debugging aid for builds without a "
+        "window or screendump. Nothing the guest observes changes.");
+    object_class_property_add_bool(oc, "mcu-camctl-reply",
+                                   z63_prop_get_camctl, z63_prop_set_camctl);
+    object_class_property_set_description(oc, "mcu-camctl-reply",
+        "Answer the camera controller's start-up mode command (MCU family 9 "
+        "kind 2) with a completion (kind 3). Off by default: without it the "
+        "controller times out (camera error 0x34, Err on screen) but the "
+        "menu works; with it there is no Err but the GUI waits for live "
+        "view. See nikon-z63-mcu.h.");
+    object_class_property_add_bool(oc, "mcu-capture-sync",
+                                   z63_prop_get_capsync,
+                                   z63_prop_set_capsync);
+    object_class_property_set_description(oc, "mcu-capture-sync",
+        "Answer CAPCOM's capture-sync request (GPIO port 3 bit 12) with a "
+        "completion edge on EXT_INT_7 100 us later, as ../z7-qemu's test "
+        "peer does; without it live view's start times out. Synthetic, off "
+        "by default. See nikon-z63-mcu.h.");
+    object_class_property_add_bool(oc, "z9-capture",
+                                   z63_prop_get_z9_capture,
+                                   z63_prop_set_z9_capture);
+    object_class_property_set_description(oc, "z9-capture",
+        "Put ../z9-qemu's capture models (sensor-interface events, ISP "
+        "configuration, engines, statistics, RAW pipeline) in front of this "
+        "board's register windows in 0x15000000..0x160fffff: where they "
+        "answer, their answer is used. Needs z9-capture-raw. Off by default. "
+        "See nikon-z63-z9lab.h.");
+    object_class_property_add_str(oc, "z9-capture-props",
+                                  z63_prop_get_z9_capture_props,
+                                  z63_prop_set_z9_capture_props);
+    object_class_property_set_description(oc, "z9-capture-props",
+        "Replace the Z 9 model switches used by z9-capture, name=value items "
+        "separated by ';'. Default: ../z9-qemu's profile less the blocks this "
+        "board models itself.");
+    object_class_property_add_str(oc, "z9-capture-raw",
+                                  z63_prop_get_z9_capture_raw,
+                                  z63_prop_set_z9_capture_raw);
+    object_class_property_set_description(oc, "z9-capture-raw",
+        "The NZ9RAW1 Bayer file the z9-capture statistics and RAW pipeline "
+        "read (z63-tools/make_raw.py writes a synthetic test pattern). An "
+        "input chosen for the run, not a sensor model.");
+    object_class_property_add_str(oc, "imu-mg",
+                                  z63_prop_get_imu_mg,
+                                  z63_prop_set_imu_mg);
+    object_class_property_set_description(oc, "imu-mg",
+        "The posture sensor's input, x:y:z in milligravity; default 0:0:1000, "
+        "a body at rest. Settable at run time with qom-set. See "
+        "nikon-z63-imu.h.");
+    object_class_property_add_str(oc, "mcu-keys",
+                                  z63_prop_get_mcu_keys,
+                                  z63_prop_set_mcu_keys);
+    object_class_property_set_description(oc, "mcu-keys",
+        "Keys the MCU peer reports held, joined with ':' (half, full, menu, "
+        "ok, play, up, down, left, right, delete, disp, fn, fn2, fn3, movie, "
+        "af-on); empty releases all. On the command line it is sent after the "
+        "boot sequence; set at run time with qom-set /machine mcu-keys it is "
+        "sent at once. See nikon-z63-mcu.h.");
+    object_class_property_add_str(oc, "sio-sink",
+                                  z63_prop_get_sio_sink,
+                                  z63_prop_set_sio_sink);
+    object_class_property_set_description(oc, "sio-sink",
+        "Serial-bus instances to clock as write-only devices, separated by "
+        "colons: each word sent is logged and a zero word comes back. "
+        "Default \"9\", the rear panel's; empty attaches none. See "
+        "nikon-z63-sio.h.");
+    object_class_property_add_bool(oc, "storage-caps-stub",
+                                   z63_prop_get_storage_caps_stub,
+                                   z63_prop_set_storage_caps_stub);
+    object_class_property_set_description(oc, "storage-caps-stub",
+        "Answer the SD hosts' Capabilities and Host Controller Version "
+        "registers with declared values instead of stopping. The values are "
+        "derived from what the firmware tests and are logged at startup; "
+        "they are not measured from the camera. On by default since the "
+        "MCU-driven start reaches the card hosts; nikon-z63-storage.h.");
+    object_class_property_add_bool(oc, "mcu-peer",
+                                   z63_prop_get_mcu_peer,
+                                   z63_prop_set_mcu_peer);
+    object_class_property_set_description(oc, "mcu-peer",
+        "Attach a synthetic peer for the external MCU on serial instances "
+        "0/1 and EXT_INT_2/3. It implements the transport as the firmware's "
+        "driver expects it and logs every frame; it is not the body's MCU "
+        "and answers only what nikon-z63-mcu.h lists. On by default.");
+    object_class_property_add_str(oc, "mcu-image", z63_prop_get_mcu_image,
+                                  z63_prop_set_mcu_image);
+    object_class_property_set_description(oc, "mcu-image",
+        "Path to the body MCU's own flash image (ex2010_0200a0.bi). The MCU "
+        "then runs on a Cortex-M4 beside the A53 cluster, and the synthetic "
+        "peer is not attached. See nikon-z63-stm32.h.");
+    object_class_property_add_str(oc, "mcu-spi-peer",
+                                  z63_prop_get_mcu_spi_peer,
+                                  z63_prop_set_mcu_spi_peer);
+    object_class_property_set_description(oc, "mcu-spi-peer",
+        "\"1:0+4:1\": bridge SPI<n> of the real MCU (mcu-image=) to this "
+        "board's serial instance <m>. The pairing is a declared choice, not a "
+        "measurement; every word both ways is logged. Empty (the default) "
+        "bridges nothing. See nikon-z63-stm32.h and nikon-z63-sio.h.");
+    object_class_property_add_str(oc, "mcu-pins", z63_prop_get_mcu_pins,
+                                  z63_prop_set_mcu_pins);
+    object_class_property_set_description(oc, "mcu-pins",
+        "\"G7=1,C5=0\": levels to drive on the real MCU's own input pins at "
+        "reset, standing in for the wires the EXPEED holds. Only meaningful "
+        "with mcu-image=. See nikon-z63-stm32.h.");
+    object_class_property_add_str(oc, "mcu-wires", z63_prop_get_mcu_wires,
+                                  z63_prop_set_mcu_wires);
+    object_class_property_set_description(oc, "mcu-wires",
+        "\"B12=a3:2+E3=a3:3+D12=a4:3\": handshake wires between the real "
+        "MCU (mcu-image=) and the EXPEED's GPIO_TOP banks: <MCU port><pin> "
+        "and a<EXPEED port>:<bit> name the same line. Declared, and each "
+        "wire is logged; empty (the default) leaves the pins as they were, "
+        "which is what the two chips' own firmware reads. See nikon-z63.c's "
+        "Z63McuWire.");
     object_class_property_add_bool(oc, "li-wait-ipc",
                                    z63_prop_get_li_wait_ipc,
                                    z63_prop_set_li_wait_ipc);
@@ -4182,9 +5143,94 @@ static const TypeInfo z63_machine_info = {
     .interfaces    = aarch64_machine_interfaces,
 };
 
+/*
+ * The body MCU on its own, for bringing its image up without the A53
+ * cluster: -machine nikon-z63-mcu -kernel ex2010_0200a0.bi. The same
+ * Z63Stm32 is what the main machine will carry. See nikon-z63-stm32.h.
+ */
+#define TYPE_NIKON_Z63_MCU MACHINE_TYPE_NAME("nikon-z63-mcu")
+
+typedef struct NikonZ63McuMachine {
+    MachineState parent;
+    Z63Stm32 mcu;
+    char *pins;
+    bool built;
+} NikonZ63McuMachine;
+
+static void z63_mcu_machine_init(MachineState *machine)
+{
+    NikonZ63McuMachine *s = OBJECT_CHECK(NikonZ63McuMachine, machine,
+                                         TYPE_NIKON_Z63_MCU);
+
+    if (!machine->kernel_filename) {
+        error_report("nikon-z63-mcu needs -kernel <the MCU image, "
+                     "ex2010_0200a0.bi>");
+        exit(1);
+    }
+    Chardev *serial[6];
+
+    for (unsigned i = 0; i < 6; i++) {
+        serial[i] = serial_hd(i);
+    }
+    z63_stm32_init(&s->mcu, OBJECT(machine), machine->kernel_filename,
+                   serial, &error_fatal);
+    s->built = true;
+    if (s->pins) {
+        z63_stm32_pins(&s->mcu, s->pins, &error_fatal);
+    }
+}
+
+static char *z63_mcu_machine_get_pins(Object *obj, Error **errp)
+{
+    return g_strdup(OBJECT_CHECK(NikonZ63McuMachine, obj,
+                                 TYPE_NIKON_Z63_MCU)->pins ?: "");
+}
+
+static void z63_mcu_machine_set_pins(Object *obj, const char *value,
+                                     Error **errp)
+{
+    NikonZ63McuMachine *s = OBJECT_CHECK(NikonZ63McuMachine, obj,
+                                         TYPE_NIKON_Z63_MCU);
+
+    g_free(s->pins);
+    s->pins = g_strdup(value);
+    if (s->built) {                     /* qom-set at run time */
+        z63_stm32_pins(&s->mcu, value, errp);
+    }
+}
+
+static void z63_mcu_machine_class_init(ObjectClass *oc, const void *data)
+{
+    static const char * const valid_cpu_types[] = {
+        ARM_CPU_TYPE_NAME("cortex-m4"),
+        NULL
+    };
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Nikon Z 6III body MCU alone (STM32F469 class, its own "
+               "image via -kernel; experimental)";
+    mc->init = z63_mcu_machine_init;
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
+    object_class_property_add_str(oc, "pins", z63_mcu_machine_get_pins,
+                                  z63_mcu_machine_set_pins);
+    object_class_property_set_description(oc, "pins",
+        "Drive MCU inputs, e.g. G7=1,C5=0 (a switch, a handshake line); at "
+        "run time with qom-set /machine pins. See nikon-z63-stm32.h.");
+}
+
+static const TypeInfo z63_mcu_machine_info = {
+    .name          = TYPE_NIKON_Z63_MCU,
+    .parent        = TYPE_MACHINE,
+    .instance_size = sizeof(NikonZ63McuMachine),
+    .class_init    = z63_mcu_machine_class_init,
+    .interfaces    = arm_machine_interfaces,
+};
+
 static void z63_machine_init(void)
 {
     type_register_static(&z63_machine_info);
+    type_register_static(&z63_mcu_machine_info);
 }
 
 type_init(z63_machine_init);

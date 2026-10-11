@@ -121,6 +121,91 @@ Exit: the RTOS gets past `sub_402B0300` and new application code executes.
 >   yet been given the event that sets a mode. The open question is which
 >   RTOS task sends it and what that task is waiting for.
 
+> **Status, NAND round.** The "idle, not deadlocked" reading in
+> `register-windows.md` predates the loader round and no longer holds. Measured
+> since, in order of what each step uncovered:
+>
+> 1. **CPU0 was never idle.** It sat at 0x40c5e530 in task STSQNAND (priority
+>    4), polling 0x17800014 for a COMP bit plain storage never sets, retrying
+>    for ever; the 87 tasks on that core -- APPCTL, SYSCTL, GUISRV, APPMENU,
+>    APPLV, TFTDIR among them -- were runnable and starved. `z63-tools/tasks.py`
+>    now names every task (exinf points at SOLID's task object; the name is at
+>    +0x1d) and shows state, priority, core and entry.
+> 2. **EXS1780 is a Cadence NAND controller** (SPI 105, `EXS_NF`) holding the
+>    firmware's "ANAND" store. `nikon-z63-nand.h` models it with an erased
+>    1 Gbit chip, or `-machine nand=<file>` to keep what the firmware writes.
+>    The store mounts, finds nothing, formats.
+> 3. **That let the module lifecycle reach group 4 -- component step 4**, the
+>    value the display gate `sub_4074B484` waits for. The round driver
+>    `sub_40D6FB64` runs on three tasks (PKGB1/2/3, one per core), meeting at
+>    an event-flag barrier after each of seven groups; the waits after groups
+>    0-4 time out at 2000 ticks. Group 5 waits for all four storage
+>    sequencers; group 6 parks the two other cores in WorkSRAM and suspends
+>    DRAM -- the end of a boot, not a crash.
+> 4. **Without the per-unit SNOR_USER data, that lifecycle desynchronises.**
+>    Component `sub_407640E0`, step 3, builds a mask with
+>    `sub_40321450({n, ...})`, which loops `n - 1` times; `n` comes from
+>    configuration object 28 and reads 0, so it loops 2^32 times. PKGB3 spends
+>    ~10 s there, the other two time out of the barrier, step out of lockstep
+>    (a stale flag bit lets the next wait through), and PKGB2 parks CPU1 while
+>    PKGB1 is still in group 5 -- whose cache-maintenance cross-call to cores
+>    0-2 (`sub_40170940(7)` -> `sub_401770BC`) then waits for ever. Traced
+>    barrier by barrier over the gdbstub. **With `-machine
+>    snor-user=<extracted body>` the loop is 0.01 s, every barrier passes in
+>    step, and the crank turns again**: the next stop is an unmodelled read of
+>    0x15540018 from pc 0x4026b37c (`sub_4026B364`, a 1 MiB-window accessor
+>    with 88 callers). So `snor-user` is no longer optional for this work.
+>
+> Instruments and hosts, measured:
+>
+> * **Run on exapfs (M4, bare metal).** The development machine is a VM
+>   (`Apple M2 Ultra (Virtual)`) and its guest clock advances ~105 RTOS ticks
+>   per wall second; on exapfs it is ~665. A firmware that times out at 2000
+>   ticks behaves differently on the two.
+> * **`-icount shift=0,sleep=off`** ties guest time to instructions, so a
+>   timeout means the same work everywhere and idle periods cost nothing.
+>   It did not cure the desync above -- the 2^32 loop is real work -- which is
+>   how it was told apart from a host-speed artefact.
+> * **HVF is not worth it yet.** EL3/EL2 appear only in `start`
+>   (0x40160000-0x40160258); the runtime has no SMC/HVC and sets only
+>   VBAR_EL1, so EL3 alone is not the problem. What is: the RTOS runs Secure
+>   EL1 beside Non-secure Linux in one GICv3 with security extensions, and HVF
+>   has no secure state; QEMU's hvf asserts on a device access without ISV
+>   (`target/arm/hvf/hvf.c`, the data-abort path), so any LDP/STP to MMIO
+>   kills the process; unknown sysregs such as CPUECTLR inject UNDEF; RAM
+>   must be 16 KiB-aligned; and `-d exec`, `-d int` and `where_blocked.py`
+>   -- the method -- are TCG-only. Days of work with lasting divergence.
+>
+> **Then the graphics engine.** With SNOR_USER the crank reached
+> 0x15540000, which `../z9-qemu` (WonderLantern, the Z 9 on the same SoC)
+> had already identified as the 2D graphics engine -- same base, same
+> register file, same 0xDECAFACE trailer, even the same microcode
+> selectors. Its readings were re-checked against this image, not copied:
+>
+> * **NoC bus windows** (`nikon-z63-noc.h`). The RTOS only reads back the
+>   aperture of each DMA window, which the loader sets on the body; here
+>   they were zero, so every bus address the firmware derived was garbage.
+>   Provisioned at reset with z9's explicit hypothesis, a declared choice.
+> * **XDMAC translates bus addresses** through its group (PERI 1, EXS 2,
+>   registered by `sub_40CAA5FC`) and does the DMA memset
+>   (`sub_40CAB55C`'s fixed 8-byte source). Until the windows existed, DRAM
+>   buffers only worked because the failed lookup left CPU addresses in
+>   place.
+> * **The other DSP memories**: measured copies to 0x1c200000, 0x1d200000
+>   and 0x1f200000 put each at +0x200000 in its 16 MiB slot.
+> * **The engine itself** (`nikon-z63-gfx.h`): both FIFOs, fences, the DRAM
+>   command ring, and the microcode instruction layer (select / parameters
+>   / run). Configuration is executed; anything that would draw stops.
+>
+> It now stops, on purpose, at the first draw: program 0x281, an image.
+> The firmware has set up the engine, loaded its tables, and is drawing
+> the menu. Rendering is the next piece -- z9 has a functional image, path,
+> glyph and clear renderer for the same microcode, to be ported and
+> re-verified one operation at a time.
+>
+> Still open from this round: the 0x17840000 window (EXS1784), whose handler
+> `sub_40C5EA9C` the NAND driver's neighbour installs for SPI 91
+> (`EXS_NETSEC_A`), is still plain storage and unexamined.
 
 Repeat until the GUI task runs: locate the block, identify what it waits for,
 model or wire that, verify progress with `where_blocked.py`. Each turn should

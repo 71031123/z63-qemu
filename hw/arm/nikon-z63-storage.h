@@ -413,6 +413,10 @@ static Z63SdClass z63_sdio_class(hwaddr off)
     case 0x054: return Z63_SD_STRAP;  /* ADMA Error Status, read at
                                        * 0x40299C34, never written         */
     case 0x0fc: return Z63_SD_VERSION;
+    case 0x100: return Z63_SD_CTRL;   /* vendor (F_SDH30_AHB_CONFIG's
+                                       * offset): sub_402925BC clears bit 6
+                                       * by RMW, read at 0x402926d8 with
+                                       * the base held as 0x17820004       */
     case 0x108: case 0x10c:
         return Z63_SD_CTRL;           /* vendor, tuning-adjacent:
                                        * 0x4029435C, 0x402942E8            */
@@ -425,7 +429,17 @@ static Z63SdClass z63_sdio_class(hwaddr off)
                                        * 0/0x10000 at 0x4028ED2C           */
     case 0x204: return Z63_SD_CTRL;   /* vendor: 0x4028F8E4, 0x40298F3C    */
     case 0x210: return Z63_SD_CTRL;   /* vendor, |= 2 at 0x40292790        */
-    case 0x224: return Z63_SD_WO;     /* vendor = 0x01121310, 0x4028D608   */
+    case 0x224:
+        /* Was Z63_SD_WO on the one write seen first. The MCU-driven start
+         * found the other path in the same init, sub_4028D608 with X22 =
+         * 0x178201e0: store 0x1100000, then read-modify-write --
+         *
+         *     LDR  W9, [X22,#0x44]     ; 0x4028d720, the read that stopped
+         *     ORR  W9, W9, #0x20000
+         *     STR  W9, [X22,#0x44]     ; then the same again with 0x10
+         *
+         * -- so it reads back what was written: storage. */
+        return Z63_SD_CTRL;
     case 0x230:
         /* Was Z63_SD_WO on the strength of the one write at 0x4028D608.
          * The machine found the other path: sub_4028D2xx holds 0x17820200

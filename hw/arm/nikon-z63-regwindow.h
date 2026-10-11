@@ -38,6 +38,10 @@
 static void z63_stop_read(const char *block, hwaddr addr, unsigned size);
 static void z63_stop_write(const char *block, hwaddr addr, unsigned size,
                            uint64_t value);
+/* An optional model asked before the storage, which answers only where the
+ * model declines (nikon-z63-z9lab.h; off unless -machine z9-capture=on). */
+static bool z63_front_read(hwaddr addr, unsigned size, uint64_t *value);
+static bool z63_front_write(hwaddr addr, uint64_t value, unsigned size);
 
 /* A window may be one device or an array of identical ones. With a stride,
  * the offset set describes one instance and the same set applies at every
@@ -98,7 +102,11 @@ static bool z63_regwindow_has(Z63RegWindow *w, hwaddr addr, unsigned size)
 static uint64_t z63_regwindow_read(void *opaque, hwaddr addr, unsigned size)
 {
     Z63RegWindow *w = opaque;
+    uint64_t value;
 
+    if (z63_front_read(w->base + addr, size, &value)) {
+        return value;
+    }
     if (!z63_regwindow_has(w, addr, size)) {
         z63_stop_read(w->name, w->base + addr, size);
         return 0;
@@ -110,9 +118,12 @@ static void z63_regwindow_write(void *opaque, hwaddr addr, uint64_t value,
                                 unsigned size)
 {
     Z63RegWindow *w = opaque;
+    bool taken = z63_front_write(w->base + addr, value, size);
 
     if (!z63_regwindow_has(w, addr, size)) {
-        z63_stop_write(w->name, w->base + addr, size, value);
+        if (!taken) {
+            z63_stop_write(w->name, w->base + addr, size, value);
+        }
         return;
     }
     w->words[addr / 4] = value;

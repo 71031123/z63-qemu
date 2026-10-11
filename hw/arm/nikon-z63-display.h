@@ -245,6 +245,7 @@ typedef struct Z63DispWin {
     uint32_t *words;
     uint32_t size;
     MemoryRegion region;
+    qemu_irq irq;               /* unit windows: DISP_0 / DISP_1 */
 } Z63DispWin;
 
 typedef struct Z63Display {
@@ -493,6 +494,33 @@ static void z63_dsi_write(Z63Display *d, hwaddr off, uint64_t value,
 /* The complex: 0x1548c000..0x15492fff                                 */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Start, stop and clear. One driver routine of each writes a command into
+ * the low two bits of a set of control words -- start 0x402b0868 writes 1
+ * (0x11 with a flag on +0x1200/+0x1280, bit 8 from its last argument), stop
+ * 0x402b0928 writes 2 (`&= ~3, |= 2` on +0x1200/+0x1280), clear 0x402b0a24
+ * writes 0 -- to unit +0x100, +0x1200, +0x1280, +0x2100, +0x3100 and to
+ * 0x15490000 + n*0x100. The status query 0x402b0b1c reads the same words
+ * back and answers `(word & 3) == 3`. So a started block reads 3 in those
+ * bits: the hardware moves 1 (start) to 3 (running).
+ *
+ * DECLARED CHOICE, not measured: the move is immediate. ../z9-qemu
+ * (engine1548_control_write, WonderLantern, GPL-2.0-or-later) makes the
+ * same choice for the same words on the Z 9, citing the same three
+ * routines and query in that image, and says so; nothing here knows how
+ * long the real block takes. Stop (2) and clear (0) read back as written.
+ */
+static inline uint64_t z63_disp_command(uint64_t value)
+{
+    return (value & 3) == 1 ? value | 3 : value;
+}
+
+static inline bool z63_disp_is_command(hwaddr off)
+{
+    return off == 0x100 || off == 0x1200 || off == 0x1280 ||
+           off == 0x2100 || off == 0x3100;
+}
+
 static uint64_t z63_disp_cplx_read(void *opaque, hwaddr addr, unsigned size)
 {
     Z63Display *d = opaque;
@@ -557,6 +585,10 @@ static void z63_disp_cplx_write(void *opaque, hwaddr addr, uint64_t value,
     if (page == Z63_DISP_PAGE_E && off == 0x004 && (value & 1)) {
         value |= 2;
     }
+    /* 0x15490000/+0x100/+0x200/+0x300: start/stop/clear words, above. */
+    if (page == Z63_DISP_PAGE_PWR && off < 0x400 && !(off & 0xff)) {
+        value = z63_disp_command(value);
+    }
 
     d->cplx_regs[addr / 4] = value;
 }
@@ -598,11 +630,40 @@ static const MemoryRegionOps z63_disp_cplx_ops = {
 /*   +0x3000  0 or 1, a gate      0x402b0528, 0x402b0c70, 0x402b0300    */
 /*   +0x3100  1/2/0               0x402b0814, 0x402b0928, 0x402b0a24    */
 /*                                                                    */
+/* The five command words (+0x100, +0x1200, +0x1280, +0x2100, +0x3100)    */
+/* read back 3 in their low bits after a start; see z63_disp_command.    */
+/*                                                                    */
 /* NO register in these windows is claimed to mean anything beyond that.  */
 /* Reads return the last write and unwritten words read 0, which is the   */
 /* board's existing trade for a bank whose offsets cannot be listed --    */
 /* not a measured reset value.                                           */
 /* ------------------------------------------------------------------ */
+
+/*
+ * Events. Each unit has a pending word at +0x1214 (and +0x1294 for its
+ * second output) behind an enable mask at +0x1210 (+0x1290); its ISR,
+ * 0x402b6638 for DISP_1 (INTID 100), reads +0x1214 and writes the value
+ * back before its callback -- write-one-to-clear, as ../z9-qemu
+ * (engine1548_pending_word, its 402b0aa4) reads the same pair. The line is
+ * high while a pending bit is enabled. Only the scanout sets bits
+ * (nikon-z63-scanout.h): bit 0 every period, bit 16 when a frame was
+ * fetched; nothing else here raises one.
+ */
+#define Z63_DISP_R_MASK0     0x1210
+#define Z63_DISP_R_PEND0     0x1214
+#define Z63_DISP_R_MASK1     0x1290
+#define Z63_DISP_R_PEND1     0x1294
+
+static void z63_disp_irq_update(Z63DispWin *w)
+{
+    if (w->irq) {
+        qemu_set_irq(w->irq,
+                     (w->words[Z63_DISP_R_PEND0 / 4] &
+                      w->words[Z63_DISP_R_MASK0 / 4]) ||
+                     (w->words[Z63_DISP_R_PEND1 / 4] &
+                      w->words[Z63_DISP_R_MASK1 / 4]));
+    }
+}
 
 static uint64_t z63_disp_win_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -624,7 +685,18 @@ static void z63_disp_win_write(void *opaque, hwaddr addr, uint64_t value,
         z63_stop_write(w->name, w->base + addr, size, value);
         return;
     }
-    w->words[addr / 4] = value;
+    if (z63_disp_is_command(addr)) {
+        value = z63_disp_command(value);
+    }
+    if (w->irq && (addr == Z63_DISP_R_PEND0 || addr == Z63_DISP_R_PEND1)) {
+        w->words[addr / 4] &= ~(uint32_t)value;
+    } else {
+        w->words[addr / 4] = value;
+    }
+    if (w->irq && (addr == Z63_DISP_R_PEND0 || addr == Z63_DISP_R_PEND1 ||
+                   addr == Z63_DISP_R_MASK0 || addr == Z63_DISP_R_MASK1)) {
+        z63_disp_irq_update(w);
+    }
 }
 
 static const MemoryRegionOps z63_disp_win_ops = {
@@ -726,7 +798,7 @@ static void z63_display_reset(Z63Display *d)
 }
 
 static void z63_display_init(Object *owner, MemoryRegion *sysmem,
-                             Z63Display *d)
+                             DeviceState *gic, Z63Display *d)
 {
     static const char *const unit_names[Z63_DISP_UNIT_INST] = {
         "DISP-UNIT0", "DISP-UNIT1",
@@ -749,6 +821,8 @@ static void z63_display_init(Object *owner, MemoryRegion *sysmem,
         d->unit[i].base = Z63_DISP_UNIT_BASE + i * Z63_DISP_UNIT_STRIDE;
         d->unit[i].size = Z63_DISP_UNIT_STRIDE;
         d->unit[i].words = d->unit_regs[i];
+        d->unit[i].irq = qdev_get_gpio_in(gic,
+                                          Z63_GIC_SPI(Z63_SPI_DISP_0 + i));
         memory_region_init_io(&d->unit[i].region, owner, &z63_disp_win_ops,
                               &d->unit[i], d->unit[i].name,
                               d->unit[i].size);
@@ -762,15 +836,19 @@ static void z63_display_init(Object *owner, MemoryRegion *sysmem,
      * regions over one span is a conflict QEMU resolves by priority rather
      * than by complaining. See docs/hdmi-registers.md. */
 
-    /* Outside the assigned band and with no offset established; mapped only
-     * so a stop names the block. Drop this block if another model claims
-     * 0x15c80000. */
-    d->refuse[1].name = "DISP-WIN2";
-    d->refuse[1].base = Z63_DISP_WIN2_BASE;
-    memory_region_init_io(&d->win2, owner, &z63_disp_refuse_ops,
-                          &d->refuse[1], "z63-display-win2",
-                          (uint64_t)Z63_DISP_UNIT_INST *
-                          Z63_DISP_UNIT_STRIDE);
+    /* Window 2: the units' lookup-table RAM. Mapped refuse-only while no
+     * offset was established. The MCU-driven start then reached
+     * sub_402B4088 (caller 0x402de948), which fills three 33-entry 11-bit
+     * tables at +0x1000..+0x1040, +0x1080..+0x10c0 and +0x1100..+0x1140
+     * of a unit's window (it stopped on 0x15c85000, unit 1) -- a table
+     * written by a loop, which is RAM, and ../n-research/z8-qemu names
+     * 0x15c80000 / 0x15c84000 the same way: LUT RAM of resources 0x1c7 /
+     * 0x1c8. So it is RAM now. Nothing here applies the tables; the
+     * scanout's output-LUT check (0x1530) still refuses a frame that would
+     * need them. */
+    memory_region_init_ram(&d->win2, NULL, "z63-display-lut",
+                           (uint64_t)Z63_DISP_UNIT_INST * Z63_DISP_UNIT_STRIDE,
+                           &error_fatal);
     memory_region_add_subregion(sysmem, Z63_DISP_WIN2_BASE, &d->win2);
 }
 

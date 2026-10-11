@@ -44,6 +44,47 @@
 
 static void stm32f2xx_timer_set_alarm(STM32F2XXTimerState *s, int64_t now);
 
+/* Output compare 1, as RM0386 18.3.3 and 18.4.5 have it: the counter
+ * reaching CCR1 sets CC1IF, and with DIER.CC1IE that pends the interrupt.
+ * The firmware on the Z 6III's body MCU uses this as a plain periodic time
+ * base (fixed CCR1, no pin output), so scheduling it as its own periodic
+ * timer of CCR1*(PSC+1) counter ticks is enough -- and letting it re-arm
+ * itself avoids the tick_offset arithmetic the update path uses.
+ */
+static void stm32f2xx_timer_set_cc_alarm(STM32F2XXTimerState *s)
+{
+    int64_t period_ns;
+
+    timer_del(s->cc_timer);
+
+    if (!(s->tim_cr1 & TIM_CR1_CEN) || s->tim_ccr1 == 0) {
+        return;
+    }
+
+    period_ns = muldiv64((uint64_t)s->tim_ccr1 * (s->tim_psc + 1),
+                         1000000000ULL, s->freq_hz);
+    if (period_ns <= 0) {
+        period_ns = 1;
+    }
+    timer_mod(s->cc_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period_ns);
+}
+
+static void stm32f2xx_timer_cc_interrupt(void *opaque)
+{
+    STM32F2XXTimerState *s = opaque;
+
+    if (!(s->tim_cr1 & TIM_CR1_CEN)) {
+        return;
+    }
+
+    s->tim_sr |= TIM_SR_CC1IF;
+    if (s->tim_dier & TIM_DIER_CC1IE) {
+        qemu_irq_pulse(s->irq);
+    }
+    stm32f2xx_timer_set_cc_alarm(s);
+}
+
 static void stm32f2xx_timer_interrupt(void *opaque)
 {
     STM32F2XXTimerState *s = opaque;
@@ -99,6 +140,7 @@ static void stm32f2xx_timer_reset(DeviceState *dev)
     STM32F2XXTimerState *s = STM32F2XXTIMER(dev);
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
+    timer_del(s->cc_timer);
     s->tim_cr1 = 0;
     s->tim_cr2 = 0;
     s->tim_smcr = 0;
@@ -189,6 +231,7 @@ static void stm32f2xx_timer_write(void *opaque, hwaddr offset,
     switch (offset) {
     case TIM_CR1:
         s->tim_cr1 = value;
+        stm32f2xx_timer_set_cc_alarm(s);
         return;
     case TIM_CR2:
         s->tim_cr2 = value;
@@ -232,6 +275,7 @@ static void stm32f2xx_timer_write(void *opaque, hwaddr offset,
         return;
     case TIM_CCR1:
         s->tim_ccr1 = value;
+        stm32f2xx_timer_set_cc_alarm(s);
         return;
     case TIM_CCR2:
         s->tim_ccr2 = value;
@@ -262,6 +306,7 @@ static void stm32f2xx_timer_write(void *opaque, hwaddr offset,
      */
     s->tick_offset = stm32f2xx_ns_to_ticks(s, now) - timer_val;
     stm32f2xx_timer_set_alarm(s, now);
+    stm32f2xx_timer_set_cc_alarm(s);
 }
 
 static const MemoryRegionOps stm32f2xx_timer_ops = {
@@ -318,6 +363,8 @@ static void stm32f2xx_timer_realize(DeviceState *dev, Error **errp)
 {
     STM32F2XXTimerState *s = STM32F2XXTIMER(dev);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, stm32f2xx_timer_interrupt, s);
+    s->cc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                               stm32f2xx_timer_cc_interrupt, s);
 }
 
 static void stm32f2xx_timer_class_init(ObjectClass *klass, const void *data)

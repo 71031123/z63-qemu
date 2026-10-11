@@ -80,6 +80,21 @@
  * +0x24 is the one offset the firmware only ever reads. For it, storage is a
  * DECLARED CHOICE: this model returns the reset value, and nothing here
  * knows what the hardware would report.
+ *
+ * Linux drives instance 5 itself (node spi@0x0e700500, the SLB9670 TPM)
+ * with spi-nikon.ko, which keeps the ioremapped base at priv+0x18. Its
+ * register set, taken from the module the same way (every constant offset
+ * on that base, and every nikon_spi_read_reg() argument):
+ *
+ *     W 0x00 0x08 0x0c 0x10 0x18 0x1c 0x28 0x38 0x64
+ *     R 0x04 0x14 0x24 0x2c 0x30 0x48     RW 0x20 0x3c 0x4c
+ *
+ * All but +0x2c and +0x30 are already in the firmware's set. Those two are
+ * read by nikon_spi_write_fifo, nikon_spi_interrupt_event and
+ * nikon_spi_expired_timer and written by nobody, so they get the same
+ * declared choice as +0x24: the reset value, with no claim about what
+ * silicon reports. They were found when the machine stopped on 0x0e70052c
+ * from spi-nikon's nikon_spi_read_reg. No TPM is modelled behind the bus.
  */
 
 #ifndef HW_ARM_NIKON_Z63_SPIBUS_H
@@ -92,11 +107,13 @@ static const uint16_t z63_spibus_offsets[] = {
     0x004c, 0x0050, 0x0054, 0x005c, 0x0060, 0x0064, 0x0068, 0x00a0,
     0x00a4, 0x00a8, 0x00ac, 0x00b0, 0x00b4, 0x00b8, 0x00bc, 0x00c0,
     0x00c4, 0x00c8, 0x00cc,
+    0x002c, 0x0030, /* spi-nikon.ko only; see above */
 };
 
-/* Only ever read by the firmware -- the declared choice above. */
+/* Only ever read by the firmware (and by spi-nikon.ko for the last two)
+ * -- the declared choice above. */
 static const uint16_t z63_spibus_status_offsets[] = {
-    0x0024,
+    0x0024, 0x002c, 0x0030,
 };
 
 #endif /* HW_ARM_NIKON_Z63_SPIBUS_H */

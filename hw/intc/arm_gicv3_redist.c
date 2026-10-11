@@ -1166,6 +1166,21 @@ void gicv3_redist_send_sgi(GICv3CPUState *cs, int grp, int irq, bool ns)
         grp = GICV3_G0;
     }
 
+    /* A Non-secure write to ICC_SGI1R_EL1 asks for a Non-secure Group 1
+     * SGI, but it is also forwarded to a target that has the SGI
+     * configured as Secure Group 0 or Secure Group 1, when that target's
+     * GICR_NSACR permits it (checked below). That is the architecture's
+     * forwarding table (Arm DAI0492 "GICv3 and GICv4 Software Overview"
+     * 7.1.3: Non-secure EL2/EL1, ICC_SGI1R_EL1, Secure Group 0 and Secure
+     * Group 1 "Configurable by GICR_NSACR"). Without this a Non-secure OS
+     * can never signal a Secure one through ICC_SGI1R_EL1, however the
+     * secure side sets GICR_NSACR.
+     */
+    if (ns && grp == GICV3_G1NS && irqgrp != GICV3_G1NS &&
+        !(cs->gic->gicd_ctlr & GICD_CTLR_DS)) {
+        grp = irqgrp;
+    }
+
     if (grp != irqgrp) {
         return;
     }

@@ -96,10 +96,20 @@ static const char z63_z9lab_default_props[] =
     "stream154c-stop-model=on;"
     "event1508-stop-model=on;"
     "engine150d-readback-input=0:0:0:0:0;"
+    "multi-io-counter-model=on;"
     "z63-boundary-ms=33";
 
 #define Z63_Z9LAB_LO 0x15000000ULL
 #define Z63_Z9LAB_HI 0x16100000ULL
+/* The multi-IO timer block, ../z9-qemu's multi-io-counter-model: channel
+ * interrupt registers at 0x0e000100 + n * 0x100, the global enables at
+ * 0x0e001000.. and channel configuration at 0x0e001100 + n * 0x100. The
+ * sensor power-up sequence (sub_4115EDF4) times each of its steps on
+ * channel 5 and waits for its interrupt without a timeout. */
+#define Z63_Z9LAB_MIO_LO 0x0e000000ULL
+#define Z63_Z9LAB_MIO_HI 0x0e002000ULL
+#define Z63_Z9LAB_PAGES  (((Z63_Z9LAB_HI - Z63_Z9LAB_LO) >> 12) + \
+                          ((Z63_Z9LAB_MIO_HI - Z63_Z9LAB_MIO_LO) >> 12))
 
 static Object *z63_z9lab;   /* NULL unless -machine z9-capture=on */
 static unsigned long *z63_z9lab_named;
@@ -109,6 +119,9 @@ static unsigned long *z63_z9lab_named;
  * board's. */
 static bool z63_z9lab_range(hwaddr addr)
 {
+    if (addr >= Z63_Z9LAB_MIO_LO && addr < Z63_Z9LAB_MIO_HI) {
+        return true;
+    }
     return addr >= Z63_Z9LAB_LO && addr < Z63_Z9LAB_HI &&
            !(addr >= 0x15480000 && addr < 0x154c0000) &&
            !(addr >= 0x15540000 && addr < 0x15560000);
@@ -116,7 +129,9 @@ static bool z63_z9lab_range(hwaddr addr)
 
 static void z63_z9lab_name(hwaddr addr, bool write, uint64_t value)
 {
-    unsigned page = (addr - Z63_Z9LAB_LO) >> 12;
+    unsigned page = addr >= Z63_Z9LAB_LO ? (addr - Z63_Z9LAB_LO) >> 12 :
+                    ((Z63_Z9LAB_HI - Z63_Z9LAB_LO) >> 12) +
+                    ((addr - Z63_Z9LAB_MIO_LO) >> 12);
 
     if (!test_and_set_bit(page, z63_z9lab_named)) {
         error_report("Z63_Z9LAB: page 0x%" HWADDR_PRIx " answered by "
@@ -164,7 +179,7 @@ static bool z63_z9lab_init(Object *owner, DeviceState *gic, uint64_t ram_size,
     if (!z63_z9lab) {
         return false;
     }
-    z63_z9lab_named = bitmap_new((Z63_Z9LAB_HI - Z63_Z9LAB_LO) >> 12);
+    z63_z9lab_named = bitmap_new(Z63_Z9LAB_PAGES);
     return true;
 }
 

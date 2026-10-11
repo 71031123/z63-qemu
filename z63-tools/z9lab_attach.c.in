@@ -16,10 +16,11 @@
  *   0x6a  RSZ     engine1542 (RAW pipeline output)
  *   0xfe/0xff/0x101/0x102/0x104 SIF_0/1/3/4/6  the 0x1508 event block
  *   0x134 MVD     engine1524 MVD
+ *   0x9b..0xa4 TIMER_0..9  the multi-IO timer block (multi-io-counter-model)
  *
  * Switches the Z 9 profile has that belong to blocks this board models
  * itself are refused: the display (engine1548-*), graphics, NOR, NAND,
- * serial, I2C, ADC, bus windows, timers, the low service RAM/controller,
+ * serial, I2C, ADC, bus windows, the low service RAM/controller,
  * the 0x13807d00 control block (nikon-z63.c's 0x138xxxxx window), and the
  * CPU-patch event model.
  */
@@ -30,7 +31,7 @@ static const char *const z63_z9lab_refused[] = {
     "graphics-image-model", "graphics-path-model", "graphics-clear-model",
     "engine1548-config-model", "engine1548-control-model",
     "engine1548-scanout-model", "orientation-fixture",
-    "multi-io-counter-model", "low-service-ram-model",
+    "low-service-ram-model",
     "low-service-status-input", "service-controller-model",
     "service-controller-status-input", "service-cluster-inputs",
     "control1380-model", "control1380-busy-input",
@@ -151,6 +152,22 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
     s->event_global0_irq = qdev_get_gpio_in(gic, 0xff - 32);
     s->event_timing_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, event_timing_expire, s);
+    /* The multi-IO timer block (0x0e000000/0x0e001000), wired as
+     * ../z9-qemu's machine init wires it: channel n on INTID 0x9b + n. This
+     * image's own driver init (sub_40C19A7C) enables exactly 155..167, and
+     * its per-channel handlers (sub_40C19634 ...) acknowledge the status at
+     * 0x0e000110 + n * 0x100, the layout the model implements. */
+    if (s->multi_io_counter_model) {
+        for (unsigned ch = 0; ch < 10; ch++) {
+            Z9MultiCounter *c = &s->multi_counter[ch];
+
+            c->owner = s;
+            c->channel = ch;
+            s->multi_counter_irq[ch] = qdev_get_gpio_in(gic, 0x9b + ch - 32);
+            c->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, multi_counter_expire,
+                                    c);
+        }
+    }
     if (boundary_ms) {
         Z63Z9Boundary *b = g_new0(Z63Z9Boundary, 1);
 

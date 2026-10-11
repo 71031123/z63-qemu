@@ -628,7 +628,13 @@ typedef struct Z63DmaBank {
 typedef struct Z63McuWire {
     uint8_t a53_bank, a53_bit;
     uint8_t mcu_port, mcu_pin;
+    uint8_t level;              /* last level the EXPEED put on it */
+    uint8_t named;              /* level changes logged so far */
 } Z63McuWire;
+
+/* Each wire's first changes either way are named on stderr, so an edge that
+ * never arrives is as visible as one that does. */
+#define Z63_MCU_WIRE_NAMED 8
 
 #define Z63_MCU_WIRES_MAX 16
 
@@ -1911,8 +1917,20 @@ static void z63_wires_drive_mcu(NikonZ63State *s, unsigned bank,
         Z63McuWire *w = &s->wires[i];
 
         if (w->a53_bank == bank) {
-            z63_stm32_gpio_drive(&s->real_mcu.gpio[w->mcu_port], w->mcu_pin,
-                                 (value >> w->a53_bit) & 1);
+            unsigned level = (value >> w->a53_bit) & 1;
+            Z63Stm32Gpio *g = &s->real_mcu.gpio[w->mcu_port];
+
+            if (level != w->level &&
+                ((g->moder >> (2 * w->mcu_pin)) & 3) != 1 &&
+                w->named < Z63_MCU_WIRE_NAMED) {
+                w->named++;
+                error_report("Z63_MCU_WIRE: EXPEED port %u bit %u -> P%c%u "
+                             "= %u (pc=0x%" PRIx64 ")", w->a53_bank,
+                             w->a53_bit, 'A' + w->mcu_port, w->mcu_pin,
+                             level, z63_current_pc());
+            }
+            w->level = level;
+            z63_stm32_gpio_drive(g, w->mcu_pin, level);
         }
     }
 }
@@ -1935,7 +1953,15 @@ static void z63_wires_pin_out(void *opaque, unsigned port, unsigned pin,
     for (unsigned i = 0; i < s->n_wires; i++) {
         Z63McuWire *w = &s->wires[i];
 
-        if (w->mcu_port == port && w->mcu_pin == pin && w->a53_bank == 3) {
+        if (w->mcu_port != port || w->mcu_pin != pin) {
+            continue;
+        }
+        if (w->named < Z63_MCU_WIRE_NAMED) {
+            w->named++;
+            error_report("Z63_MCU_WIRE: P%c%u -> EXPEED port %u bit %u = %u",
+                         'A' + port, pin, w->a53_bank, w->a53_bit, level);
+        }
+        if (w->a53_bank == 3) {
             z63_extint_set(&s->extint, w->a53_bit, level);
         }
     }
@@ -2604,7 +2630,14 @@ static const MemoryRegionOps z63_cfg7_ops = {
 static uint64_t z63_win_read(void *opaque, hwaddr addr, unsigned size)
 {
     Z63Win *w = opaque;
+    uint64_t value;
 
+    /* The multi-IO timer block inside E0 is ../z9-qemu's model when
+     * z9-capture=on (nikon-z63-z9lab.h); everything else here stays a
+     * plain register file. */
+    if (z63_front_read(w->base + addr, size, &value)) {
+        return value;
+    }
     if (size != 4 || (addr & 3) || addr >= w->size) {
         z63_stop_read(w->name, w->base + addr, size);
         return 0;
@@ -2617,6 +2650,9 @@ static void z63_win_write(void *opaque, hwaddr addr, uint64_t value,
 {
     Z63Win *w = opaque;
 
+    if (z63_front_write(w->base + addr, value, size)) {
+        return;
+    }
     if (size != 4 || (addr & 3) || addr >= w->size) {
         z63_stop_write(w->name, w->base + addr, size, value);
         return;
@@ -4526,9 +4562,17 @@ static void z63_machine_instance_init(Object *obj)
      * live EXTI_IMR has bit 6 set), where the link module's callback posts
      * the "link established" flag bit that the transmit loop waits for --
      * without this wire that loop retries its 128-word frame on a timeout
-     * for ever. Only meaningful with mcu-image=; the synthetic peer answers
-     * those ports itself. Overridable with mcu-wires=. */
-    s->mcu_wires = g_strdup("B12=a3:2+E3=a3:3+D12=a4:3+G6=a4:7");
+     * for ever. Then CAPCOM's capture-sync pair (nikon-z63-mcu.h): EXPEED
+     * pin 43 = port 3 bit 12, the request, -> MCU PF4, which the mechanism
+     * manager arms as EXTI line 4, rising (its family-9 mode-command path,
+     * sub_803B404 -> sub_803A614; pin descriptor at 0x2001A178, id 0x54);
+     * and MCU PD7 (descriptor at 0x2001A174, id 0x37), which the same
+     * module raises when its operation is done (sub_803A820), -> EXPEED
+     * port 3 bit 7, pin 38, EXT_INT_7 rising, the completion. Only
+     * meaningful with mcu-image=; the synthetic peer answers those ports
+     * itself. Overridable with mcu-wires=. */
+    s->mcu_wires = g_strdup("B12=a3:2+E3=a3:3+D12=a4:3+G6=a4:7"
+                            "+F4=a3:12+D7=a3:7");
     s->mcu_spi_peer = g_strdup("1:0+4:1");    /* see Z63McuSpiLink */
     s->sio_sink = g_strdup("9"); /* the rear panel; nikon-z63-sio.h */
     s->storage_caps_stub = true; /* nikon-z63-storage.h, declared values */

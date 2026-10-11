@@ -25,6 +25,11 @@
 # drive. Declared, and each wire is logged as Z63_MCU_WIRE.
 #
 #
+# Z63_LOG=<file> loads z63-tools/plugins/libz63log (build it with
+# z63-tools/plugins/build.sh) and writes the firmwares' own log calls there,
+# one line each: the RTOS's binary module logs, its kernel syslog and the
+# body MCU's error log. The build must be configured with -Dplugins=true.
+#
 # NAND is copied before every run (to $NAND.run) because the firmware
 # writes to it; the original is never touched. Without NAND the RTOS does
 # not get as far as the display.
@@ -62,9 +67,15 @@ if [ -n "${MCU:-}" ]; then
     [ -n "${MCU_SPI_PEER:-}" ] && OPT="$OPT,mcu-spi-peer=$MCU_SPI_PEER"
     SMP=4,maxcpus=5
 fi
+PLUGIN=""
+if [ -n "${Z63_LOG:-}" ]; then
+    lib=$(cd "$(dirname "$0")" && pwd)/plugins/libz63log
+    [ -f "$lib.dylib" ] && lib=$lib.dylib || lib=$lib.so
+    PLUGIN="-plugin $lib,out=$Z63_LOG"
+fi
 rm -f /tmp/z63-gui.sock
 exec "$QEMU" -name z63-gui -machine "nikon-z63$OPT" \
     -cpu cortex-a53 -smp "$SMP" -bios "$DIR/eg2010_0200i1.bi" \
     -serial file:/tmp/z63-gui-serial.log -monitor none \
     -qmp unix:/tmp/z63-gui.sock,server=on,wait=off \
-    -display cocoa -action shutdown=pause "$@"
+    -display cocoa -action shutdown=pause $PLUGIN "$@"

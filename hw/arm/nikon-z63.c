@@ -800,6 +800,7 @@ typedef struct NikonZ63State {
     Z63Stm32 real_mcu;           /* the MCU itself, when mcu_image is set */
     bool real_mcu_built;
     bool storage_caps_stub;      /* SD capability words, declared values */
+    bool gfx_skip_unmodelled;    /* nikon-z63-gfx.h, skip_unmodelled */
     char *scanout_dump;          /* host-side PPM of the scanout */
     char *sio_sink;              /* write-only serial sinks, nikon-z63-sio.h */
     bool z9_capture;             /* nikon-z63-z9lab.h */
@@ -4390,6 +4391,7 @@ static void z63_init(MachineState *machine)
                      "disables it");
     }
     z63_gfx_init(OBJECT(machine), sysmem, &s->gfx, &s->noc);
+    s->gfx.skip_unmodelled = s->gfx_skip_unmodelled;
 
     /* Five sibling blocks, one subregion per instance (see z63_sib_read).
      * The region spans the whole family so an access between instances
@@ -4874,6 +4876,16 @@ static void z63_prop_set_li_wait_ipc(Object *obj, bool value, Error **errp)
     s->li_wait_ipc = value;
 }
 
+static bool z63_prop_get_gfx_skip(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->gfx_skip_unmodelled;
+}
+
+static void z63_prop_set_gfx_skip(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->gfx_skip_unmodelled = value;
+}
+
 static bool z63_prop_get_image_in_dram(Object *obj, Error **errp)
 {
     NikonZ63State *s = NIKON_Z63(obj);
@@ -5207,6 +5219,15 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "wire is logged; empty (the default) leaves the pins as they were, "
         "which is what the two chips' own firmware reads. See nikon-z63.c's "
         "Z63McuWire.");
+    object_class_property_add_bool(oc, "gfx-skip-unmodelled",
+                                   z63_prop_get_gfx_skip,
+                                   z63_prop_set_gfx_skip);
+    object_class_property_set_description(oc, "gfx-skip-unmodelled",
+        "Drop a graphics draw the model cannot do, at its commit, instead of "
+        "stopping the machine: no pixels are written, fences complete, and "
+        "each distinct reason is named once on stderr. For runs that have to "
+        "get past the GUI; the picture is then knowingly incomplete. Off by "
+        "default. See nikon-z63-gfx.h.");
     object_class_property_add_bool(oc, "li-wait-ipc",
                                    z63_prop_get_li_wait_ipc,
                                    z63_prop_set_li_wait_ipc);

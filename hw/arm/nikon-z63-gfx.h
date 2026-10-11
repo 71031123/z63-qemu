@@ -192,6 +192,13 @@ typedef struct Z63Gfx {
     uint32_t ring_head;
     uint64_t descriptors;
     uint32_t reported;                 /* first use of each kind */
+    /* -machine gfx-skip-unmodelled=on: a draw this model refuses at its
+     * commit is dropped instead of stopping the machine -- no pixels are
+     * written, the fences still complete -- and each distinct reason is
+     * named once. A DECLARED CHOICE for runs that need to get past the GUI
+     * to something else; the picture is then knowingly incomplete. */
+    bool skip_unmodelled;
+    GHashTable *skipped;               /* reason -> count */
 } Z63Gfx;
 
 static void z63_gfx_first(Z63Gfx *g, unsigned bit, const char *fmt, ...)
@@ -672,6 +679,59 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
     return NULL;
 }
 
+/*
+ * 0x48 reg 0x640 = 1 with eight words at 0x641..0x648: an image state the
+ * Z 9 never used (it only ever wrote 0x640 = 0). The GUI's image-state
+ * builder sub_40243FF0 sends it, through sub_402226B0, when its flag
+ * 0xA02E5CD84 or 0xA02E5CD8C is set: eight float32 words of its state at
+ * +0x4ac..+0x4c8, each >> 13 -- float32 cut to 19 bits, 1.0 becoming
+ * 0x1fc00 -- then 0x640 = 1. The first ones the GUI sends are four pairs
+ * of (1.0, 0.0), which reads as a per-channel scale and offset: a colour
+ * transform, and that one the identity. The identity changes no pixel, so
+ * it is drawn as if 0x640 were 0; any other set of words still stops the
+ * draw, naming them (z63_gfx_quad_report). That the pairs are scale/offset
+ * is a reading of the values, not established; only the identity case
+ * depends on it.
+ */
+static bool z63_gfx_identity_transform(const uint32_t *c48)
+{
+    for (unsigned i = 0; i < 8; i++) {
+        if (c48[0x641 + i] != (i & 1 ? 0 : 0x1fc00)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void z63_gfx_quad_report(Z63Gfx *g)
+{
+    uint32_t *c48 = g->bank[6];
+    double m[9];
+
+    for (unsigned i = 0; i < 9; i++) {
+        m[i] = z63_gfx_float(g->image_matrix[i]);
+    }
+    error_report("Z63_GFX: image with 0x640 = %u: quad 0x641..0x648 = "
+                 "%d,%d %d,%d %d,%d %d,%d (as words: %08x %08x %08x %08x "
+                 "%08x %08x %08x %08x); 0x610 = 0x%x 0x611 = 0x%x "
+                 "0x630 = 0x%x 0x650 = 0x%x 0x4b4 = 0x%x 0x21 = 0x%x "
+                 "0x4f8 = 0x%x 0x620 = 0x%x; image %gx%g; matrix "
+                 "[%g %g %g; %g %g %g; %g %g %g]; clip %u,%u..%u,%u",
+                 c48[0x640], (int32_t)c48[0x641], (int32_t)c48[0x642],
+                 (int32_t)c48[0x643], (int32_t)c48[0x644],
+                 (int32_t)c48[0x645], (int32_t)c48[0x646],
+                 (int32_t)c48[0x647], (int32_t)c48[0x648],
+                 c48[0x641], c48[0x642], c48[0x643], c48[0x644],
+                 c48[0x645], c48[0x646], c48[0x647], c48[0x648],
+                 c48[0x610], c48[0x611], c48[0x630], c48[0x650],
+                 c48[0x4b4], c48[0x21], c48[0x4f8], c48[0x620],
+                 z63_gfx_float(g->image_geometry[0]),
+                 z63_gfx_float(g->image_geometry[1]),
+                 m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8],
+                 g->bank[5][0xe0] >> 16, g->bank[5][0xe0] & 0xffff,
+                 g->bank[5][0xe1] >> 16, g->bank[5][0xe1] & 0xffff);
+}
+
 /* Draw the pending image. NULL on success, else the check that failed. */
 static const char *z63_gfx_render_image(Z63Gfx *g)
 {
@@ -708,6 +768,9 @@ static const char *z63_gfx_render_image(Z63Gfx *g)
     Z63GfxImage in;
     const char *why;
 
+    if (c48[0x640] && !z63_gfx_identity_transform(c48)) {
+        z63_gfx_quad_report(g);
+    }
 #define NEED(cond, what) do { if (!(cond)) { return what; } } while (0)
     NEED(z63_gfx_surface_height(g, g->image_control[0], y0, y1, &sheight),
          "the target height (0x43 slot 0x12c), image control or clip");
@@ -727,7 +790,10 @@ static const char *z63_gfx_render_image(Z63Gfx *g)
     NEED(stencil || c47[0xc1] == 255, "0x47 0xc1 not 255 for a normal draw");
     NEED(c48[0x4b1] == 1, "0x48 0x4b1 not 1");
     NEED(stencil || normal, "a sampler mode (0x48 0x610/0x611/0x630/0x650)");
-    NEED(c48[0x620] == 0 && c48[0x640] == 0, "0x48 0x620 / 0x640 not 0");
+    NEED(c48[0x620] == 0, "0x48 0x620 not 0");
+    NEED(c48[0x640] == 0 ||
+         (c48[0x640] == 1 && z63_gfx_identity_transform(c48)),
+         "a colour transform (0x48 0x640..0x648) other than the identity");
     NEED(m[6] == 0 && m[7] == 0 && m[8] == 1 && fabs(det) >= 1e-8,
          "a projective or singular image matrix");
     NEED(over || !memcmp(&c48[0x780], src_coeff, sizeof(src_coeff)),
@@ -2000,10 +2066,9 @@ static bool z63_gfx_commit(Z63Gfx *g, hwaddr off)
         }
         if (op == 0x48) {
             for (unsigned i = 0; i < g->need; i++) {
-                if ((reg + i == 0xb00 || reg + i == 0x640) && g->payload[i]) {
-                    why = reg + i == 0xb00 ? "a clear start (0x48 reg 0xb00) "
-                                             "inside a longer packet"
-                                           : "a draw start (0x48 reg 0x640)";
+                if (reg + i == 0xb00 && g->payload[i]) {
+                    why = "a clear start (0x48 reg 0xb00) inside a longer "
+                          "packet";
                 }
             }
             if (why) {
@@ -2028,7 +2093,22 @@ static bool z63_gfx_commit(Z63Gfx *g, hwaddr off)
                               : g->image_pending ? z63_gfx_render_image(g)
                                                  : z63_gfx_render_path(g);
 
-            if (bad) {
+            if (bad && g->skip_unmodelled) {
+                uintptr_t n;
+
+                if (!g->skipped) {
+                    g->skipped = g_hash_table_new(g_str_hash, g_str_equal);
+                }
+                n = GPOINTER_TO_UINT(g_hash_table_lookup(g->skipped, bad)) + 1;
+                g_hash_table_insert(g->skipped, (gpointer)bad,
+                                    GUINT_TO_POINTER(n));
+                if (n == 1 || !(n & (n - 1))) {
+                    error_report("Z63_GFX: skipped a draw this model cannot "
+                                 "do (%" PRIuPTR "x): %s -- no pixels "
+                                 "written (gfx-skip-unmodelled=on)", n, bad);
+                }
+                g->image_pending = g->path_pending = false;
+            } else if (bad) {
                 g_autofree char *msg = g_strdup_printf("a draw this model "
                                                        "cannot do: %s", bad);
                 z63_gfx_refuse(off, g->header, msg);

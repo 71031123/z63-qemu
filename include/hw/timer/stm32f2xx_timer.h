@@ -76,12 +76,13 @@ struct STM32F2XXTimerState {
     /* <public> */
     MemoryRegion iomem;
     QEMUTimer *timer;
-    /* Compare-match timer for channel 1. The update event above is not the
-     * only source on the part: a channel that reaches CCR1 raises CC1IF and,
-     * with DIER.CC1IE, the same interrupt line. The Z 6III body MCU runs its
-     * serial link to the EXPEED off exactly that, so without it the link
-     * never steps. See hw/arm/nikon-z63-stm32.h. */
+    /* Output compare on channels 1-4: the next match of a channel whose
+     * interrupt is enabled, and the time up to which matches have been
+     * settled (see stm32f2xx_timer_cc_sync). The update event above is not
+     * the only source on the part; the Z 6III body MCU's one-shot delays
+     * are all compare matches. */
     QEMUTimer *cc_timer;
+    int64_t cc_seen_ns;
     qemu_irq irq;
 
     int64_t tick_offset;

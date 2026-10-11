@@ -16,10 +16,10 @@
 # input pins, standing in for the wires the EXPEED holds; the separator is
 # ":" because "," separates -machine properties.
 #
-# MCU_SPI_PEER=1:0+4:1 bridges the MCU's SPI<n> to this board's serial
-# instance <m>, which is the link between the two chips (nikon-z63-sio.h).
-# The pairing is a declared choice, not a measurement: every word both ways
-# is logged as Z63_MCU_LINK, so a wrong guess shows on the first transfer.
+# MCU_SPI_PEER bridges the MCU's SPI<n> to this board's serial instance
+# <m>, which is the link between the two chips (nikon-z63-sio.h). The
+# default, 1:0+4:1, is the pairing both firmwares' frame checks agree with;
+# every frame both ways is logged as Z63_MCU_FRAME.
 # MCU_WIRES=B12=a3:2+E3=a3:3+D12=a4:3 wires the MCU's own handshake pins to
 # the EXPEED's GPIO_TOP port bits, which is what the two firmwares poll and
 # drive. Declared, and each wire is logged as Z63_MCU_WIRE.

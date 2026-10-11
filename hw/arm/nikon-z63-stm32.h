@@ -51,6 +51,7 @@
 #define HW_ARM_NIKON_Z63_STM32_H
 
 #include "hw/arm/armv7m.h"
+#include "hw/cpu/cluster.h"
 #include "hw/qdev-clock.h"
 #include "migration/vmstate.h"
 #include "hw/timer/stm32f2xx_timer.h"
@@ -117,6 +118,11 @@ struct Z63Stm32 {
     MemoryRegion flash, flash_alias, sram, ccm, bkpsram;
     MemoryRegion rcc_mr, pwr_mr, flashif_mr, trap;
     qemu_irq flash_irq;
+    /* The M4 is a cluster of its own (cluster-id 1), as zynqmp does for its
+     * R5s: QEMU's gdbstub then shows it as a second inferior (process 2)
+     * beside the A53s, so it can be stopped, stepped and walked by itself,
+     * and TCG never shares a translation between the two. */
+    CPUClusterState cluster;
     ARMv7MState armv7m;
     Clock *sysclk, *refclk;
     QEMUTimer *dbg_timer;           /* TEMPORARY PROBE (remove) */
@@ -2408,7 +2414,11 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
     clock_set_mul_div(m->refclk, 8, 1);             /* HCLK / 8 */
     clock_set_source(m->refclk, m->sysclk);
 
-    object_initialize_child(owner, "z63-mcu-armv7m", &m->armv7m, TYPE_ARMV7M);
+    object_initialize_child(owner, "z63-mcu-cluster", &m->cluster,
+                            TYPE_CPU_CLUSTER);
+    qdev_prop_set_uint32(DEVICE(&m->cluster), "cluster-id", 1);
+    object_initialize_child(OBJECT(&m->cluster), "z63-mcu-armv7m", &m->armv7m,
+                            TYPE_ARMV7M);
     armv7m = DEVICE(&m->armv7m);
     qdev_prop_set_uint32(armv7m, "num-irq", Z63_STM32_NUM_IRQ);
     qdev_prop_set_uint8(armv7m, "num-prio-bits", 4);
@@ -2418,7 +2428,8 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
     qdev_connect_clock_in(armv7m, "refclk", m->refclk);
     object_property_set_link(OBJECT(armv7m), "memory", OBJECT(&m->mem),
                              &error_abort);
-    if (!sysbus_realize(SYS_BUS_DEVICE(armv7m), errp)) {
+    if (!sysbus_realize(SYS_BUS_DEVICE(armv7m), errp) ||
+        !qdev_realize(DEVICE(&m->cluster), NULL, errp)) {
         return;
     }
 

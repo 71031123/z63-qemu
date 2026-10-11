@@ -44,44 +44,123 @@
 
 static void stm32f2xx_timer_set_alarm(STM32F2XXTimerState *s, int64_t now);
 
-/* Output compare 1, as RM0386 18.3.3 and 18.4.5 have it: the counter
- * reaching CCR1 sets CC1IF, and with DIER.CC1IE that pends the interrupt.
- * The firmware on the Z 6III's body MCU uses this as a plain periodic time
- * base (fixed CCR1, no pin output), so scheduling it as its own periodic
- * timer of CCR1*(PSC+1) counter ticks is enough -- and letting it re-arm
- * itself avoids the tick_offset arithmetic the update path uses.
+/*
+ * Output compare, channels 1-4 (RM0386 18.3.8 and 18.4.5): whenever the
+ * counter reaches CCRx on a channel in output mode (CCMRx.CCxS = 00), CCxIF
+ * is set, and with DIER.CCxIE that pends the timer's interrupt. The counter
+ * runs from 0 to ARR and wraps, so a channel matches once every ARR + 1
+ * ticks, the first time (CCRx - CNT) mod (ARR + 1) ticks from now.
+ *
+ * The firmware on the Z 6III's body MCU uses this as its one-shot delay:
+ * it writes CCRx = CNT + n and sets CCxIE -- TIM3 channel 3 is the shutter
+ * service's 30-tick settle delay before it reads the shutter's position
+ * sensors -- so the match has to come n ticks after the write. (The
+ * channel-1-only version this replaces fired every CCR1 * (PSC + 1) ticks
+ * from the write, which for CCRx = CNT + n is a delay of CNT + n.)
+ *
+ * Matches are settled lazily: cc_seen_ns is the time up to which they have
+ * been accounted, and stm32f2xx_timer_cc_sync() settles (cc_seen_ns, now]
+ * before SR is read and before any register is written, with the settings
+ * that were in force. Only channels whose interrupt is enabled get a host
+ * timer (cc_timer, at the next match); a flag that is only polled is set
+ * when SR is read, so free-running PWM channels cost nothing per period.
  */
-static void stm32f2xx_timer_set_cc_alarm(STM32F2XXTimerState *s)
+static uint32_t stm32f2xx_timer_ccr(STM32F2XXTimerState *s, unsigned ch)
 {
-    int64_t period_ns;
+    switch (ch) {
+    case 0:
+        return s->tim_ccr1;
+    case 1:
+        return s->tim_ccr2;
+    case 2:
+        return s->tim_ccr3;
+    default:
+        return s->tim_ccr4;
+    }
+}
 
-    timer_del(s->cc_timer);
+/* A channel that can match: output mode, and a CCRx the counter reaches. */
+static bool stm32f2xx_timer_oc(STM32F2XXTimerState *s, unsigned ch)
+{
+    uint32_t ccmr = ch < 2 ? s->tim_ccmr1 : s->tim_ccmr2;
 
-    if (!(s->tim_cr1 & TIM_CR1_CEN) || s->tim_ccr1 == 0) {
+    return !((ccmr >> (8 * (ch & 1))) & 3) &&
+           stm32f2xx_timer_ccr(s, ch) <= s->tim_arr;
+}
+
+static inline int64_t stm32f2xx_ns_to_ticks(STM32F2XXTimerState *s, int64_t t);
+
+/* The earliest virtual time at which stm32f2xx_ns_to_ticks() reaches the
+ * absolute tick count `ticks`. */
+static int64_t stm32f2xx_ticks_to_ns(STM32F2XXTimerState *s, uint64_t ticks)
+{
+    return muldiv64(ticks * (s->tim_psc + 1), 1000000000ULL, s->freq_hz) + 1;
+}
+
+/* Ticks from absolute tick `t` to channel ch's next match (1..ARR + 1). */
+static uint64_t stm32f2xx_timer_cc_due(STM32F2XXTimerState *s, unsigned ch,
+                                       int64_t t)
+{
+    int64_t period = (int64_t)s->tim_arr + 1;
+    int64_t pos = (t - s->tick_offset) % period;
+    int64_t d;
+
+    if (pos < 0) {
+        pos += period;
+    }
+    d = ((int64_t)stm32f2xx_timer_ccr(s, ch) - pos + period) % period;
+    return d ? d : period;
+}
+
+static void stm32f2xx_timer_cc_sync(STM32F2XXTimerState *s, int64_t now)
+{
+    int64_t from = stm32f2xx_ns_to_ticks(s, s->cc_seen_ns);
+    int64_t to = stm32f2xx_ns_to_ticks(s, now);
+    bool irq = false;
+
+    s->cc_seen_ns = now;
+    if (to <= from || !(s->tim_cr1 & TIM_CR1_CEN) || !s->tim_arr) {
         return;
     }
-
-    period_ns = muldiv64((uint64_t)s->tim_ccr1 * (s->tim_psc + 1),
-                         1000000000ULL, s->freq_hz);
-    if (period_ns <= 0) {
-        period_ns = 1;
+    for (unsigned ch = 0; ch < 4; ch++) {
+        if (stm32f2xx_timer_oc(s, ch) &&
+            stm32f2xx_timer_cc_due(s, ch, from) <= (uint64_t)(to - from)) {
+            s->tim_sr |= 2u << ch;                      /* CCxIF */
+            irq |= s->tim_dier & (2u << ch);            /* CCxIE */
+        }
     }
-    timer_mod(s->cc_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period_ns);
+    if (irq) {
+        qemu_irq_pulse(s->irq);
+    }
+}
+
+static void stm32f2xx_timer_set_cc_alarm(STM32F2XXTimerState *s)
+{
+    int64_t now_t;
+    uint64_t best = 0;
+
+    timer_del(s->cc_timer);
+    if (!(s->tim_cr1 & TIM_CR1_CEN) || !s->tim_arr) {
+        return;
+    }
+    now_t = stm32f2xx_ns_to_ticks(s, s->cc_seen_ns);
+    for (unsigned ch = 0; ch < 4; ch++) {
+        if (s->tim_dier & (2u << ch) && stm32f2xx_timer_oc(s, ch)) {
+            uint64_t d = stm32f2xx_timer_cc_due(s, ch, now_t);
+
+            best = best && best < d ? best : d;
+        }
+    }
+    if (best) {
+        timer_mod(s->cc_timer, stm32f2xx_ticks_to_ns(s, now_t + best));
+    }
 }
 
 static void stm32f2xx_timer_cc_interrupt(void *opaque)
 {
     STM32F2XXTimerState *s = opaque;
 
-    if (!(s->tim_cr1 & TIM_CR1_CEN)) {
-        return;
-    }
-
-    s->tim_sr |= TIM_SR_CC1IF;
-    if (s->tim_dier & TIM_DIER_CC1IE) {
-        qemu_irq_pulse(s->irq);
-    }
+    stm32f2xx_timer_cc_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     stm32f2xx_timer_set_cc_alarm(s);
 }
 
@@ -141,6 +220,7 @@ static void stm32f2xx_timer_reset(DeviceState *dev)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     timer_del(s->cc_timer);
+    s->cc_seen_ns = now;
     s->tim_cr1 = 0;
     s->tim_cr2 = 0;
     s->tim_smcr = 0;
@@ -180,6 +260,7 @@ static uint64_t stm32f2xx_timer_read(void *opaque, hwaddr offset,
     case TIM_DIER:
         return s->tim_dier;
     case TIM_SR:
+        stm32f2xx_timer_cc_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
         return s->tim_sr;
     case TIM_EGR:
         return s->tim_egr;
@@ -218,10 +299,9 @@ static uint64_t stm32f2xx_timer_read(void *opaque, hwaddr offset,
     return 0;
 }
 
-static void stm32f2xx_timer_write(void *opaque, hwaddr offset,
-                        uint64_t val64, unsigned size)
+static void stm32f2xx_timer_write_reg(STM32F2XXTimerState *s, hwaddr offset,
+                                      uint64_t val64, unsigned size)
 {
-    STM32F2XXTimerState *s = opaque;
     uint32_t value = val64;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t timer_val = 0;
@@ -231,7 +311,6 @@ static void stm32f2xx_timer_write(void *opaque, hwaddr offset,
     switch (offset) {
     case TIM_CR1:
         s->tim_cr1 = value;
-        stm32f2xx_timer_set_cc_alarm(s);
         return;
     case TIM_CR2:
         s->tim_cr2 = value;
@@ -275,7 +354,6 @@ static void stm32f2xx_timer_write(void *opaque, hwaddr offset,
         return;
     case TIM_CCR1:
         s->tim_ccr1 = value;
-        stm32f2xx_timer_set_cc_alarm(s);
         return;
     case TIM_CCR2:
         s->tim_ccr2 = value;
@@ -306,6 +384,17 @@ static void stm32f2xx_timer_write(void *opaque, hwaddr offset,
      */
     s->tick_offset = stm32f2xx_ns_to_ticks(s, now) - timer_val;
     stm32f2xx_timer_set_alarm(s, now);
+}
+
+/* Every register write: settle the compare matches the old settings made,
+ * then let the new ones decide the next. */
+static void stm32f2xx_timer_write(void *opaque, hwaddr offset,
+                        uint64_t val64, unsigned size)
+{
+    STM32F2XXTimerState *s = opaque;
+
+    stm32f2xx_timer_cc_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    stm32f2xx_timer_write_reg(s, offset, val64, size);
     stm32f2xx_timer_set_cc_alarm(s);
 }
 

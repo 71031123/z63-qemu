@@ -692,6 +692,7 @@ typedef struct NikonZ63State {
      * 0x0D154340 + 4*i. See the comment above z63_reset_masks. */
     uint32_t reset_word[6];
     ARMCPU *cpu[Z63_NUM_CPU];
+    CPUClusterState a53_cluster;     /* cluster 0; the body MCU is 1 */
 
     MemoryRegion gpio_top;
     uint16_t gpio_config[Z63_GPIO_BANKS][Z63_GPIO_WORDS];
@@ -1855,7 +1856,7 @@ static void z63_wires_parse(NikonZ63State *s)
         if (sscanf(*it, "%7[^=]=%7s", mcu, wire) != 2 ||
             sscanf(mcu, "%c%u", &port, &pin) != 2 ||
             (port = g_ascii_toupper(port)) < 'A' || port > 'K' || pin > 15 ||
-            sscanf(wire, "a%u:%u", &w.a53_bank, &w.a53_bit) != 2 ||
+            sscanf(wire, "a%hhu:%hhu", &w.a53_bank, &w.a53_bit) != 2 ||
             w.a53_bank >= Z63_GPIO_BANKS || w.a53_bit > 15) {
             error_report("mcu-wires: '%s' is not <port><pin>=a<port>:<bit> "
                          "(e.g. B12=a3:2); ignoring it", *it);
@@ -3567,11 +3568,14 @@ static const QemuInputHandler z63_kbd_handler = {
  * exchange is what the MCU's next DR read returns. Both directions are
  * one call to z63_sio_clock() -- full duplex, exactly as SPI is.
  *
- * WHICH SPI IS WHICH INSTANCE IS A DECLARED CHOICE, not a measurement.
- * mcu-spi-peer= names it ("1:0+4:1" = SPI1 on serial 0, SPI4 on serial 1),
- * and the pairing is logged at init and every word after it, so a wrong
- * guess shows up on the first transfer instead of being inferred from a
- * hang. Nothing is bridged unless the property is set.
+ * mcu-spi-peer= names which SPI is on which instance. The default,
+ * "1:0+4:1" (SPI1 on serial 0, SPI4 on serial 1), started as a declared
+ * choice and is now borne out by both firmwares: every frame the EXPEED
+ * clocks out on serial 0 passes the MCU's own frame check (count, index,
+ * checksum; sub_8038F08 in the MCU image) when it arrives on SPI1, and the
+ * frames the MCU queues on SPI4 (DMA2 stream 1) pass the EXPEED's check on
+ * serial 1 and get answered. Each frame both ways is named on stderr as
+ * Z63_MCU_FRAME (z63_mcu_link_frame).
  */
 typedef struct Z63McuSpiLink {
     Z63Stm32 *mcu;                  /* the real MCU, nikon-z63-stm32.h */
@@ -3581,6 +3585,10 @@ typedef struct Z63McuSpiLink {
     uint64_t words;
     bool pumping;                   /* re-entrancy guard */
     uint32_t why;                   /* which guard reported */
+    /* The current 128-word frame each way, for z63_mcu_link_frame(). */
+    uint8_t frame[2][256];
+    unsigned at;                    /* words of the current frame so far */
+    GHashTable *kinds;              /* (dir, family, route, kind) -> count */
 } Z63McuSpiLink;
 
 /* One exchange's two words. `tx` is what the MCU puts on the wire and `rx`
@@ -3598,13 +3606,61 @@ static uint16_t z63_mcu_spi_shift(void *opaque, unsigned inst, uint16_t out)
     return x->tx;
 }
 
+/* One direction's frame is complete: name it by the transport's header
+ * (nikon-z63-mcu.h: [0] family, [1] route, [2..3] body length, body from
+ * [8] with its kind at [8], [0xff] = ~sum of the rest). An all-zero frame
+ * is the idle side of a full-duplex exchange and is not named. Each
+ * (direction, family, route, kind) is shown in full the first 4 times and
+ * then counted, every 256th, so a retry loop reads as a count and not as
+ * a flood. */
+static void z63_mcu_link_frame(Z63McuSpiLink *l, unsigned dir)
+{
+    const uint8_t *f = l->frame[dir];
+    unsigned len = f[2] | f[3] << 8, sum = 0;
+    uintptr_t key;
+    unsigned n;
+    char body[3 * 48 + 1];
+
+    if (!f[0]) {
+        return;
+    }
+    for (unsigned i = 0; i < 0xff; i++) {
+        sum += f[i];
+    }
+    if (!l->kinds) {
+        l->kinds = g_hash_table_new(NULL, NULL);
+    }
+    key = (uintptr_t)dir << 24 | f[0] << 16 | f[1] << 8 | f[8];
+    n = GPOINTER_TO_UINT(g_hash_table_lookup(l->kinds, (void *)key)) + 1;
+    g_hash_table_insert(l->kinds, (void *)key, GUINT_TO_POINTER(n));
+    if (n > 4 && n % 256) {
+        return;
+    }
+    for (unsigned i = 0; i < MIN(len, 48u); i++) {
+        snprintf(body + 3 * i, 4, "%02x ", f[8 + i]);
+    }
+    body[3 * MIN(len, 48u)] = 0;
+    error_report("Z63_MCU_FRAME: %s #%u family %u route %u kind %u len %u "
+                 "count %u index %u sum %s (SPI%u/serial %u): %s%s",
+                 dir ? "MCU->EXPEED" : "EXPEED->MCU", n, f[0], f[1], f[8],
+                 len, f[0xfc], f[0xfd],
+                 (uint8_t)~sum == f[0xff] ? "ok" : "BAD",
+                 l->spi_inst + 1, l->sio_inst, body, len > 48 ? "..." : "");
+}
+
+/* `out` is the MCU's word, `in` the EXPEED's. 128 words a frame, low
+ * byte first. */
 static void z63_mcu_link_note(Z63McuSpiLink *l, uint16_t out, uint16_t in)
 {
     l->words++;
-    if (l->words <= 32) {
-        error_report("Z63_MCU_LINK: SPI%u/serial %u word %" PRIu64
-                     ": MCU out 0x%04x, MCU in 0x%04x",
-                     l->spi_inst + 1, l->sio_inst, l->words, out, in);
+    l->frame[0][2 * l->at] = in;
+    l->frame[0][2 * l->at + 1] = in >> 8;
+    l->frame[1][2 * l->at] = out;
+    l->frame[1][2 * l->at + 1] = out >> 8;
+    if (++l->at == 128) {
+        l->at = 0;
+        z63_mcu_link_frame(l, 0);
+        z63_mcu_link_frame(l, 1);
     }
 }
 
@@ -3615,8 +3671,9 @@ static uint16_t z63_real_mcu_spi_peer(void *opaque, unsigned inst,
     Z63McuSpiLink *l = opaque;
     Z63McuSpiXfer x = { .tx = out, .rx = 0 };
 
-    z63_sio_clock(l->sio, l->sio_inst, 1, z63_mcu_spi_shift, &x);
-    z63_mcu_link_note(l, out, x.rx);
+    if (z63_sio_clock(l->sio, l->sio_inst, 1, z63_mcu_spi_shift, &x)) {
+        z63_mcu_link_note(l, out, x.rx);
+    }
     return x.rx;
 }
 
@@ -3675,6 +3732,16 @@ static void z63_mcu_link_pump(Z63McuSpiLink *l)
 
         unsigned items = z63_stm32_dma_item_bytes(l->mcu, par, true);
 
+        /* The EXPEED's instance is the side whose queued words clock the
+         * wire (z63_sio_clock moves nothing without one), so ask it first.
+         * Taking the MCU's bytes from its stream before that dropped them
+         * whenever the instance's 64-word FIFO ran dry mid-frame -- the
+         * EXPEED then read the MCU's 128-word frame from wherever the
+         * stream had got to, misaligned, and threw it away. */
+        if (!pio->active || !pio->tx_queued ||
+            pio->rx_queued >= Z63_SIO_FIFO) {
+            break;
+        }
         if (items) {
             if (!z63_stm32_dma_tx(l->mcu, par, &v)) {
                 break;
@@ -3690,10 +3757,10 @@ static void z63_mcu_link_pump(Z63McuSpiLink *l)
                 v |= (hi & 0xff) << 8;
             }
             x.tx = v;
-        } else if (!pio->tx_queued) {
-            break;                  /* nothing to send, nothing waiting */
         }
-        z63_sio_clock(l->sio, l->sio_inst, 1, z63_mcu_spi_shift, &x);
+        if (!z63_sio_clock(l->sio, l->sio_inst, 1, z63_mcu_spi_shift, &x)) {
+            break;                  /* checked above; cannot happen */
+        }
         z63_mcu_link_note(l, x.tx, x.rx);
         items = z63_stm32_dma_item_bytes(l->mcu, par, false);
         if (items == 1) {
@@ -3772,16 +3839,30 @@ static void z63_init(MachineState *machine)
      * how it gets its own entry address per core. All of them share the
      * image entry as rvbar, and the counter runs at 24 MHz (the image writes
      * exactly that to CNTFRQ_EL0 early on). */
+    /* They are CPU cluster 0, as the body MCU's M4 is cluster 1
+     * (nikon-z63-stm32.h): once any cluster exists QEMU's gdbstub makes one
+     * inferior per cluster and puts unclustered CPUs in a last, unattached
+     * one -- so without this a debugger attaching to the board would get the
+     * M4 and not the A53s. The cluster is realized before the CPUs, as
+     * zynqmp does for its APUs, so their translations are tagged with it. */
+    object_initialize_child(OBJECT(machine), "a53-cluster", &s->a53_cluster,
+                            TYPE_CPU_CLUSTER);
+    qdev_prop_set_uint32(DEVICE(&s->a53_cluster), "cluster-id", 0);
     for (int i = 0; i < num_cpu; i++) {
         Object *cpuobj = object_new(machine->cpu_type);
         CPUState *cs = CPU(cpuobj);
 
+        object_property_add_child(OBJECT(&s->a53_cluster), "cpu[*]", cpuobj);
+        object_unref(cpuobj);
         cs->start_powered_off = (i != 0);
         object_property_set_uint(cpuobj, "rvbar", Z63_IMAGE_ENTRY, &error_fatal);
         object_property_set_int(cpuobj, "mp-affinity", i, &error_fatal);
         object_property_set_int(cpuobj, "cntfrq", 24000000, &error_fatal);
-        qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
         s->cpu[i] = ARM_CPU(cpuobj);
+    }
+    qdev_realize(DEVICE(&s->a53_cluster), NULL, &error_fatal);
+    for (int i = 0; i < num_cpu; i++) {
+        qdev_realize(DEVICE(s->cpu[i]), NULL, &error_fatal);
     }
 
     z63_create_gic(s, num_cpu);
@@ -4448,6 +4529,7 @@ static void z63_machine_instance_init(Object *obj)
      * for ever. Only meaningful with mcu-image=; the synthetic peer answers
      * those ports itself. Overridable with mcu-wires=. */
     s->mcu_wires = g_strdup("B12=a3:2+E3=a3:3+D12=a4:3+G6=a4:7");
+    s->mcu_spi_peer = g_strdup("1:0+4:1");    /* see Z63McuSpiLink */
     s->sio_sink = g_strdup("9"); /* the rear panel; nikon-z63-sio.h */
     s->storage_caps_stub = true; /* nikon-z63-storage.h, declared values */
     s->soc_chip_id = Z63_SOC_CHIP_ID_DEFAULT;
@@ -5062,9 +5144,10 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
                                   z63_prop_set_mcu_spi_peer);
     object_class_property_set_description(oc, "mcu-spi-peer",
         "\"1:0+4:1\": bridge SPI<n> of the real MCU (mcu-image=) to this "
-        "board's serial instance <m>. The pairing is a declared choice, not a "
-        "measurement; every word both ways is logged. Empty (the default) "
-        "bridges nothing. See nikon-z63-stm32.h and nikon-z63-sio.h.");
+        "board's serial instance <m>. The default, \"1:0+4:1\", is the pairing "
+        "both firmwares' frame checks agree with; every frame both ways is "
+        "logged. Empty bridges nothing. See nikon-z63-stm32.h and "
+        "nikon-z63-sio.h.");
     object_class_property_add_str(oc, "mcu-pins", z63_prop_get_mcu_pins,
                                   z63_prop_set_mcu_pins);
     object_class_property_set_description(oc, "mcu-pins",

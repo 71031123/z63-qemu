@@ -160,6 +160,54 @@ static void z63_z9lab_150c_started(NikonZ9State *s)
     }
 }
 
+/*
+ * The sensor interface's lane-0 request and its acknowledgement. The
+ * sensor module stops the stream two ways, and they differ in exactly one
+ * request:
+ *
+ *   sub_41166770: group-1 strobe (sub_4116F4A8(0x3049): +0x3418, +0x341c),
+ *     group-0 control off (sub_4116E6A8(0): +0x14 = 1), then waits up to
+ *     150 ticks for flag 0x40 of 0xA04CE0DA0 -- global0 status bit 18,
+ *     which ../z9-qemu's event1508-stop-model raises as the source drains.
+ *   sub_41168A0C (bit 0 of its argument set; CaptureSequence's stop before
+ *     a live-view restart, sub_40F3AD88 at 0x40f3bca4): the same two, then
+ *     sub_4116E6BC(0) -> sub_40C29E50 -> sub_40C2BAB4(0x8000), which writes
+ *     +0x38 = 1, and waits up to 150 ticks for flag 0x80 instead.
+ *
+ * Flag 0x80 is set in one place, the global0 (INTID 0xff) callback
+ * sub_4115C8A4, from status bit 10 (+0x54 bit 0x400). On timeout the stop
+ * returns 0x100, sub_40F422E8 turns that into CaptureSequence result 9,
+ * and sub_40F2FA70 posts camera error 0x40: "Error. Turn the camera off and
+ * on again" over the live view. The +0x38/+0x3c/+0x40 words are what
+ * ../z9-qemu's event1508-command-model records as "write-only request,
+ * physical effect unknown", and its event1508-global0-bit10-model notes
+ * the same bit-10 -> flag-0x80 route in the ZR firmware, fed only from
+ * outside.
+ *
+ * So the request on lane 0 is read as asking for the acknowledgement on
+ * global0 bit 10, and z63-1508-lane0-ack (default on) raises it when the
+ * firmware writes +0x38 = 1, through the z9 model's own global0 pending,
+ * mask (+0x50) and W1C (event1508-global0-bit10-model). Immediate, as the
+ * z9 stop model's drain is; nothing about the stream itself changes, and
+ * lanes 1 and 2 (+0x3c, +0x40) are left without an acknowledgement until
+ * something is seen waiting for one.
+ */
+static bool z63_z9lab_lane0_ack_on;
+
+static void z63_z9lab_lane0_ack(NikonZ9State *s)
+{
+    static uint64_t acks;
+
+    s->event_global0_pending |= 0x400;
+    s->event_global0_inputs++;
+    event_global0_update_irq(s);
+    if (acks++ == 0) {
+        fprintf(stderr, "Z63_1508: lane-0 request (+0x38) acknowledged on "
+                "global0 bit 10 (mask 0x%x, INTID 0xff) -- see "
+                "z9lab_attach.c.in\n", s->event_extended_1508[0x50 / 4]);
+    }
+}
+
 Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
                       const char *props, Error **errp);
 bool z63_z9lab_read(Object *obj, hwaddr addr, unsigned size,
@@ -176,6 +224,7 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
     g_auto(GStrv) items = g_strsplit(props ? props : "", ";", -1);
     uint64_t boundary_ms = 0;
     bool frame_end = false;
+    bool lane0_ack = false;
 
     s->compat = true;
     s->ram_size = ram_size;
@@ -196,6 +245,15 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
                            "10..1000");
                 goto fail;
             }
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-1508-lane0-ack")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-1508-lane0-ack wants on "
+                           "or off");
+                goto fail;
+            }
+            lane0_ack = !strcmp(kv[1], "on");
             continue;
         }
         if (!strcmp(kv[0], "z63-150c-frame-end")) {
@@ -272,6 +330,14 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
                                     c);
         }
     }
+    if (lane0_ack && (!s->event1508_global0_model ||
+                      !s->event1508_global0_bit10_model)) {
+        error_setg(errp, "z9-capture: z63-1508-lane0-ack needs "
+                   "event1508-global0-model and "
+                   "event1508-global0-bit10-model");
+        goto fail;
+    }
+    z63_z9lab_lane0_ack_on = lane0_ack;
     if (frame_end && !boundary_ms) {
         error_setg(errp, "z9-capture: z63-150c-frame-end needs "
                    "z63-boundary-ms");
@@ -321,6 +387,10 @@ bool z63_z9lab_write(Object *obj, hwaddr addr, uint64_t value, unsigned size)
     if (addr == 0x150c0008 && s->zr_primary_bank1_model &&
         (s->engine150c_active & ~was & 2)) {
         z63_z9lab_150c_started(s);
+    }
+    if (addr == 0x15080038 && size == 4 && value == 1 &&
+        z63_z9lab_lane0_ack_on) {
+        z63_z9lab_lane0_ack(s);
     }
     return !s->compat_miss;
 }

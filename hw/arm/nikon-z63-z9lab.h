@@ -51,7 +51,12 @@
  * live-view start reads bank 1 +0x24 (sub_40C2B218). Also this board's
  * z63-150c-frame-end: engine 0x150c's primary path ending its frame at the
  * boundary on its own while the combined RAW pipeline is not engaged (see
- * the attachment section). -machine z9-capture-props= replaces the list
+ * the attachment section). And z63-1508-lane0-ack, with the z9 model's
+ * event1508-global0-bit10-model for its W1C: the sensor interface's lane-0
+ * request (+0x38 = 1) acknowledged on global0 bit 10, which the sensor
+ * module's stop before a live-view restart waits 150 ticks for (camera
+ * error 0x40 on timeout; see the attachment section). -machine
+ * z9-capture-props= replaces the list
  * (items separated by ';'). The statistics and RAW models need an
  * NZ9RAW1 Bayer file: -machine z9-capture-raw=<path>; z63-tools/make_raw.py
  * writes a synthetic one. That picture is an input chosen for the run, not
@@ -115,8 +120,10 @@ static const char z63_z9lab_default_props[] =
     "event1508-stop-model=on;"
     "engine150d-readback-input=0:0:0:0:0;"
     "multi-io-counter-model=on;"
+    "event1508-global0-bit10-model=on;"
     "z63-boundary-ms=33;"
-    "z63-150c-frame-end=on";
+    "z63-150c-frame-end=on;"
+    "z63-1508-lane0-ack=on";
 
 #define Z63_Z9LAB_LO 0x15000000ULL
 #define Z63_Z9LAB_HI 0x16100000ULL

@@ -303,18 +303,6 @@ pedit("""    if (!s->raw_pipeline_model) { return; }
         timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
     }
 """)
-pedit("""    if (s->primary_stopped_source_reset_model && !s->event_timing_active) {
-        return;
-    }
-""", """    if (s->primary_stopped_source_reset_model && !s->event_timing_active) {
-        return;
-    }
-    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): the same gate -- a
-     * frame only while the sensor's capture timing runs. */
-    if (s->raw_pipeline_output_done && !s->event_timing_active) {
-        return;
-    }
-""")
 pedit("""    s->raw_pipeline_frames++;
     s->raw_pipeline_bytes += total;
 """, """    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): the frame's other

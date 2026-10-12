@@ -133,11 +133,6 @@ static void raw_pipeline_tick(void *opaque)
     if (s->primary_stopped_source_reset_model && !s->event_timing_active) {
         return;
     }
-    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): the same gate -- a
-     * frame only while the sensor's capture timing runs. */
-    if (s->raw_pipeline_output_done && !s->event_timing_active) {
-        return;
-    }
     /* 40c26780 selects one of two banks. 40c26790/26824 then write four
      * rows at +200 + bank*200. Original40e9b928 refills the other bank
      * only after C0 bit3, via40e8b0e8. Keep batch ownership until all

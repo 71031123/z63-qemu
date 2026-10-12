@@ -1967,6 +1967,12 @@ static uint16_t z63_wires_mcu_levels(NikonZ63State *s, unsigned bank,
             value = (value & ~(1u << w->a53_bit)) | (level << w->a53_bit);
         }
     }
+    if (s->real_mcu_built && bank == 3) {
+        /* The shutter button's contacts (nikon-z63-mcukeys.h). */
+        value = (value & ~((1u << Z63_RELEASE_HALF_BIT) |
+                           (1u << Z63_RELEASE_FULL_BIT))) |
+                z63_mcukeys_contacts(&s->real_mcu);
+    }
     return value;
 }
 
@@ -2028,6 +2034,18 @@ static void z63_wires_pin_out(void *opaque, unsigned port, unsigned pin,
             z63_extint_set(&s->extint, w->a53_bit, level);
         }
     }
+}
+
+/* The MCU's buttons changed: the shutter button's contacts on the EXPEED
+ * side are edges into EXT_INT_4 and 5 (nikon-z63-mcukeys.h). */
+static void z63_release_contacts(NikonZ63State *s)
+{
+    uint16_t closed = z63_mcukeys_contacts(&s->real_mcu);
+
+    z63_extint_set(&s->extint, Z63_RELEASE_HALF_BIT,
+                   (closed >> Z63_RELEASE_HALF_BIT) & 1);
+    z63_extint_set(&s->extint, Z63_RELEASE_FULL_BIT,
+                   (closed >> Z63_RELEASE_FULL_BIT) & 1);
 }
 
 static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
@@ -3663,6 +3681,7 @@ static void z63_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
     if (s->real_mcu_built) {
         z63_mcukeys_kbd(&s->real_mcu, qemu_input_key_value_to_qcode(key->key),
                         key->down);
+        z63_release_contacts(s);
         return;
     }
     if (!s->mcu_peer || !s->mcu.queue) {
@@ -4999,6 +5018,7 @@ static void z63_prop_set_mcu_keys(Object *obj, const char *value,
         if (!z63_mcukeys_set(&s->real_mcu, value, errp)) {
             return;
         }
+        z63_release_contacts(s);
     } else if (s->mcu_peer && s->mcu.queue) {
         if (!z63_mcu_keys(&s->mcu, value, errp)) {
             return;

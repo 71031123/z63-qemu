@@ -145,6 +145,39 @@ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
     return true;
 }
 
+/*
+ * The shutter button's two contacts reach the EXPEED as well, not only the
+ * MCU. The RTOS's runtime line descriptors (0xa02dc3dd8 + 8 * (INTID - 55),
+ * installed by sub_40C15DFC) put EXT_INT_4 (INTID 59) on pin 35 = GPIO
+ * port 3 bit 4 and EXT_INT_5 (INTID 60) on pin 36 = port 3 bit 5, both
+ * mode 2 (each edge, the ISR sub_40C16194.. re-reading the pin) and both
+ * with callback sub_40FC7CDC(pin, level). That callback takes the pin in
+ * 0xa03d8a910 as the half press -- level 1 starts it, sub_40FC4140(0) --
+ * and the pin in 0xa03d8a914 as the full press, which with half already
+ * held releases the shutter, sub_40FC4140(1). The MCU's key report alone
+ * (family 2 kind 1, SW0 bit 30) shows the press on screen but releases
+ * nothing. ../z9-qemu (WonderLantern, GPL-2.0-or-later) drives the same
+ * pair on the Z 9 -- bank 3 bits 4 and 5, INTIDs 59 and 60, high while
+ * closed -- through its capture-gpio model.
+ *
+ * DECLARED: that the button closes these alongside the MCU's PG1 and PG13,
+ * high while closed (the pin descriptors' active-level byte +12 is 1, and
+ * sub_40FC7CDC treats a 1 as pressed). Contact bounce and the order in
+ * which the two halves close are not modelled. The contacts follow PG1 and
+ * PG13 as driven, so mcu-keys=, the keyboard and mcu-pins= all reach them.
+ */
+#define Z63_RELEASE_HALF_BIT    4       /* EXPEED port 3, EXT_INT_4 */
+#define Z63_RELEASE_FULL_BIT    5       /* EXPEED port 3, EXT_INT_5 */
+
+static uint16_t z63_mcukeys_contacts(Z63Stm32 *m)
+{
+    Z63Stm32Gpio *g = &m->gpio[6];      /* port G */
+    uint16_t closed = g->driven & ~g->level;
+
+    return (((closed >> 1) & 1) << Z63_RELEASE_HALF_BIT) |
+           (((closed >> 13) & 1) << Z63_RELEASE_FULL_BIT);
+}
+
 /* The display window's keyboard. */
 static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
 {

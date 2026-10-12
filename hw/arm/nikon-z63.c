@@ -573,6 +573,7 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 #include "hw/arm/nikon-z63-storage.h"
 #include "hw/arm/nikon-z63-display.h"
 #include "hw/arm/nikon-z63-scanout.h"
+#include "hw/arm/nikon-z63-toplcd.h"
 #include "hw/arm/nikon-z63-hdmi.h"
 #include "hw/arm/nikon-z63-usb.h"
 #include "hw/arm/nikon-z63-sensorif.h"
@@ -815,6 +816,8 @@ typedef struct NikonZ63State {
     bool gfx_skip_unmodelled;    /* nikon-z63-gfx.h, skip_unmodelled */
     char *scanout_dump;          /* host-side PPM of the scanout */
     char *scanout_live;          /* host-side live frame file, ditto */
+    char *toplcd_live;           /* the top LCD's, nikon-z63-toplcd.h */
+    Z63TopLcd toplcd;            /* on the real MCU's SPI2 */
     char *sio_sink;              /* write-only serial sinks, nikon-z63-sio.h */
     bool audio_codec;            /* nikon-z63-audio.h */
     bool z9_capture;             /* nikon-z63-z9lab.h */
@@ -2006,6 +2009,20 @@ static void z63_wires_drive_mcu(NikonZ63State *s, unsigned bank,
     }
 }
 
+/* The top LCD's lines, as MCU pins (port 0 = A): chip select, display-on,
+ * the start pulse and the ready line (nikon-z63-toplcd.h). The first three
+ * are the pins seen to move from the display module's hooks (sub_8032350
+ * and sub_8032360, sub_8031FA8, sub_8032058); the last is the pin
+ * sub_8032690 hands to HAL_GPIO_Init. */
+#define Z63_TOPLCD_SCS_PORT     0       /* PA4 */
+#define Z63_TOPLCD_SCS_PIN      4
+#define Z63_TOPLCD_DISP_PORT    4       /* PE8 */
+#define Z63_TOPLCD_DISP_PIN     8
+#define Z63_TOPLCD_START_PORT   3       /* PD11 */
+#define Z63_TOPLCD_START_PIN    11
+#define Z63_TOPLCD_READY_PORT   3       /* PD1 */
+#define Z63_TOPLCD_READY_PIN    1
+
 /* The MCU changed an output pin: on the board that is an edge into the
  * EXPEED's EXT_INT block (nikon-z63-extint.h). The firmware's own line
  * descriptors put EXT_INT_n on port 3 bit n, which is why a bank-3 wire
@@ -2018,6 +2035,15 @@ static void z63_wires_pin_out(void *opaque, unsigned port, unsigned pin,
 {
     NikonZ63State *s = opaque;
 
+    /* The top LCD's inputs (nikon-z63-toplcd.h). */
+    if (port == Z63_TOPLCD_SCS_PORT && pin == Z63_TOPLCD_SCS_PIN) {
+        z63_toplcd_scs(&s->toplcd, level);
+    } else if (port == Z63_TOPLCD_DISP_PORT && pin == Z63_TOPLCD_DISP_PIN) {
+        z63_toplcd_disp(&s->toplcd, level);
+    } else if (port == Z63_TOPLCD_START_PORT &&
+               pin == Z63_TOPLCD_START_PIN) {
+        z63_toplcd_start(&s->toplcd, level);
+    }
     if (!s->wires_parsed) {
         z63_wires_parse(s);
     }
@@ -4422,6 +4448,12 @@ static void z63_init(MachineState *machine)
          * readable bit would be a wire the firmware never notices. */
         s->real_mcu.pin_out = z63_wires_pin_out;
         s->real_mcu.pin_out_opaque = s;
+        /* The top LCD: SPI2's data, and some of those pins
+         * (nikon-z63-toplcd.h). */
+        z63_toplcd_init(&s->toplcd, s->toplcd_live,
+                        &s->real_mcu.gpio[Z63_TOPLCD_READY_PORT],
+                        Z63_TOPLCD_READY_PIN);
+        z63_stm32_spi_sink(&s->real_mcu, 1, z63_toplcd_byte, &s->toplcd);
     } else if (s->mcu_peer) {
         z63_mcu_init(&s->mcu, &s->sio, &s->extint);
     }
@@ -4939,6 +4971,20 @@ static void z63_prop_set_scanout_live(Object *obj, const char *value,
     s->scanout_live = g_strdup(value);
 }
 
+static char *z63_prop_get_toplcd_live(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->toplcd_live);
+}
+
+static void z63_prop_set_toplcd_live(Object *obj, const char *value,
+                                     Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->toplcd_live);
+    s->toplcd_live = g_strdup(value);
+}
+
 static bool z63_prop_get_camctl(Object *obj, Error **errp)
 {
     return NIKON_Z63(obj)->mcu.camctl_reply;
@@ -5366,6 +5412,13 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "Keep the composed scanout frame, every frame, in this file for a "
         "viewer in another process to map (layout in nikon-z63-scanout.h; "
         "the z63ui repository reads it). Host-side only, like scanout-dump.");
+    object_class_property_add_str(oc, "toplcd-live",
+                                  z63_prop_get_toplcd_live,
+                                  z63_prop_set_toplcd_live);
+    object_class_property_set_description(oc, "toplcd-live",
+        "Keep what the top LCD shows -- the 128x128 panel the real MCU "
+        "drives over SPI2 -- in this file, in scanout-live's layout "
+        "(nikon-z63-toplcd.h). Needs mcu-image=. Host-side only.");
     object_class_property_add_bool(oc, "mcu-camctl-reply",
                                    z63_prop_get_camctl, z63_prop_set_camctl);
     object_class_property_set_description(oc, "mcu-camctl-reply",

@@ -261,7 +261,8 @@ static void z63_scanout_live(Z63Scanout *s, const uint32_t *px,
     z63_live_end(l);
 }
 
-/* Make and map a live file with room for `capacity` bytes of pixels. */
+/* Make and map a live file with room for `capacity` bytes of pixels. The
+ * top LCD (nikon-z63-toplcd.h) publishes in the same format. */
 static Z63LiveHeader *z63_live_open(const char *path, uint32_t capacity,
                                     const char *option)
 {

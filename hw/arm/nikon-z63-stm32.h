@@ -113,6 +113,14 @@ typedef struct Z63Stm32Spi {
      * unconnected bus. See the board's mcu-spi-peer=. */
     uint16_t (*peer)(void *opaque, unsigned inst, uint16_t out);
     void *peer_opaque;
+    /* A device that only listens -- no MISO -- if the board wired one:
+     * every word shifted out is handed to it, and with CR2.TXDMAEN the
+     * SPI fetches those words from the DMA itself, at its own bit rate
+     * (z63_stm32_spi_tx_dma). The top LCD on SPI2 is one. */
+    void (*sink)(void *opaque, unsigned inst, uint16_t out);
+    void *sink_opaque;
+    QEMUTimer *tx_timer;            /* the DMA words still on the wire */
+    uint32_t tx_owed;               /* ... and how many */
 } Z63Stm32Spi;
 
 struct Z63Stm32 {
@@ -281,6 +289,7 @@ static const struct {
 static bool z63_stm32_dma_tx(Z63Stm32 *m, uint32_t par, uint32_t *value);
 static bool z63_stm32_dma_rx(Z63Stm32 *m, uint32_t par, uint32_t value);
 static void z63_stm32_dma_kick(Z63Stm32 *m);
+static uint32_t z63_stm32_dma_left(Z63Stm32 *m, uint32_t par, bool to_periph);
 
 static uint32_t z63_stm32_pc(void)
 {
@@ -1891,6 +1900,63 @@ static uint64_t z63_stm32_spi_read(void *opaque, hwaddr off, unsigned size)
     }
 }
 
+/* How long one word takes on the wire: CR1.BR divides the bus clock by
+ * 2^(BR+1), and CR1.DFF picks 8- or 16-bit frames (RM0386 28.5.1). SPI2
+ * and SPI3 hang off APB1 (45 MHz here), the rest off APB2 (90 MHz). */
+static int64_t z63_stm32_spi_word_ns(Z63Stm32Spi *sp)
+{
+    uint32_t cr1 = sp->r[Z63_SPI_CR1 / 4];
+    uint64_t hz = (sp->inst == 1 || sp->inst == 2) ? 45000000 : 90000000;
+    unsigned bits = (cr1 & (1u << 11)) ? 16 : 8;
+
+    return (int64_t)bits * (2u << ((cr1 >> 3) & 7)) *
+           NANOSECONDS_PER_SECOND / hz;
+}
+
+/*
+ * A transmit by DMA to a listening device (sp->sink). On the part, TXE
+ * with CR2.TXDMAEN is a request, and the stream answers it as fast as the
+ * shift register empties; here the words armed when the transfer starts
+ * leave together, once the time they would take has passed -- so the
+ * stream's TC, and whatever the firmware does on it (chip select back
+ * down), come when they would. Only an SPI with a sink does this: the
+ * link's SPI1/SPI4 are clocked by the board (z63_mcu_link_pump).
+ */
+static void z63_stm32_spi_tx_dma(Z63Stm32Spi *sp)
+{
+    uint32_t par = z63_stm32_spi_base[sp->inst] + Z63_SPI_DR;
+
+    if (!sp->sink || sp->tx_owed ||
+        !(sp->r[Z63_SPI_CR1 / 4] & 0x40) ||           /* SPE */
+        !(sp->r[Z63_SPI_CR2 / 4] & 0x02)) {           /* TXDMAEN */
+        return;
+    }
+    sp->tx_owed = z63_stm32_dma_left(sp->mcu, par, true);
+    if (sp->tx_owed) {
+        timer_mod(sp->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  sp->tx_owed * z63_stm32_spi_word_ns(sp));
+    }
+}
+
+static void z63_stm32_spi_tx_done(void *opaque)
+{
+    Z63Stm32Spi *sp = opaque;
+    uint32_t par = z63_stm32_spi_base[sp->inst] + Z63_SPI_DR;
+    uint32_t v;
+
+    /* Still enabled? A firmware that stops the stream or the SPI early
+     * gets only the words it let go. */
+    while (sp->tx_owed && (sp->r[Z63_SPI_CR1 / 4] & 0x40) &&
+           (sp->r[Z63_SPI_CR2 / 4] & 0x02) &&
+           z63_stm32_dma_tx(sp->mcu, par, &v)) {
+        sp->tx_owed--;
+        sp->words_out++;
+        sp->sink(sp->sink_opaque, sp->inst, v);
+    }
+    sp->tx_owed = 0;
+    z63_stm32_spi_tx_dma(sp);                       /* a circular stream */
+}
+
 static void z63_stm32_spi_write(void *opaque, hwaddr off, uint64_t value,
                                 unsigned size)
 {
@@ -1902,6 +1968,9 @@ static void z63_stm32_spi_write(void *opaque, hwaddr off, uint64_t value,
         /* One word out, one word in: the peer clocks the exchange. With no
          * peer the bus is unconnected, and an unconnected MISO reads 0. */
         sp->words_out++;
+        if (sp->sink) {
+            sp->sink(sp->sink_opaque, sp->inst, value);
+        }
         sp->dr = sp->peer ? sp->peer(sp->peer_opaque, sp->inst, value) : 0;
         z63_stm32_spi_irq_update(sp);
         return;
@@ -1922,6 +1991,7 @@ static void z63_stm32_spi_write(void *opaque, hwaddr off, uint64_t value,
             }
             z63_stm32_dma_kick(sp->mcu);
         }
+        z63_stm32_spi_tx_dma(sp);
         z63_stm32_spi_irq_update(sp);
         return;
     }
@@ -1947,6 +2017,18 @@ static void z63_stm32_spi_peer(Z63Stm32 *m, unsigned inst,
     }
     m->spi[inst].peer = fn;
     m->spi[inst].peer_opaque = opaque;
+}
+
+/* Wire a listening device onto SPI `inst` (1 = SPI2). See sp->sink. */
+static void z63_stm32_spi_sink(Z63Stm32 *m, unsigned inst,
+                               void (*fn)(void *, unsigned, uint16_t),
+                               void *opaque)
+{
+    if (inst >= Z63_STM32_SPI_N) {
+        return;
+    }
+    m->spi[inst].sink = fn;
+    m->spi[inst].sink_opaque = opaque;
 }
 
 /* USART1, USART2, USART3, UART4, UART5, USART6 (QEMU's stm32f2xx model).
@@ -2118,6 +2200,22 @@ static bool z63_stm32_dma_rx(Z63Stm32 *m, uint32_t par, uint32_t value)
     return z63_stm32_dma_serve(m, par, false, &value);
 }
 
+/* Items still to move on the stream armed on this register (0 = none). */
+static uint32_t z63_stm32_dma_left(Z63Stm32 *m, uint32_t par, bool to_periph)
+{
+    for (unsigned c = 0; c < 2; c++) {
+        for (unsigned n = 0; n < 8; n++) {
+            uint32_t cr = m->dma[c].s[n].cr;
+
+            if ((cr & 1) && m->dma[c].s[n].par == par &&
+                ((cr >> 6) & 3) == (to_periph ? 1 : 0)) {
+                return m->dma[c].s[n].ndtr & 0xffff;
+            }
+        }
+    }
+    return 0;
+}
+
 /* A stream was enabled: a peripheral may already be requesting. */
 static void z63_stm32_dma_kick(Z63Stm32 *m)
 {
@@ -2126,6 +2224,9 @@ static void z63_stm32_dma_kick(Z63Stm32 *m)
     }
     z63_stm32_fmpi2c_step(m);
     z63_stm32_fmpi2c_irq(m);
+    for (unsigned i = 0; i < Z63_STM32_SPI_N; i++) {
+        z63_stm32_spi_tx_dma(&m->spi[i]);
+    }
     /* And whatever the board has wired to a stream -- the SPI-to-serial
      * link, if mcu-spi-peer= bridged one. See z63_stm32_dma_item_bytes(). */
     if (m->link_kick) {
@@ -2936,6 +3037,8 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
         m->spi[i].inst = i;
         /* The M4's NVIC input line *is* the qemu_irq, as for USART above. */
         m->spi[i].irq = qdev_get_gpio_in(armv7m, z63_stm32_spi_irq[i]);
+        m->spi[i].tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                          z63_stm32_spi_tx_done, &m->spi[i]);
         z63_stm32_map(m, &m->spi[i].mr, owner, &z63_stm32_spi_ops,
                       &m->spi[i], name, z63_stm32_spi_base[i], 0x400);
     }

@@ -418,6 +418,8 @@ struct NikonZ9State {
     unsigned z63_raw_owed;             /* capture ticks without their frame */
     bool z63_path2_end;                /* z63-150c-path2-end: +0x210 bit 31 */
     bool z63_sensor_vd;                /* z63-sensor-vd */
+    bool z63_still;                    /* z63-still-capture */
+    uint64_t z63_still_ends;           /* still frames ended with their data */
     bool z63_sensor_started;           /* capture timing has run */
     uint64_t z63_sensor_frames;
     uint8_t *raw_pipeline_cache[3];
@@ -9792,6 +9794,7 @@ static bool primary_bounded_reset_write(NikonZ9State *s, hwaddr addr,
      * IMPRSZ pending causes and RAM intact. No native state is patched. */
     raw_quiescent |= s->primary_stopped_source_reset_model &&
                      !s->event_timing_active;
+    raw_quiescent |= s->z63_still;      /* z63-still-capture */
     uint32_t allowed = raw_quiescent ? (0x73f7f | (s->primary_d980_stream_model ? 0x4000 : 0) | (s->config150d_model ? 0x8000 : 0)) : 14;
     uint32_t live = s->engine150c_active | s->engine150c_latched |
                     s->engine150c_stop_requested | s->engine150c_stop_done |
@@ -9935,14 +9938,15 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
                 !(s->event_pending_1508 & 1);
             uint32_t command_engines = direct_engines | (capture_command ? 0xe : 0);
             uint32_t inactive = value & ~s->engine150c_active;
-            bool idle_ok = s->primary_reset_idle_stop_model && s->primary_reset_count &&
+            bool idle_ok = s->z63_still ||    /* z63-still-capture */
+                (s->primary_reset_idle_stop_model && s->primary_reset_count &&
                 !s->primary_reset_stage && !s->event_timing_active &&
-                !(inactive & ~s->primary_reset_previous_units);
+                !(inactive & ~s->primary_reset_previous_units));
             if (size != 4 || (value & ~command_engines) ||
-                (capture_command && !capture_drained) ||
+                (capture_command && !capture_drained && !s->z63_still) ||
                 (inactive && !idle_ok) ||
-                (value & (s->engine150c_direct_stop_done &
-                    ~(capture_drained ? s->primary_idle_direct_done : 0)))) {
+                (!s->z63_still && (value & (s->engine150c_direct_stop_done &
+                    ~(capture_drained ? s->primary_idle_direct_done : 0))))) {
                 goto invalid;
             }
             if (inactive) {
@@ -9983,9 +9987,10 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
             return true;
         }
         uint32_t inactive = value & ~s->engine150c_active;
-        bool idle_ok = s->primary_reset_idle_stop_model && s->primary_reset_count &&
+        bool idle_ok = s->z63_still ||        /* z63-still-capture */
+            (s->primary_reset_idle_stop_model && s->primary_reset_count &&
             !s->primary_reset_stage && !s->event_timing_active &&
-            !(inactive & ~s->primary_reset_previous_units);
+            !(inactive & ~s->primary_reset_previous_units));
         if (size != 4 || !value || (value & ~allowed_engines) ||
             (inactive && !idle_ok) ||
             (value & (s->engine150c_stop_requested | s->engine150c_stop_done))) {
@@ -10022,7 +10027,7 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
         uint32_t allowed = addr == 0x150c021c ? engine150c_stop_causes(allowed_engines) :
                            addr == 0x150c0204 ? (primary_direct_map(direct_engines, 0, false) | (s->primary_empty_end_model ? 0x108000 : 0) |
                                                 (s->engine150c_bit2_model ? 4 : 0) |
-                                                (s->engine150c_bit6_model ? 0x40 : 0)) :
+                                                ((s->engine150c_bit6_model || s->z63_still) ? 0x40 : 0)) :
                            (primary_direct_map(direct_engines, 1, false) | (s->statistics_model ? 0x20 : 0) |
                             (s->raw_pipeline_model ? 0x60000000 : 0) |
                              (s->primary_d980_stream_model ? 0x4000000 : 0) |
@@ -10210,16 +10215,21 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
     }
     if (s->primary_d980_stream_model) { allowed |= 0x4000; }
     if (s->config150d_model) { allowed |= 0x8000; }
+    /* z63-still-capture: a unit whose direct stop is unacknowledged may
+     * be committed and enabled again; its old cause owns no new latch. */
+    uint32_t z63_redone = s->z63_still ? (value & s->engine150c_direct_stop_done) : 0;
     if (size != 4 || !value || (value & ~allowed) ||
         s->primary_reset_stage ||
         (primary_empty_end_causes(value) & s->primary_empty_end_pending) ||
         (addr == 0x150c0008 && (value & s->engine150c_active)) ||
         (s->engine150c_stop_model &&
          (value & (s->engine150c_stop_requested | s->engine150c_stop_done |
-                   (s->engine150c_direct_stop_done & ~s->primary_idle_direct_done))))) {
+                   (s->engine150c_direct_stop_done & ~s->primary_idle_direct_done &
+                    ~z63_redone))))) {
         unknown_access(s, addr, value, size, true);
         return true;
     }
+    s->primary_idle_direct_done |= z63_redone;
     if (addr == 0x150c0064) {
         /* Native 40c1fb60 also submits shadow
          * tables while the engine is active. Functional immediate latch;
@@ -10390,6 +10400,12 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
         }
         s->primary_reset_previous_units &= ~value;
         s->engine150c_active |= value;
+        if (s->z63_still && (value & 0x4000)) {
+            /* z63-still-capture: each still re-arms the writer's done
+             * status; this image never acknowledges group1 bit 26. */
+            s->primary_d980_pending = 0;
+            engine150c_stop_irq_update(s);
+        }
         if (s->primary_d980_single_model && (value & 0x4000)) {
             bool prepared = s->primary_d980_prepared;
             s->primary_d980_prepared = false;
@@ -18622,6 +18638,7 @@ static bool z63_z9lab_lv_frame_done_on = true;
  * assumes; the content is the model's, as before.
  */
 static bool z63_z9lab_vd_statistics_on = true;
+static bool z63_z9lab_miss_log_on;        /* z63-miss-log, below */
 
 
 
@@ -18638,6 +18655,40 @@ static void z63_z9lab_lane0_ack(NikonZ9State *s)
                 "z9lab_attach.c.in\n", s->event_extended_1508[0x50 / 4]);
     }
 }
+
+/*
+ * z63-still-capture (off by default; for use with ../z9-qemu's capture
+ * models, the D980 writer among them). A release on this image drives
+ * engine 0x150c in an order ../z9-qemu's admission rules, written for the
+ * Z 9, refuse:
+ *
+ *   - it resets the units (0x150c0014 = 0xc7ff7f, 0x150c0000/04 =
+ *     0x17ff7f, 0x150c0014 = 0x4f04f; sub_40C1FD70..) while live view is
+ *     still running. The model admitted that only with the source timing
+ *     stopped. A reset needs no quiescence: here it is admitted live;
+ *   - it then stops the live-view units (0x150c000c = 0x304f, kick 0x787d)
+ *     and the direct units (0x10, 0x100 .. 0x800), now idle. Stopping an
+ *     idle unit completes at once (the model's idle-stop rule, without its
+ *     timing conditions);
+ *   - it commits and enables the still units 0x401e (upper 2, E 4, 0x150d
+ *     8, 19BC 0x10, D980 0x4000) while 19BC's direct-stop cause is still
+ *     pending: this image never acknowledges that cause (it is not in its
+ *     +0x200 mask). The unit may start again; its old cause keeps no claim
+ *     on the new latch;
+ *   - the front then asks for the still frame -- channel 0 mode 2 -> 3,
+ *     source bitmap 0x200 -- with the frame timing still running, where the
+ *     Z 9 had stopped it. ../z9-qemu's single-frame input
+ *     (primary-d980-single-frame-model) makes its one frame there anyway,
+ *     and the periodic D980 path stays quiet, so the still's data is
+ *     written once, at that request. Each still re-arms the writer's done
+ *     status (group1 bit 26), which this image never acknowledges.
+ *     With the frame, the upper unit's frame ends: +0x204 bit 6, which the
+ *     0x106 ISR's callback sub_40CAE2EC passes to the front end as
+ *     0x41D0005 (the upper unit's +0x14 bit 0 is clear for this job).
+ *
+ * DECLARED: when the still frame arrives and that its frame end comes with
+ * it. The edits are in import_z9lab.py (section 8) and nikon-z9-d980.h.
+ */
 
 Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
                       MemoryRegion *dram, MemoryRegion *buffer_ext,
@@ -18660,6 +18711,7 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
     bool path2_end = false;
     bool sensor_vd = false;
     bool lane0_ack = false;
+    bool still = false;
 
     s->compat = true;
     s->ram_size = ram_size;
@@ -18683,6 +18735,14 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
             }
             continue;
         }
+        if (!strcmp(kv[0], "z63-miss-log")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-miss-log wants on or off");
+                goto fail;
+            }
+            z63_z9lab_miss_log_on = !strcmp(kv[1], "on");
+            continue;
+        }
         if (!strcmp(kv[0], "z63-vd-statistics")) {
             if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
                 error_setg(errp, "z9-capture: z63-vd-statistics wants on "
@@ -18699,6 +18759,15 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
                 goto fail;
             }
             z63_z9lab_lv_frame_done_on = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-still-capture")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-still-capture wants on "
+                           "or off");
+                goto fail;
+            }
+            still = !strcmp(kv[1], "on");
             continue;
         }
         if (!strcmp(kv[0], "z63-sensor-vd")) {
@@ -18788,6 +18857,31 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
     }
     s->event_timing_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, event_timing_expire, s);
+    /*
+     * The still pipeline's engines and timers, created where ../z9-qemu's
+     * machine init creates them. Each INTID is this image's own name for
+     * the block (hw/arm/nikon-z63-spi.h), and none is driven by anything
+     * else on the board: 0x131 RAW1 (engine 0x1540's frame cause), 0xfd
+     * RAWRS (engine 0x1544's copy), 251/252 SFLT0/SFLT1 (engine 0x153),
+     * 121 JPEG_0 (engine 0x15e2). The timers are the secondary-source timing
+     * and the D980 single-frame input: without them the first still that
+     * armed one dereferenced a null timer (timer_mod from a front write).
+     */
+    s->engine1540_frame_irq = qdev_get_gpio_in(gic, 0x131 - 32);
+    s->engine1544_copy_irq = qdev_get_gpio_in(gic, 0xfd - 32);
+    if (s->engine153_frame_pass_model || s->engine153_inplace_identity_model) {
+        s->engine153_irq[0] = qdev_get_gpio_in(gic, 251 - 32);
+        s->engine153_irq[1] = qdev_get_gpio_in(gic, 252 - 32);
+    }
+    if (s->engine15e2_jpeg_model) {
+        s->engine15e2_jpeg_irq = qdev_get_gpio_in(gic, 121 - 32);
+    }
+    s->event_secondary_timing_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, event_secondary_timing_expire, s);
+    if (s->primary_d980_single_model) {
+        s->primary_d980_single_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, primary_d980_single_tick, s);
+    }
     /* The multi-IO timer block (0x0e000000/0x0e001000), wired as
      * ../z9-qemu's machine init wires it: channel n on INTID 0x9b + n. This
      * image's own driver init (sub_40C19A7C) enables exactly 155..167, and
@@ -18832,6 +18926,12 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
         goto fail;
     }
     s->z63_sensor_vd = sensor_vd;
+    if (still && (!boundary_ms || !s->engine150c_stop_model)) {
+        error_setg(errp, "z9-capture: z63-still-capture needs "
+                   "z63-boundary-ms and engine150c-stop-model");
+        goto fail;
+    }
+    s->z63_still = still;
     if (boundary_ms) {
         Z63Z9Boundary *b = g_new0(Z63Z9Boundary, 1);
 
@@ -18867,6 +18967,39 @@ bool z63_z9lab_read(Object *obj, hwaddr addr, unsigned size, uint64_t *value)
     return !s->compat_miss;
 }
 
+/*
+ * z63-miss-log=on: name the writes the models decline. A declined write
+ * falls through to the board's own window, which stores it and says
+ * nothing -- so a model refusing a start (its admission rules) and a
+ * register no model covers look the same from outside. Each address is
+ * named for its first four distinct values, the PC with it; a declined
+ * write to engine 0x150c's control words also prints the model's admission
+ * state (active/latched/stop/reset), which is what decides. A debugging
+ * aid; off by default.
+ */
+static GHashTable *z63_z9lab_missed;
+
+static void z63_z9lab_log_miss(hwaddr addr, uint64_t value, unsigned size)
+{
+    uint64_t key = addr ^ (value << 32);
+    unsigned n;
+
+    if (!z63_z9lab_missed) {
+        z63_z9lab_missed = g_hash_table_new(g_int64_hash, g_int64_equal);
+    }
+    n = GPOINTER_TO_UINT(g_hash_table_lookup(z63_z9lab_missed, &addr));
+    if (n >= 4 || g_hash_table_contains(z63_z9lab_missed, &key)) {
+        return;
+    }
+    g_hash_table_insert(z63_z9lab_missed, g_memdup2(&addr, sizeof(addr)),
+                        GUINT_TO_POINTER(n + 1));
+    g_hash_table_insert(z63_z9lab_missed, g_memdup2(&key, sizeof(key)),
+                        GUINT_TO_POINTER(1));
+    fprintf(stderr, "Z63_Z9LAB_MISS write 0x%" HWADDR_PRIx " = 0x%" PRIx64
+            " (%u) pc=0x%" PRIx64 "\n", addr, value, size,
+            current_cpu ? ARM_CPU(current_cpu)->env.pc : 0);
+}
+
 bool z63_z9lab_write(Object *obj, hwaddr addr, uint64_t value, unsigned size)
 {
     NikonZ9State *s = NIKON_Z9_LAB(obj);
@@ -18874,6 +19007,23 @@ bool z63_z9lab_write(Object *obj, hwaddr addr, uint64_t value, unsigned size)
 
     s->compat_miss = false;
     unknown_write(s, addr, value, size);
+    if (s->compat_miss && z63_z9lab_miss_log_on) {
+        z63_z9lab_log_miss(addr, value, size);
+        if ((addr & ~0x7cull) == 0x150c0000 || addr == 0x150c0064) {
+            fprintf(stderr, "Z63_Z9LAB_MISS 150c state: active=%x latched=%x "
+                    "configured=%x req=%x done=%x dstop_done=%x idle_done=%x "
+                    "empty_end=%x reset_stage=%u resets=%" PRIu64
+                    " prev=%x timing=%d d980_submits=%" PRIu64 " d980_ready=%d\n",
+                    s->engine150c_active, s->engine150c_latched,
+                    s->engine150c_configured,
+                    s->engine150c_stop_requested, s->engine150c_stop_done,
+                    s->engine150c_direct_stop_done, s->primary_idle_direct_done,
+                    s->primary_empty_end_pending, s->primary_reset_stage,
+                    (uint64_t)s->primary_reset_count,
+                    s->primary_reset_previous_units, s->event_timing_active,
+                    (uint64_t)s->primary_d980_submits, primary_d980_ready(s));
+        }
+    }
     if (addr == 0x150c0008 && s->zr_primary_bank1_model &&
         (s->engine150c_active & ~was & 2)) {
         z63_z9lab_150c_started(s);

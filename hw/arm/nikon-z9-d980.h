@@ -146,6 +146,9 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
 
 static void primary_d980_tick(NikonZ9State *s)
 {
+    if (s->z63_still) {
+        return;     /* z63-still-capture: the still's frame comes at readout */
+    }
     primary_d980_receive(s, false);
 }
 
@@ -163,7 +166,8 @@ static void primary_d980_single_tick(void *opaque)
     NikonZ9State *s = opaque;
     if (!s->primary_d980_single_armed) { return; }
     if (s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
-        s->event_timing_active || ++s->primary_d980_single_attempts > 64) {
+        (s->event_timing_active && !s->z63_still) ||
+        ++s->primary_d980_single_attempts > 64) {
         primary_d980_single_cancel(s);
         return;
     }
@@ -177,6 +181,13 @@ static void primary_d980_single_tick(void *opaque)
         s->primary_d980_single_armed = false;
         s->primary_d980_single_epoch = s->primary_d980_input_epoch;
         s->primary_d980_single_frames++;
+        if (s->z63_still) {
+            /* z63-still-capture: the upper unit's frame ends with the
+             * still's data, +0x204 bit 6 (z9lab_attach.c.in). */
+            s->engine150c_bit6_pending |= 0x40;
+            s->z63_still_ends++;
+            engine150c_stop_irq_update(s);
+        }
         if (s->primary_d980_source_notify_model) {
             /* Notify the existing source wait only after the complete DMA.
              * Both original callbacks map group1 bit29 to wait400000;
@@ -214,7 +225,7 @@ static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,
                                     uint32_t previous, uint32_t value)
 {
     if (!s->primary_d980_single_model || channel || previous != 2 || value != 3 ||
-        s->primary_reset_stage || s->event_timing_active) {
+        s->primary_reset_stage || (s->event_timing_active && !s->z63_still)) {
         return;
     }
     if (!(s->engine150c_active & 0x4000)) {

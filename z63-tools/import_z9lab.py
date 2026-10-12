@@ -36,7 +36,14 @@ The edits, each asserted to match exactly once (or the stated count):
      frame on the frame clock's capture tick, +0x210 bit 31 admitted to
      engine 0x150c's W1C, FRECT_LV's frame count reset when its gate opens,
      the RSZ E unit's arming -- and in nikon-z9-pixels.h the frame's other
-     completions. With every switch off the models behave as ../z9-qemu's.
+     completions. With every switch off the models behave as ../z9-qemu's;
+  8. the Z 6III's still-capture edits, behind z63-still-capture (documented
+     in the attachment): engine 0x150c's bounded reset, idle stops and the
+     restart of a unit whose direct-stop cause is unacknowledged admitted
+     in the order this image issues them, +0x204 bit 6 admitted to the W1C,
+     and in nikon-z9-d980.h the single still frame made at the front's
+     request while the frame timing runs, the periodic path held off, and
+     the upper unit's frame end with it. Off, the models behave as before.
 
 Nothing else in the files is changed. Re-run after updating ../z9-qemu and
 review the diff; a failed assertion means the source moved under an edit.
@@ -279,6 +286,90 @@ edit("""    s->engine1542_config[i][off / 4] = value;
     if (s->engine1542_ram_input_model && i == 2) {
 """)
 
+# 8. The Z 6III's still capture (z63-still-capture, documented in
+# z9lab_attach.c.in): engine 0x150c's bounded reset, its stops and its
+# restart admitted in the order this image issues them.
+edit("    bool z63_sensor_vd;                /* z63-sensor-vd */\n",
+     "    bool z63_sensor_vd;                /* z63-sensor-vd */\n"
+     "    bool z63_still;                    /* z63-still-capture */\n"
+     "    uint64_t z63_still_ends;           /* still frames ended with their data */\n")
+edit("""    raw_quiescent |= s->primary_stopped_source_reset_model &&
+                     !s->event_timing_active;
+""", """    raw_quiescent |= s->primary_stopped_source_reset_model &&
+                     !s->event_timing_active;
+    raw_quiescent |= s->z63_still;      /* z63-still-capture */
+""")
+edit("""            bool idle_ok = s->primary_reset_idle_stop_model && s->primary_reset_count &&
+                !s->primary_reset_stage && !s->event_timing_active &&
+                !(inactive & ~s->primary_reset_previous_units);
+            if (size != 4 || (value & ~command_engines) ||
+                (capture_command && !capture_drained) ||
+                (inactive && !idle_ok) ||
+                (value & (s->engine150c_direct_stop_done &
+                    ~(capture_drained ? s->primary_idle_direct_done : 0)))) {
+""", """            bool idle_ok = s->z63_still ||    /* z63-still-capture */
+                (s->primary_reset_idle_stop_model && s->primary_reset_count &&
+                !s->primary_reset_stage && !s->event_timing_active &&
+                !(inactive & ~s->primary_reset_previous_units));
+            if (size != 4 || (value & ~command_engines) ||
+                (capture_command && !capture_drained && !s->z63_still) ||
+                (inactive && !idle_ok) ||
+                (!s->z63_still && (value & (s->engine150c_direct_stop_done &
+                    ~(capture_drained ? s->primary_idle_direct_done : 0))))) {
+""")
+edit("""        bool idle_ok = s->primary_reset_idle_stop_model && s->primary_reset_count &&
+            !s->primary_reset_stage && !s->event_timing_active &&
+            !(inactive & ~s->primary_reset_previous_units);
+        if (size != 4 || !value || (value & ~allowed_engines) ||
+""", """        bool idle_ok = s->z63_still ||        /* z63-still-capture */
+            (s->primary_reset_idle_stop_model && s->primary_reset_count &&
+            !s->primary_reset_stage && !s->event_timing_active &&
+            !(inactive & ~s->primary_reset_previous_units));
+        if (size != 4 || !value || (value & ~allowed_engines) ||
+""")
+edit("""                                                (s->engine150c_bit6_model ? 0x40 : 0)) :
+""", """                                                ((s->engine150c_bit6_model || s->z63_still) ? 0x40 : 0)) :
+""")
+edit("""    if (size != 4 || !value || (value & ~allowed) ||
+        s->primary_reset_stage ||
+        (primary_empty_end_causes(value) & s->primary_empty_end_pending) ||
+        (addr == 0x150c0008 && (value & s->engine150c_active)) ||
+        (s->engine150c_stop_model &&
+         (value & (s->engine150c_stop_requested | s->engine150c_stop_done |
+                   (s->engine150c_direct_stop_done & ~s->primary_idle_direct_done))))) {
+        unknown_access(s, addr, value, size, true);
+        return true;
+    }
+""", """    /* z63-still-capture: a unit whose direct stop is unacknowledged may
+     * be committed and enabled again; its old cause owns no new latch. */
+    uint32_t z63_redone = s->z63_still ? (value & s->engine150c_direct_stop_done) : 0;
+    if (size != 4 || !value || (value & ~allowed) ||
+        s->primary_reset_stage ||
+        (primary_empty_end_causes(value) & s->primary_empty_end_pending) ||
+        (addr == 0x150c0008 && (value & s->engine150c_active)) ||
+        (s->engine150c_stop_model &&
+         (value & (s->engine150c_stop_requested | s->engine150c_stop_done |
+                   (s->engine150c_direct_stop_done & ~s->primary_idle_direct_done &
+                    ~z63_redone))))) {
+        unknown_access(s, addr, value, size, true);
+        return true;
+    }
+    s->primary_idle_direct_done |= z63_redone;
+""")
+edit("""        s->primary_reset_previous_units &= ~value;
+        s->engine150c_active |= value;
+        if (s->primary_d980_single_model && (value & 0x4000)) {
+""", """        s->primary_reset_previous_units &= ~value;
+        s->engine150c_active |= value;
+        if (s->z63_still && (value & 0x4000)) {
+            /* z63-still-capture: each still re-arms the writer's done
+             * status; this image never acknowledges group1 bit 26. */
+            s->primary_d980_pending = 0;
+            engine150c_stop_irq_update(s);
+        }
+        if (s->primary_d980_single_model && (value & 0x4000)) {
+""")
+
 # nikon-z9-pixels.h, with its own z63 edits (7).
 pixels = (src / "nikon-z9-pixels.h").read_text()
 
@@ -337,9 +428,56 @@ pedit("""    s->raw_pipeline_frames++;
     s->raw_pipeline_bytes += total;
 """)
 
+# nikon-z9-d980.h, with the still capture's edits (8).
+d980 = (src / "nikon-z9-d980.h").read_text()
+
+
+def dedit(old, new):
+    global d980
+    n = d980.count(old)
+    if n != 1:
+        sys.exit("nikon-z9-d980.h: expected 1 match, found %d:\n%s" % (n, old))
+    d980 = d980.replace(old, new)
+
+
+dedit("""static void primary_d980_tick(NikonZ9State *s)
+{
+    primary_d980_receive(s, false);
+}
+""", """static void primary_d980_tick(NikonZ9State *s)
+{
+    if (s->z63_still) {
+        return;     /* z63-still-capture: the still's frame comes at readout */
+    }
+    primary_d980_receive(s, false);
+}
+""")
+dedit("""    if (s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
+        s->event_timing_active || ++s->primary_d980_single_attempts > 64) {
+""", """    if (s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
+        (s->event_timing_active && !s->z63_still) ||
+        ++s->primary_d980_single_attempts > 64) {
+""")
+dedit("""        s->primary_d980_single_frames++;
+""", """        s->primary_d980_single_frames++;
+        if (s->z63_still) {
+            /* z63-still-capture: the upper unit's frame ends with the
+             * still's data, +0x204 bit 6 (z9lab_attach.c.in). */
+            s->engine150c_bit6_pending |= 0x40;
+            s->z63_still_ends++;
+            engine150c_stop_irq_update(s);
+        }
+""")
+dedit("""    if (!s->primary_d980_single_model || channel || previous != 2 || value != 3 ||
+        s->primary_reset_stage || s->event_timing_active) {
+""", """    if (!s->primary_d980_single_model || channel || previous != 2 || value != 3 ||
+        s->primary_reset_stage || (s->event_timing_active && !s->z63_still)) {
+""")
+
 attach = (here / "z9lab_attach.c.in").read_text()
 (tree / "hw/arm/nikon-z63-z9lab.c").write_text(head + lab + attach)
 (tree / "hw/arm/nikon-z9-pixels.h").write_text(pixels)
+(tree / "hw/arm/nikon-z9-d980.h").write_text(d980)
 # 2, in nikon-z9-pcie.h: the board's DRAM, not the machine's.
 pcie = (src / "nikon-z9-pcie.h").read_text()
 for old, new, n in (("MACHINE(s)->ram_size", "s->ram_size", 2),
@@ -350,7 +488,8 @@ for old, new, n in (("MACHINE(s)->ram_size", "s->ram_size", 2),
     pcie = pcie.replace(old, new)
 (tree / "hw/arm/nikon-z9-pcie.h").write_text(pcie)
 for header in sorted(src.glob("nikon-*.h")):
-    if header.name not in ("nikon-z9-pixels.h", "nikon-z9-pcie.h"):
+    if header.name not in ("nikon-z9-pixels.h", "nikon-z9-pcie.h",
+                           "nikon-z9-d980.h"):
         (tree / "hw/arm" / header.name).write_bytes(header.read_bytes())
 print("wrote hw/arm/nikon-z63-z9lab.c (source sha256 %s) and the model "
       "headers" % sha)

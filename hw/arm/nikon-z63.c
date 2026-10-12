@@ -1198,6 +1198,48 @@ static void z63_create_dma(NikonZ63State *s)
 /* Unmodeled-access trap: log and stop, never invent a response.       */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The one reader that may read anything: the power-down register dump.
+ * Every power-down -- the standby timer running out after a menu was left
+ * open is enough -- saves the settings in sub_41003440, whose last call is
+ * sub_40C079A0 -> sub_40C077EC: a copy of every region registered with
+ * sub_40C076A8 into NOR record 83, which sub_40C07A2C later writes to the
+ * card as A:\RAMDMP_E.BIN. Device regions are copied a word at a time by
+ * the one load at 0x40c07914, and drivers register whole pages, not the
+ * registers they use: the sensor module (sub_4115B74C) device 0x1508 at
+ * 0x15080000 (0x3c4 bytes), +0x1000 (0x490), +0x3000 (0x554), +0x4000
+ * (0x148), +0x5000 and +0x5400 (0x300 each) and device 0x150c at
+ * 0x150c8000 and 0x150cb000 (0x3000 each), 0x150ce000 and 0x150ce400
+ * (0x400 each); sub_40FD1ABC device 0x1528 at 0x15280000 (0xfd0).
+ *
+ * Nothing reads the record back but that copy to the card, so a word the
+ * dump reads decides nothing, and stopping there would end every run at
+ * its first power-down. That load, and no other, is let through where a
+ * window or the unmapped trap would stop, and gets 0. DECLARED: an
+ * unmodelled word reads 0 into the dump. The tripwire stays armed for
+ * every other instruction. One line per region the dump enters.
+ */
+#define Z63_RAMDMP_LOAD_PC 0x40c07914ULL
+
+static bool z63_ramdmp_load(const char *block, hwaddr addr)
+{
+    static const char *last_block;
+    static hwaddr last;
+    ARMCPU *cpu = ARM_CPU(current_cpu);
+
+    if (!cpu || cpu->env.pc != Z63_RAMDMP_LOAD_PC) {
+        return false;
+    }
+    if (block != last_block || addr < last || addr - last >= 0x1000) {
+        error_report("Z63_RAMDMP: the power-down register dump reads %s "
+                     "from 0x%09" HWADDR_PRIx " -- unmodelled words read 0",
+                     block, addr);
+    }
+    last_block = block;
+    last = addr;
+    return true;
+}
+
 static uint64_t z63_unmapped_read(void *opaque, hwaddr addr, unsigned size)
 {
     ARMCPU *cpu = ARM_CPU(current_cpu);
@@ -1205,6 +1247,9 @@ static uint64_t z63_unmapped_read(void *opaque, hwaddr addr, unsigned size)
 
     if (z63_front_read(addr, size, &value)) {
         return value;
+    }
+    if (z63_ramdmp_load("unmapped space", addr)) {
+        return 0;
     }
     error_report("Z63_UNMAPPED read  addr=0x%09" HWADDR_PRIx " size=%u pc=0x%09" PRIx64
                  " -- stopping (unmodeled device?)", addr, size,
@@ -1242,6 +1287,9 @@ static void z63_stop_read(const char *block, hwaddr addr, unsigned size)
 {
     ARMCPU *cpu = ARM_CPU(current_cpu);
 
+    if (z63_ramdmp_load(block, addr)) {
+        return;
+    }
     error_report("Z63 %s unmodeled read  addr=0x%09" HWADDR_PRIx
                  " size=%u pc=0x%09" PRIx64 " -- stopping",
                  block, addr, size, cpu ? cpu->env.pc : 0);

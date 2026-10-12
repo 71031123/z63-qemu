@@ -180,6 +180,7 @@ static void z63_stop_write(const char *block, hwaddr addr, unsigned size,
 #define Z63_EXS_IRQ_FIRST       0x1000 /* ten 2-bit W1C status registers */
 #define Z63_EXS_IRQ_LAST        0x1024
 #define Z63_EXS_SD_DETECT       0x000C /* index 3: bit 0 = SD card absent */
+#define Z63_EXS_PCIE2_STATUS    0x0044 /* index 17: bit 1 = port 2 card/link */
 
 /* The two USB3 PHY / isolation glue blocks, one per port. Not an array
  * with a clean stride: 0x17A40000 sits between them. */
@@ -311,6 +312,10 @@ typedef struct Z63Usb {
     /* 0x17a40000..0x17a40fff. */
     MemoryRegion assist;
     uint32_t assist_regs[Z63_USB_ASSIST_SIZE / 4];
+
+    /* -machine cfexpress=on: a card in the CFexpress slot, behind PCIe
+     * port 2 (../z9-qemu's adapter, nikon-z9-pcie.h). */
+    bool cfexpress;
 } Z63Usb;
 
 /* ------------------------------------------------------------------ */
@@ -633,6 +638,18 @@ static uint64_t z63_exs_read(void *opaque, hwaddr off, unsigned size)
          * active high -- inferred to be detect rather than link because
          * sub_4028C6B0 tests it before powering the card) reads 0. */
         return u->exs_regs[off / 4] | 1;
+    }
+
+    if (off == Z63_EXS_PCIE2_STATUS && u->cfexpress) {
+        /* PCIe port 2, the CFexpress slot: bit 1 is both the slot's detect
+         * (sub_4028C1CC, index 2 * port + 13, tested by sub_4028C6B0 before
+         * it powers the card) and the link-usable test of the port's
+         * accessors (sub_40289B30). With a card attached, DECLARED: the
+         * card is there and its link is up -- ../z9-qemu answers the same
+         * word 2 (pcie-link-diagnostic-mask), and its wrapper input then
+         * reports the trained link (+0xb4 = 0x11) once an endpoint sits on
+         * the port's bus. */
+        return u->exs_regs[off / 4] | 2;
     }
 
     /* Everything else is read-modify-written by its users -- the USB clock

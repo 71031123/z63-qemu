@@ -191,6 +191,7 @@ typedef struct Z9Engine1518 {
 struct NikonZ9State {
     Object parent;
     uint64_t ram_size;      /* z63: was s->ram_size */
+    MemoryRegion *z63_dram; /* z63: was MACHINE(s)->ram (PCIe DMA) */
     bool compat;            /* z63: misses are reported, not stopped */
     bool compat_miss;
     uint64_t compat_misses;
@@ -18213,7 +18214,8 @@ type_init(nikon_z9_register_types)
 static const char *const z63_z9lab_refused[] = {
     "service-core-event-model", "nor-model", "nand-fixture",
     "serial-fixture", "i2c-fixture", "bus-window-fixture",
-    "pcie-empty-fixture", "adc-fixture", "adc-input",
+    "pcie-empty-fixture", "pcie-image-ram-dma-input",
+    "adc-fixture", "adc-input",
     "graphics-image-model", "graphics-path-model", "graphics-clear-model",
     "engine1548-config-model", "engine1548-control-model",
     "engine1548-scanout-model", "orientation-fixture",
@@ -18222,6 +18224,43 @@ static const char *const z63_z9lab_refused[] = {
     "service-controller-status-input", "service-cluster-inputs",
     "control1380-model", "control1380-busy-input",
 };
+
+/*
+ * The CFexpress slot: PCIe port 2. This image's PCIe is ../z9-qemu's: four
+ * DesignWare root ports with DBI windows at 0x1a000000 + 0x400000 * n,
+ * unrolled iATU at DBI + 0x300000 (nikon-z63-usb.h, "two things that are
+ * not part of this complex"), link wrappers at 0x17b00000/0x17b80000, and
+ * the CFexpress card on port 2 -- its detect is index 2 * 2 + 13 of the
+ * EXS offset table, +0x044 (sub_4028C1CC) -- the port ../z9-qemu's adapter
+ * models: DBI 0x1a800000, its CPU aperture 0x600000000, the port's
+ * legacy-interrupt wrapper and INTID 0x95 (EXS_PCIE10_PCIE_MISC, SPI 117,
+ * in this image's interrupt-name table). z9_pcie_init puts QEMU's
+ * DesignWare host behind those windows; an NVMe device on its bus
+ * (-device nvme,bus=dw-pcie,addr=0) is the card.
+ *
+ * DMA. The adapter shows the device the board's DRAM at 0xa00000000
+ * (pcie-ram-dma-input, through z63_dram) and, where ../z9-qemu aliases its
+ * two image-bank RAM objects, this board has one BUFFER_EXT region at
+ * 0x840000000; it is aliased here instead (pcie-image-ram-dma-input is
+ * refused). DECLARED, as there: inbound addresses are identity.
+ */
+static void z63_z9lab_pcie_init(NikonZ9State *s, DeviceState *gic,
+                                MemoryRegion *buffer_ext)
+{
+    DesignwarePCIEHost *host;
+    MemoryRegion *alias;
+
+    z9_pcie_init(s, get_system_memory(), gic);
+    host = DESIGNWARE_PCIE_HOST(s->pcie_dbi_host);
+    if (buffer_ext) {
+        alias = g_new0(MemoryRegion, 1);
+        memory_region_init_alias(alias, OBJECT(s), "z63.pcie-buffer-ext",
+                                 buffer_ext, 0,
+                                 memory_region_size(buffer_ext));
+        memory_region_add_subregion_overlap(&host->pci.address_space_root,
+                                            UINT64_C(0x840000000), alias, -2);
+    }
+}
 
 /*
  * The frame-boundary peer. ../z9-qemu's run loop (tools/run.py with
@@ -18571,6 +18610,7 @@ static void z63_z9lab_lane0_ack(NikonZ9State *s)
 }
 
 Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
+                      MemoryRegion *dram, MemoryRegion *buffer_ext,
                       const char *props, Error **errp);
 bool z63_z9lab_read(Object *obj, hwaddr addr, unsigned size,
                     uint64_t *value);
@@ -18580,6 +18620,7 @@ uint64_t z63_z9lab_misses(Object *obj);
 
 /* props: "name=value" items separated by ';'. */
 Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
+                      MemoryRegion *dram, MemoryRegion *buffer_ext,
                       const char *props, Error **errp)
 {
     NikonZ9State *s = NIKON_Z9_LAB(object_new(TYPE_NIKON_Z9_LAB));
@@ -18592,6 +18633,7 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
 
     s->compat = true;
     s->ram_size = ram_size;
+    s->z63_dram = dram;
     for (char **item = items; *item; item++) {
         g_auto(GStrv) kv = g_strsplit(g_strstrip(*item), "=", 2);
 
@@ -18711,6 +18753,9 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
     s->event_channel_irq = qdev_get_gpio_in(gic, 0xfe - 32);
     s->event_global1_irq = qdev_get_gpio_in(gic, 0x101 - 32);
     s->event_global0_irq = qdev_get_gpio_in(gic, 0xff - 32);
+    if (s->pcie_dbi_model) {
+        z63_z9lab_pcie_init(s, gic, buffer_ext);
+    }
     s->event_timing_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, event_timing_expire, s);
     /* The multi-IO timer block (0x0e000000/0x0e001000), wired as

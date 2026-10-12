@@ -17,7 +17,8 @@ its answer is used, and where it declines the board's own window does.
 The edits, each asserted to match exactly once (or the stated count):
 
   1. the type is a plain Object named "nikon-z63-z9lab", not a machine;
-  2. the state gains ram_size (was MACHINE(s)->ram_size) and a compat flag;
+  2. the state gains ram_size and z63_dram (were MACHINE(s)->ram_size and
+     ->ram, also in nikon-z9-pcie.h) and a compat flag;
   3. with the compat flag, unknown_access() records a miss and returns,
      instead of printing and stopping -- the board decides what a miss means;
   4. the two lines that set the Z 9's CPU patch fields (wl_event_peer/
@@ -80,6 +81,7 @@ edit('#define TYPE_NIKON_Z9_LAB MACHINE_TYPE_NAME("nikon-z9-lab")',
 edit("struct NikonZ9State {\n    MachineState parent;\n",
      "struct NikonZ9State {\n    Object parent;\n"
      "    uint64_t ram_size;      /* z63: was MACHINE(s)->ram_size */\n"
+     "    MemoryRegion *z63_dram; /* z63: was MACHINE(s)->ram (PCIe DMA) */\n"
      "    bool compat;            /* z63: misses are reported, not stopped */\n"
      "    bool compat_miss;\n"
      "    uint64_t compat_misses;\n")
@@ -338,8 +340,17 @@ pedit("""    s->raw_pipeline_frames++;
 attach = (here / "z9lab_attach.c.in").read_text()
 (tree / "hw/arm/nikon-z63-z9lab.c").write_text(head + lab + attach)
 (tree / "hw/arm/nikon-z9-pixels.h").write_text(pixels)
+# 2, in nikon-z9-pcie.h: the board's DRAM, not the machine's.
+pcie = (src / "nikon-z9-pcie.h").read_text()
+for old, new, n in (("MACHINE(s)->ram_size", "s->ram_size", 2),
+                    ("MACHINE(s)->ram,", "s->z63_dram,", 1)):
+    if pcie.count(old) != n:
+        sys.exit("nikon-z9-pcie.h: expected %d of %r, found %d" %
+                 (n, old, pcie.count(old)))
+    pcie = pcie.replace(old, new)
+(tree / "hw/arm/nikon-z9-pcie.h").write_text(pcie)
 for header in sorted(src.glob("nikon-*.h")):
-    if header.name != "nikon-z9-pixels.h":
+    if header.name not in ("nikon-z9-pixels.h", "nikon-z9-pcie.h"):
         (tree / "hw/arm" / header.name).write_bytes(header.read_bytes())
 print("wrote hw/arm/nikon-z63-z9lab.c (source sha256 %s) and the model "
       "headers" % sha)

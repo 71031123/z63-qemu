@@ -85,6 +85,7 @@
 #define HW_ARM_NIKON_Z63_Z9LAB_H
 
 Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
+                      MemoryRegion *dram, MemoryRegion *buffer_ext,
                       const char *props, Error **errp);
 bool z63_z9lab_read(Object *obj, hwaddr addr, unsigned size,
                     uint64_t *value);
@@ -155,10 +156,17 @@ static const char z63_z9lab_default_props[] =
  * channel 5 and waits for its interrupt without a timeout. */
 #define Z63_Z9LAB_MIO_LO 0x0e000000ULL
 #define Z63_Z9LAB_MIO_HI 0x0e002000ULL
+/* The PCIe ports' link wrappers (../z9-qemu's pcie_wrapper_word, link
+ * input +0xb4 and legacy-interrupt status +0xe8), with -machine
+ * cfexpress=on only. */
+#define Z63_Z9LAB_PCIEW_LO 0x17b00000ULL
+#define Z63_Z9LAB_PCIEW_HI 0x17c00000ULL
 #define Z63_Z9LAB_PAGES  (((Z63_Z9LAB_HI - Z63_Z9LAB_LO) >> 12) + \
-                          ((Z63_Z9LAB_MIO_HI - Z63_Z9LAB_MIO_LO) >> 12))
+                          ((Z63_Z9LAB_MIO_HI - Z63_Z9LAB_MIO_LO) >> 12) + \
+                          ((Z63_Z9LAB_PCIEW_HI - Z63_Z9LAB_PCIEW_LO) >> 12))
 
 static Object *z63_z9lab;   /* NULL unless -machine z9-capture=on */
+static bool z63_z9lab_pcie; /* -machine cfexpress=on: the PCIe port-2 models */
 static unsigned long *z63_z9lab_named;
 
 /* The capture ranges, less the display unit/complex (0x15480000..
@@ -169,6 +177,10 @@ static bool z63_z9lab_range(hwaddr addr)
     if (addr >= Z63_Z9LAB_MIO_LO && addr < Z63_Z9LAB_MIO_HI) {
         return true;
     }
+    if (z63_z9lab_pcie && addr >= Z63_Z9LAB_PCIEW_LO &&
+        addr < Z63_Z9LAB_PCIEW_HI) {
+        return true;                /* the PCIe link wrappers */
+    }
     return addr >= Z63_Z9LAB_LO && addr < Z63_Z9LAB_HI &&
            !(addr >= 0x15480000 && addr < 0x154c0000) &&
            !(addr >= 0x15540000 && addr < 0x15560000);
@@ -176,9 +188,12 @@ static bool z63_z9lab_range(hwaddr addr)
 
 static void z63_z9lab_name(hwaddr addr, bool write, uint64_t value)
 {
-    unsigned page = addr >= Z63_Z9LAB_LO ? (addr - Z63_Z9LAB_LO) >> 12 :
-                    ((Z63_Z9LAB_HI - Z63_Z9LAB_LO) >> 12) +
-                    ((addr - Z63_Z9LAB_MIO_LO) >> 12);
+    unsigned capture = (Z63_Z9LAB_HI - Z63_Z9LAB_LO) >> 12;
+    unsigned mio = (Z63_Z9LAB_MIO_HI - Z63_Z9LAB_MIO_LO) >> 12;
+    unsigned page = addr >= Z63_Z9LAB_PCIEW_LO ?
+                        capture + mio + ((addr - Z63_Z9LAB_PCIEW_LO) >> 12) :
+                    addr >= Z63_Z9LAB_LO ? (addr - Z63_Z9LAB_LO) >> 12 :
+                    capture + ((addr - Z63_Z9LAB_MIO_LO) >> 12);
 
     if (!test_and_set_bit(page, z63_z9lab_named)) {
         error_report("Z63_Z9LAB: page 0x%" HWADDR_PRIx " answered by "
@@ -209,12 +224,24 @@ static bool z63_front_write(hwaddr addr, uint64_t value, unsigned size)
     return true;
 }
 
+/* -machine cfexpress=on: ../z9-qemu's PCIe port-2 adapter (nikon-z9-pcie.h;
+ * the attachment section explains the port). */
+static const char z63_z9lab_cfexpress_props[] =
+    "pcie-dbi-model=on;"
+    "pcie-link-diagnostic-mask=4;"
+    "pcie-ram-dma-input=on;"
+    "pcie-intx-model=on;";
+
 static bool z63_z9lab_init(Object *owner, DeviceState *gic, uint64_t ram_size,
-                           const char *props, const char *raw, Error **errp)
+                           MemoryRegion *dram, MemoryRegion *buffer_ext,
+                           bool cfexpress, const char *props,
+                           const char *raw, Error **errp)
 {
-    g_autofree char *all = g_strdup_printf("%s;statistics-raw=%s",
+    g_autofree char *all = g_strdup_printf("%s;%sstatistics-raw=%s",
                                            props && *props ? props :
                                            z63_z9lab_default_props,
+                                           cfexpress ?
+                                           z63_z9lab_cfexpress_props : "",
                                            raw ? raw : "");
 
     if (!raw || !*raw) {
@@ -222,10 +249,12 @@ static bool z63_z9lab_init(Object *owner, DeviceState *gic, uint64_t ram_size,
                    "(z63-tools/make_raw.py writes one)");
         return false;
     }
-    z63_z9lab = z63_z9lab_new(owner, gic, ram_size, all, errp);
+    z63_z9lab = z63_z9lab_new(owner, gic, ram_size, dram, buffer_ext, all,
+                              errp);
     if (!z63_z9lab) {
         return false;
     }
+    z63_z9lab_pcie = cfexpress;
     z63_z9lab_named = bitmap_new(Z63_Z9LAB_PAGES);
     return true;
 }

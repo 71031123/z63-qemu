@@ -322,7 +322,7 @@ static char *get_pcie_dbi_state(Object *obj, Error **errp)
         s->pcie_dbi_writes, s->pcie_atu_writes, s->pcie_cpu_reads,
         s->pcie_cpu_writes, s->pcie_dbi_ro_enable,
         s->pcie_ram_dma_input ? "true" : "false",
-        s->pcie_ram_dma_input ? MACHINE(s)->ram_size : UINT64_C(0),
+        s->pcie_ram_dma_input ? s->ram_size : UINT64_C(0),
         s->pcie_image_ram_dma_input ? "true" : "false",
         s->pcie_image_ram_dma_input ?
             (image_bank_ranges[0].end - image_bank_ranges[0].base) +
@@ -361,8 +361,8 @@ static void z9_pcie_init(NikonZ9State *s, MemoryRegion *mem, DeviceState *gic)
          * Physical Nikon inbound routing remains unverified. */
         DesignwarePCIEHost *host = DESIGNWARE_PCIE_HOST(dev);
         memory_region_init_alias(&s->pcie_ram_dma, OBJECT(s),
-                                 "z9.pcie-work-ram-input", MACHINE(s)->ram,
-                                 0, MACHINE(s)->ram_size);
+                                 "z9.pcie-work-ram-input", s->z63_dram,
+                                 0, s->ram_size);
         memory_region_add_subregion_overlap(&host->pci.address_space_root,
                                            UINT64_C(0xa00000000),
                                            &s->pcie_ram_dma, -2);

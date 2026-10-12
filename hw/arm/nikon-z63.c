@@ -817,6 +817,7 @@ typedef struct NikonZ63State {
     char *sio_sink;              /* write-only serial sinks, nikon-z63-sio.h */
     bool audio_codec;            /* nikon-z63-audio.h */
     bool z9_capture;             /* nikon-z63-z9lab.h */
+    bool cfexpress;              /* a card on PCIe port 2, ditto */
     char *z9_capture_props;
     char *z9_capture_raw;
     char *mcu_keys;              /* held keys, nikon-z63-mcu.h */
@@ -4340,6 +4341,12 @@ static void z63_init(MachineState *machine)
     /* DWC3 USB in device mode plus its EXS and PHY glue.
      * See docs/usb-registers.md. */
     z63_usb_init(OBJECT(machine), sysmem, &s->usb);
+    if (s->cfexpress && !s->z9_capture) {
+        error_report("cfexpress=on needs z9-capture=on: the slot's PCIe port "
+                     "is ../z9-qemu's adapter (nikon-z63-z9lab.h)");
+        exit(1);
+    }
+    s->usb.cfexpress = s->cfexpress;
 
     /* The auxiliary pair, register set taken from the driver rather than
      * from the accesses that happened to have been seen. See
@@ -4460,7 +4467,8 @@ static void z63_init(MachineState *machine)
     /* ../z9-qemu's capture models, asked before the windows above where
      * they cover the same addresses. Opt-in; see nikon-z63-z9lab.h. */
     if (s->z9_capture &&
-        !z63_z9lab_init(OBJECT(machine), s->gic, Z63_DRAM_SIZE,
+        !z63_z9lab_init(OBJECT(machine), s->gic, Z63_DRAM_SIZE, &s->dram,
+                        &s->buffer_ext, s->cfexpress,
                         s->z9_capture_props, s->z9_capture_raw,
                         &error_fatal)) {
         return;
@@ -4900,6 +4908,16 @@ static void z63_prop_set_camctl(Object *obj, bool value, Error **errp)
     NIKON_Z63(obj)->mcu.camctl_reply = value;
 }
 
+static bool z63_prop_get_cfexpress(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->cfexpress;
+}
+
+static void z63_prop_set_cfexpress(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->cfexpress = value;
+}
+
 static bool z63_prop_get_z9_capture(Object *obj, Error **errp)
 {
     return NIKON_Z63(obj)->z9_capture;
@@ -5310,6 +5328,15 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "board's register windows in 0x15000000..0x160fffff: where they "
         "answer, their answer is used. Needs z9-capture-raw. Off by default. "
         "See nikon-z63-z9lab.h.");
+    object_class_property_add_bool(oc, "cfexpress",
+                                   z63_prop_get_cfexpress,
+                                   z63_prop_set_cfexpress);
+    object_class_property_set_description(oc, "cfexpress",
+        "A card in the CFexpress slot: PCIe port 2 through ../z9-qemu's "
+        "DesignWare adapter, the slot's detect and link reporting it. Give "
+        "the card itself as an NVMe device on that port: -drive "
+        "if=none,id=cf,file=<image>,format=raw -device "
+        "nvme,drive=cf,serial=<s>,bus=dw-pcie,addr=0. Needs z9-capture=on.");
     object_class_property_add_str(oc, "z9-capture-props",
                                   z63_prop_get_z9_capture_props,
                                   z63_prop_set_z9_capture_props);

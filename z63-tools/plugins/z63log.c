@@ -10,12 +10,15 @@
  * the object's first u16 names the module. The kernel layer has TOPPERS
  * syslog, syslog_wri_log(prio, record) at 0x401842f8, which is fully
  * enabled and never called on a healthy boot. The body MCU keeps an error
- * ring through sub_80214C0(code, value). This plugin hooks the entry of
- * those three and writes one line per call:
+ * ring through sub_80214C0(code, value). And a camera error -- the "Press
+ * the shutter release button to reset" kind -- is posted through
+ * sub_40EB1414(code, ...). This plugin hooks the entry of those four and
+ * writes one line per call:
  *
  *   <seq> <us> cpu<n> log  mod=0x42 lvl=1 a=0x1 code=0x1ea7 b=0x0 from=0x40f3b2ec
  *   <seq> <us> cpu<n> syslog prio=3 fmt="..." args=0x.. 0x.. ...
  *   <seq> <us> cpu4  mcu  code=10002 value=0x0 from=0x8041f8d
+ *   <seq> <us> cpu<n> error code=0x37 a=0x0 b=0x1 from=0x40f35c04
  *
  * <us> is host time in microseconds since the plugin loaded: good for order
  * and gaps, not guest time (QEMU's register list does not expose
@@ -26,6 +29,10 @@
  *   build: z63-tools/plugins/build.sh   (needs a QEMU configured with
  *          -Dplugins=true; this tree's build has it)
  *   use:   -plugin z63-tools/plugins/libz63log.dylib,out=/tmp/z63log.txt
+ *
+ * call=0x40f36a08:0x... adds A53 function entries of your own (up to 32):
+ * one "call" line each time, x0..x3 and the return address -- which of a
+ * function's callers it was, without a debugger attached.
  */
 #include <glib.h>
 #include <inttypes.h>
@@ -47,6 +54,7 @@ static const Hook hooks[] = {
     { 0x40c06924, ARCH_A53, "log" },     /* sub_40C06924 */
     { 0x401842f8, ARCH_A53, "syslog" },  /* syslog_wri_log */
     { 0x080214c0, ARCH_M4,  "mcu" },     /* sub_80214C0 */
+    { 0x40eb1414, ARCH_A53, "error" },   /* sub_40EB1414: camera error */
 };
 
 #define MAX_VCPUS 16
@@ -57,6 +65,8 @@ typedef struct Vcpu {
 } Vcpu;
 
 static Vcpu vcpus[MAX_VCPUS];
+static Hook calls[32];                  /* call=0x..:0x.. (A53 entries) */
+static size_t n_calls;
 static FILE *out;
 static GMutex lock;
 static uint64_t seq;
@@ -176,6 +186,18 @@ static void hit(unsigned int idx, void *udata)
                 " 0x%" PRIx64 " 0x%" PRIx64 " from=0x%" PRIx64 "\n",
                 seq++, ts, idx, a[0], rec[0], fmt, rec[4], rec[5], rec[6],
                 rec[7], from);
+    } else if (!strcmp(h->what, "error")) {
+        /* sub_40EB1414(code, flag, flag): the camera error a dialog shows
+         * (sub_40F35AD4 is the usual caller). */
+        fprintf(out, "%" PRIu64 " %s cpu%u error code=0x%" PRIx64
+                " a=0x%" PRIx64 " b=0x%" PRIx64 " from=0x%" PRIx64 "\n",
+                seq++, ts, idx, a[0] & 0xffffffff, a[1] & 0xff, a[2] & 0xff,
+                from);
+    } else if (!strcmp(h->what, "call")) {
+        fprintf(out, "%" PRIu64 " %s cpu%u call pc=0x%" PRIx64 " x0=0x%"
+                PRIx64 " x1=0x%" PRIx64 " x2=0x%" PRIx64 " x3=0x%" PRIx64
+                " from=0x%" PRIx64 "\n", seq++, ts, idx, h->pc, a[0], a[1],
+                a[2], a[3], from);
     } else {
         fprintf(out, "%" PRIu64 " %s cpu%u mcu code=%" PRIu64
                 " value=0x%" PRIx64 " from=0x%" PRIx64 "\n", seq++, ts, idx,
@@ -196,6 +218,12 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
             if (hooks[k].pc == pc) {
                 qemu_plugin_register_vcpu_insn_exec_cb(
                     insn, hit, QEMU_PLUGIN_CB_R_REGS, (void *)&hooks[k]);
+            }
+        }
+        for (size_t k = 0; k < n_calls; k++) {
+            if (calls[k].pc == pc) {
+                qemu_plugin_register_vcpu_insn_exec_cb(
+                    insn, hit, QEMU_PLUGIN_CB_R_REGS, (void *)&calls[k]);
             }
         }
     }
@@ -219,6 +247,14 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             path = argv[i] + 4;
         } else if (!strcmp(argv[i], "listregs=on")) {
             list_regs = true;
+        } else if (g_str_has_prefix(argv[i], "call=")) {
+            g_auto(GStrv) pcs = g_strsplit(argv[i] + 5, ":", -1);
+
+            for (char **p = pcs; *p && n_calls < G_N_ELEMENTS(calls); p++) {
+                calls[n_calls++] = (Hook) {
+                    g_ascii_strtoull(*p, NULL, 0), ARCH_A53, "call"
+                };
+            }
         }
     }
     out = path ? fopen(path, "w") : stderr;
@@ -230,6 +266,9 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     for (size_t k = 0; k < G_N_ELEMENTS(hooks); k++) {
         fprintf(out, "# hook %s at 0x%" PRIx64 " (%s)\n", hooks[k].what,
                 hooks[k].pc, hooks[k].arch == ARCH_A53 ? "A53" : "M4");
+    }
+    for (size_t k = 0; k < n_calls; k++) {
+        fprintf(out, "# hook call at 0x%" PRIx64 " (A53)\n", calls[k].pc);
     }
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
     qemu_plugin_register_vcpu_tb_trans_cb(id, tb_trans);

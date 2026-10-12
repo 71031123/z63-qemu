@@ -14,7 +14,8 @@
 # CPU and QEMU sizes its TCG context array from max_cpus -- which this
 # script supplies automatically. MCU_PINS=G7=1:C5=0 drives the MCU's own
 # input pins, standing in for the wires the EXPEED holds; the separator is
-# ":" because "," separates -machine properties.
+# ":" because "," separates -machine properties. It replaces the default,
+# D13=1 (the battery data line idling high), so keep D13=1 in the list.
 #
 # MCU_SPI_PEER bridges the MCU's SPI<n> to this board's serial instance
 # <m>, which is the link between the two chips (nikon-z63-sio.h). The
@@ -43,7 +44,11 @@
 # (OK), M (MENU), P (playback), Backspace (delete), H (half-press), Space
 # (full press), D (DISP), F1-F3 (Fn), R (movie), A (AF-ON). With the
 # original SNOR_USER body the camera shows Err (a fault saved in that dump);
-# z63-tools/snor_user_clear_error.py writes a copy without it.
+# z63-tools/snor_user_clear_error.py writes a copy without it. The dump also
+# lacks the image sensor's parameter record (zero pages), so the first sensor
+# power-up fails its version check and the camera shows "Error. Turn the
+# camera off and then on again"; z63-tools/snor_user_sensor_version.py writes
+# a copy with a declared version in place (run it on the cleared copy).
 #
 # The window stays blank until the firmware programs the display controller:
 # nikon-z63-scanout.h refuses to compose a frame from a register file that

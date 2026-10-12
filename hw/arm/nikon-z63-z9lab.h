@@ -36,8 +36,20 @@
  * for blocks this board models itself (the attachment refuses those; see
  * the end of nikon-z63-z9lab.c), plus z63-boundary-ms=33: the periodic
  * frame-boundary input ../z9-qemu's run loop delivered from outside (its
- * tools/z9_global1_boundary_input.py), done here by a timer. -machine z9-capture-props= replaces the
- * list (items separated by ';'). The statistics and RAW models need an
+ * tools/z9_global1_boundary_input.py), done here by a timer. Two switches
+ * the Z 9 profile leaves off are on here, because this image reaches what
+ * they model: zr-primary-bank1-model, engine 0x150c's second status bank
+ * on INTID 0x107, which the front-end start waits on (the start
+ * acknowledgement in nikon-z63-z9lab.c's attachment section explains what
+ * raises it); and event1508-aux-config-model, plain retention of the SDES
+ * channel words +0/+4/+8/+0xc in both banks, which live-view start writes
+ * read-modify-write (sub_40C2ADEC: bank 1 +0 = 0x10001) and which nothing
+ * else on the board answers. And one input: event1508-aux-status-input
+ * with eight zero words, which makes the SDES error-status words (+0x24,
+ * +0x110, +0x118, +0x11c of both banks; W1C) readable as "no error" --
+ * the link to the virtual sensor is healthy -- instead of not answering;
+ * live-view start reads bank 1 +0x24 (sub_40C2B218). -machine
+ * z9-capture-props= replaces the list (items separated by ';'). The statistics and RAW models need an
  * NZ9RAW1 Bayer file: -machine z9-capture-raw=<path>; z63-tools/make_raw.py
  * writes a synthetic one. That picture is an input chosen for the run, not
  * anything the camera's sensor produces.
@@ -60,6 +72,8 @@ static const char z63_z9lab_default_props[] =
     "engine150c-control-model=on;"
     "event1508-front-model=on;"
     "event1508-aux-model=on;"
+    "event1508-aux-config-model=on;"
+    "event1508-aux-status-input=0:0:0:0:0:0:0:0;"
     "event1508-channel-model=on;"
     "event1508-timing-model=on;"
     "event1508-timing-period-ns=33333333;"
@@ -90,6 +104,7 @@ static const char z63_z9lab_default_props[] =
     "raw-pipeline-model=on;"
     "engine150d-control-model=on;"
     "engine150c-stop-model=on;"
+    "zr-primary-bank1-model=on;"
     "statistics-model=on;"
     "primary-empty-end-model=on;"
     "engine150c-bit6-model=on;"

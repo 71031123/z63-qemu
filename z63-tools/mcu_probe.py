@@ -16,7 +16,8 @@ the application (odd, 0x08020000..0x08060000). The machine is paused while
 the script is attached, and resumes when it exits. Environment:
 
   MEM=a:n[,a:n]  also dump n bytes at each address a, per hit
-  LIGHT=1        one line per hit (pc, r0..r3, lr)
+  LIGHT=1        one line per hit (host seconds since attach, pc, r0..r3, lr)
+  MEMR=r:n       with LIGHT, also n bytes at the address in r<r>
 """
 
 import os, socket, struct, sys, time
@@ -86,7 +87,8 @@ def resume():
 
 
 r.send(b"vCont;c")
-deadline = time.time() + float(secs)
+t_start = time.time()
+deadline = t_start + float(secs)
 hits = 0
 while time.time() < deadline and hits < maxhits:
     try:
@@ -105,8 +107,13 @@ while time.time() < deadline and hits < maxhits:
     pc, lr, sp = regs[15], regs[14], regs[13]
     hits += 1
     if os.environ.get("LIGHT"):
-        print("T %08x r0=%x r1=%x r2=%x r3=%x lr=%x" %
-              (pc, regs[0], regs[1], regs[2], regs[3], lr), flush=True)
+        extra = ""
+        if os.environ.get("MEMR"):
+            mr, ml = os.environ["MEMR"].split(":")
+            extra = " mem@r%s=%s" % (mr, r.mem(regs[int(mr)], int(ml, 0)).hex())
+        print("T %.3f %08x r0=%x r1=%x r2=%x r3=%x lr=%x%s" %
+              (time.time() - t_start, pc, regs[0], regs[1], regs[2], regs[3],
+               lr, extra), flush=True)
     else:
         print("hit pc=%08x lr=%08x sp=%08x" % (pc, lr, sp))
         print("  " + " ".join("r%d=%x" % (i, regs[i]) for i in range(13)))

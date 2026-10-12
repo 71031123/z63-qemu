@@ -70,7 +70,8 @@
  * panel accepted anything; a driver that read the RX word as data would be
  * reading an invented zero, which is why sinks are only attached where the
  * request has been checked to be write-only (-machine sio-sink=, default
- * "9", several as "9:7"; an empty list attaches none).
+ * "9:8" -- 8 is the image sensor's control port, see nikon-z63.c -- several
+ * as "9:8:7"; an empty list attaches none).
  */
 
 #ifndef HW_ARM_NIKON_Z63_SIO_H

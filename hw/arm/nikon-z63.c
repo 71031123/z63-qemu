@@ -4576,7 +4576,29 @@ static void z63_machine_instance_init(Object *obj)
     s->mcu_wires = g_strdup("B12=a3:2+E3=a3:3+D12=a4:3+G6=a4:7"
                             "+F4=a3:12+D7=a3:7");
     s->mcu_spi_peer = g_strdup("1:0+4:1");    /* see Z63McuSpiLink */
-    s->sio_sink = g_strdup("9"); /* the rear panel; nikon-z63-sio.h */
+    /* The battery's data line idles high (a pulled-up single-wire bus).
+     * The MCU's fuel-gauge task (sub_80266A0, event 0x2000 -> sub_80258E8)
+     * polls PD13 (pin descriptor at 0x2001A878) every ~10 ms and talks to
+     * the battery only after it has read 1 several times in a row; reading
+     * the floating 0 instead, it gives up after 300 polls, ~2.8 s, and only
+     * then sends the power report (family 4 kind 3) that the EXPEED's start
+     * sequence waits for before it asks for live view. That is long past the
+     * 1 s CaptureSequence gives the front end after powering the sensor
+     * (error 0x1EA7). Nothing answers on the line itself; what the battery
+     * would say is a separate matter. Overridable with mcu-pins=. */
+    s->mcu_pins = g_strdup("D13=1");
+    /* Write-only serial devices (nikon-z63-sio.h): 9 is the rear panel;
+     * 8 is the image sensor's control port -- logical serial channel 6
+     * (sub_4115B8FC: sub_40C0040C(6)), chip select on the GPIO behind
+     * resource 69. Every register write goes through sub_4115BBB8 with no
+     * receive buffer: command 0x81, a 16-bit register address, then data
+     * bytes, one per 16-bit word. Live-view start (sub_41167A48) sends such
+     * packets and waits on each transfer, so unclocked it stopped at its
+     * first one. The port also has a read command, 0x82 (sub_4115BD14,
+     * from sub_4116D150), used by the sensor module's adjustment messages
+     * (sub_4115E420) and not on any path reached so far; a sink would answer
+     * it with zeros, which is the declared limit of this choice. */
+    s->sio_sink = g_strdup("9:8");
     s->storage_caps_stub = true; /* nikon-z63-storage.h, declared values */
     s->soc_chip_id = Z63_SOC_CHIP_ID_DEFAULT;
 }
@@ -5170,8 +5192,8 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "sio-sink",
         "Serial-bus instances to clock as write-only devices, separated by "
         "colons: each word sent is logged and a zero word comes back. "
-        "Default \"9\", the rear panel's; empty attaches none. See "
-        "nikon-z63-sio.h.");
+        "Default \"9:8\", the rear panel's and the image sensor's control "
+        "port; empty attaches none. See nikon-z63-sio.h.");
     object_class_property_add_bool(oc, "storage-caps-stub",
                                    z63_prop_get_storage_caps_stub,
                                    z63_prop_set_storage_caps_stub);
@@ -5209,7 +5231,8 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "mcu-pins",
         "\"G7=1,C5=0\": levels to drive on the real MCU's own input pins at "
         "reset, standing in for the wires the EXPEED holds. Only meaningful "
-        "with mcu-image=. See nikon-z63-stm32.h.");
+        "with mcu-image=. Default \"D13=1\" (the battery data line's idle "
+        "level); a value replaces it. See nikon-z63-stm32.h.");
     object_class_property_add_str(oc, "mcu-wires", z63_prop_get_mcu_wires,
                                   z63_prop_set_mcu_wires);
     object_class_property_set_description(oc, "mcu-wires",

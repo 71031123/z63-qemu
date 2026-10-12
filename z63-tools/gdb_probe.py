@@ -8,7 +8,8 @@ on /tmp/bt-qmp.sock while it runs. Environment:
 
   COND=r=v     report only hits with x<r> == v (others are stepped over)
   SKIP=r=v:v   step over hits with x<r> equal to any listed value
-  LIGHT=1      one line per hit: pc, x0..x3, lr -- for tracing a function's
+  LIGHT=1      one line per hit: host seconds since the start, pc, x0..x3,
+               lr -- for tracing a function's
                every call, e.g. the capture modules' trace sub_40FD183C
                (x0 category, x1 code, x2/x3 arguments)
   MEMREG=r:n   also dump n bytes at the address in x<r>
@@ -99,7 +100,8 @@ if KEYS:
             while time.time() - t0 < float(delay): time.sleep(0.2)
             print("inject", keys, qc("qom-set", path="/machine", property="mcu-keys", value=keys), flush=True)
     threading.Thread(target=inject, daemon=True).start()
-deadline = time.time() + float(secs)
+t_start = time.time()
+deadline = t_start + float(secs)
 hits = 0
 while time.time() < deadline and hits < maxhits:
     try:
@@ -118,7 +120,8 @@ while time.time() < deadline and hits < maxhits:
         r.send(b"c")
         continue
     if os.environ.get("LIGHT"):
-        print("T %x %x %x %x %x lr=%x" % (pc, regs[0], regs[1], regs[2], regs[3], regs[30]), flush=True)
+        print("T %.3f %x %x %x %x %x lr=%x" % (time.time() - t_start, pc, regs[0],
+              regs[1], regs[2], regs[3], regs[30]), flush=True)
         hits += 1
         for a in addrs:
             r.cmd("z1,%x,4" % a)

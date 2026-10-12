@@ -45,17 +45,31 @@ static void stm32f4xx_exti_set_irq(void *opaque, int irq, int level)
 {
     STM32F4xxExtiState *s = opaque;
 
+    bool edge = false;
+
     trace_stm32f4xx_exti_set_irq(irq, level);
 
     if (((1 << irq) & s->exti_rtsr) && level) {
         /* Rising Edge */
-        s->exti_pr |= 1 << irq;
+        edge = true;
     }
 
     if (((1 << irq) & s->exti_ftsr) && !level) {
         /* Falling Edge */
-        s->exti_pr |= 1 << irq;
+        edge = true;
     }
+
+    /*
+     * Only a selected edge is an event (RM0386, EXTI): the other edge of
+     * a line that triggers on one must not interrupt. Pulsing on every
+     * change ran a rising-edge handler again on the falling edge -- the
+     * Z 6III body MCU's capture-sync line (PF4, a 2 ms pulse) answered
+     * twice, and its second answer undid the first.
+     */
+    if (!edge) {
+        return;
+    }
+    s->exti_pr |= 1 << irq;
 
     if (!((1 << irq) & s->exti_imr)) {
         /* Interrupt is masked */

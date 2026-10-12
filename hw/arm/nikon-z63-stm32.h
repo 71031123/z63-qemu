@@ -152,6 +152,14 @@ struct Z63Stm32 {
     OrIRQState tim_or[2];               /* vectors 25 and 44 are shared */
     STM32F2XXUsartState usart[6];       /* USART1-3, UART4-5, USART6 */
     STM32F4xxExtiState exti;            /* QEMU's model, lines 0..15 */
+    struct {                            /* z63_stm32_shutter_tick */
+        QEMUTimer *timer;
+        uint8_t pos;                    /* 0..3, the table at 0x8058670 */
+        int8_t dir;                     /* +1 forward, -1 reverse, 0 */
+        int64_t driven_ns;              /* drive since the last step */
+        uint64_t steps;
+        unsigned named;
+    } shutter;
     MemoryRegion syscfg_mr;
     uint32_t syscfg[0x30 / 4];          /* MEMRMP PMC EXTICR1-4 .. CMPCR, +0x24.. */
     Z63Stm32Spi spi[Z63_STM32_SPI_N];
@@ -2454,6 +2462,108 @@ static void z63_stm32_debug(void *opaque)
 /* Build the MCU and load its image (a raw dump of flash from 0x08000000).
  * The core starts at reset, from the vector table at 0 -- the flash alias,
  * BOOT0 low. */
+/*
+ * The shutter mechanism: a motor the MCU drives and the two position
+ * sensors it reads back. The live-view start (and every mode change) waits
+ * on it: the EXPEED's capture-sync request (pin 43, PF4 here) is answered
+ * on PD7 only once the shutter has moved (sub_803B194 -> sub_803A820), and
+ * without a mechanism the motor ran into its drive timeout at every
+ * request and the EXPEED's mode-0 request never completed (error 0x35 on
+ * the next one).
+ *
+ * What the firmware does, all on this image:
+ *   - power: PA11 high before a move (sub_8042864's caller, byte 0x2001a407
+ *     ticks of settling);
+ *   - drive: TIM2, PWM mode 1 on CH1 (PA15, AF1) and CH3 (PB10, AF1), ARR
+ *     0x897; sub_803AA48 puts the duty on one channel and 0 on the other,
+ *     or 0 on both to stop. At the live-view start CCR1 = 0x1b8, CCR3 = 0,
+ *     the move sub_8042B0C counts as +1: CH1 is forward;
+ *   - sensors: PC6 and PC7 (AF2, TIM3 TI1 and TI2), read as a two-bit
+ *     position through the table at 0x8058670 -- 0 HH, 1 LH, 2 LL, 3 HL,
+ *     (PC6, PC7) -- a quadrature pair, one bit changing per step. The MCU
+ *     arms an input capture on the sensor the next step will change
+ *     (TIM3 CCMR1 0x101, CCER 0x121 for PC6 rising), debounces, re-reads
+ *     the pins and steps its own count (sub_80421A0 -> sub_8042654).
+ *     sub_8041C54 wants position 2, both low, before a move from closed.
+ *
+ * So: while the motor has power and one channel has duty, the shutter
+ * advances one position per Z63_SHUTTER_STEP_NS of drive, forward on CH1
+ * and back on CH3, and each step changes one sensor pin, which is an edge
+ * on that TIM3 input (stm32f2xx_timer_input). It stops where it is when the
+ * drive stops. DECLARED: the start at position 2 and the step time -- 10 ms,
+ * inside the firmware's own drive timeout (~110 ms for a two-step move at
+ * the live-view start); the duty is not modelled as speed, nor inertia,
+ * bounce or the brake. A body would replace both numbers.
+ */
+#define Z63_SHUTTER_TICK_NS     (500 * SCALE_US)
+#define Z63_SHUTTER_STEP_NS     (10 * SCALE_MS)
+#define Z63_SHUTTER_START       2
+#define Z63_SHUTTER_NAMED       24
+
+static const uint8_t z63_shutter_pins[4] = {
+    3, 2, 0, 1,         /* bit 0 PC6, bit 1 PC7: HH LH LL HL */
+};
+
+static void z63_stm32_shutter_pins(Z63Stm32 *m, bool edges)
+{
+    Z63Stm32Gpio *c = &m->gpio[2];
+
+    for (unsigned b = 0; b < 2; b++) {
+        bool level = (z63_shutter_pins[m->shutter.pos] >> b) & 1;
+
+        if (edges && ((c->level >> (6 + b)) & 1) == level) {
+            continue;
+        }
+        z63_stm32_gpio_drive(c, 6 + b, level);
+        if (edges) {
+            stm32f2xx_timer_input(&m->tim[1], b, level);   /* TIM3 TI1/2 */
+        }
+    }
+}
+
+static void z63_stm32_shutter_tick(void *opaque)
+{
+    Z63Stm32 *m = opaque;
+    STM32F2XXTimerState *pwm = &m->tim[0];             /* TIM2 */
+    bool run = (m->gpio[0].odr & (1u << 11)) &&         /* PA11 */
+               (pwm->tim_cr1 & TIM_CR1_CEN);
+    int dir = !run ? 0 :
+              (pwm->tim_ccer & 0x001) && pwm->tim_ccr1 && !pwm->tim_ccr3 ? 1 :
+              (pwm->tim_ccer & 0x100) && pwm->tim_ccr3 && !pwm->tim_ccr1 ? -1 :
+              0;
+
+    if (dir != m->shutter.dir) {
+        m->shutter.dir = dir;
+        m->shutter.driven_ns = 0;
+        if (m->shutter.named < Z63_SHUTTER_NAMED) {
+            m->shutter.named++;
+            error_report("Z63_SHUTTER: motor %s at position %u (TIM2 CCR1 "
+                         "%u, CCR3 %u)", dir > 0 ? "forward" :
+                         dir < 0 ? "reverse" : "stopped", m->shutter.pos,
+                         pwm->tim_ccr1, pwm->tim_ccr3);
+        }
+    }
+    if (dir) {
+        m->shutter.driven_ns += Z63_SHUTTER_TICK_NS;
+        if (m->shutter.driven_ns >= Z63_SHUTTER_STEP_NS) {
+            m->shutter.driven_ns = 0;
+            m->shutter.pos = (m->shutter.pos + dir) & 3;
+            m->shutter.steps++;
+            z63_stm32_shutter_pins(m, true);
+            if (m->shutter.named < Z63_SHUTTER_NAMED) {
+                m->shutter.named++;
+                error_report("Z63_SHUTTER: position %u (PC6 %u, PC7 %u), "
+                             "step %" PRIu64, m->shutter.pos,
+                             z63_shutter_pins[m->shutter.pos] & 1,
+                             z63_shutter_pins[m->shutter.pos] >> 1,
+                             m->shutter.steps);
+            }
+        }
+    }
+    timer_mod(m->shutter.timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + Z63_SHUTTER_TICK_NS);
+}
+
 static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
                            Chardev **serial, Error **errp)
 {
@@ -2699,6 +2809,14 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
 
     z63_stm32_reset(m);
     qemu_register_reset(z63_stm32_reset, m);
+
+    /* The shutter keeps its position through an MCU reset; it is a
+     * mechanism, not a register. */
+    m->shutter.pos = Z63_SHUTTER_START;
+    z63_stm32_shutter_pins(m, false);
+    m->shutter.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                    z63_stm32_shutter_tick, m);
+    timer_mod(m->shutter.timer, Z63_SHUTTER_TICK_NS);
 
     /* TEMPORARY PROBE (remove): where the core is and what it has armed. */
     if (getenv("Z63_STM32_DEBUG")) {

@@ -112,4 +112,7 @@ struct STM32F2XXTimerState {
     uint32_t tim_or;
 };
 
+/* An edge on timer input TIn (ti 0..3), for input capture. */
+void stm32f2xx_timer_input(STM32F2XXTimerState *s, unsigned ti, bool level);
+
 #endif /* HW_STM32F2XX_TIMER_H */

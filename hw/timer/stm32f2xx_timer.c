@@ -277,6 +277,75 @@ static void stm32f2xx_timer_reset(DeviceState *dev)
     s->tick_offset = stm32f2xx_ns_to_ticks(s, now);
 }
 
+/* The counter runs 0..ARR and wraps (RM0386 18.3.2), so that is what it
+ * reads: the firmware's delays are CCRx = CNT + n, and an unwrapped count
+ * put them anywhere in the 16-bit range. */
+static uint32_t stm32f2xx_timer_cnt(STM32F2XXTimerState *s)
+{
+    int64_t c = stm32f2xx_ns_to_ticks(s,
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) - s->tick_offset;
+    int64_t period = (int64_t)s->tim_arr + 1;
+
+    if (!s->tim_arr) {
+        return c;
+    }
+    c %= period;
+    return c < 0 ? c + period : c;
+}
+
+/*
+ * Input capture (RM0386 18.3.5): the board reports a level change on
+ * timer input TIn (ti = 0..3 for TI1..TI4). A channel in input mode whose
+ * CCxS selects that input (01: its own, 10: its pair's; 11, TRC, is not
+ * modelled), whose CCxE is set and whose CCxP/CCxNP edge it is (00
+ * rising, 01 falling, 11 both) latches CNT into CCRx and sets CCxIF --
+ * CCxOF as well if CCxIF was still set -- and interrupts if CCxIE is set.
+ * The input filter and prescaler (ICxF, ICxPSC) are not modelled: every
+ * edge the board reports is one clean capture. The Z 6III body MCU reads
+ * its shutter's position sensors this way.
+ */
+void stm32f2xx_timer_input(STM32F2XXTimerState *s, unsigned ti, bool level)
+{
+    bool irq = false;
+
+    for (unsigned ch = 0; ch < 4; ch++) {
+        uint32_t ccmr = ch < 2 ? s->tim_ccmr1 : s->tim_ccmr2;
+        unsigned ccs = (ccmr >> (8 * (ch & 1))) & 3;
+        unsigned ccer = s->tim_ccer >> (4 * ch);
+        bool p = ccer & 2, np = ccer & 8;
+
+        if (ccs == 0 || ccs == 3 || (ccs == 1 ? ch : ch ^ 1) != ti ||
+            !(ccer & 1)) {
+            continue;
+        }
+        if (!(p && np) && level == p) {
+            continue;                       /* not the edge it waits for */
+        }
+        switch (ch) {
+        case 0:
+            s->tim_ccr1 = stm32f2xx_timer_cnt(s);
+            break;
+        case 1:
+            s->tim_ccr2 = stm32f2xx_timer_cnt(s);
+            break;
+        case 2:
+            s->tim_ccr3 = stm32f2xx_timer_cnt(s);
+            break;
+        default:
+            s->tim_ccr4 = stm32f2xx_timer_cnt(s);
+            break;
+        }
+        if (s->tim_sr & (2u << ch)) {
+            s->tim_sr |= 0x200u << ch;          /* CCxOF */
+        }
+        s->tim_sr |= 2u << ch;                  /* CCxIF */
+        irq |= s->tim_dier & (2u << ch);        /* CCxIE */
+    }
+    if (irq) {
+        qemu_irq_pulse(s->cc_irq ? s->cc_irq : s->irq);
+    }
+}
+
 static uint64_t stm32f2xx_timer_read(void *opaque, hwaddr offset,
                            unsigned size)
 {
@@ -304,20 +373,8 @@ static uint64_t stm32f2xx_timer_read(void *opaque, hwaddr offset,
         return s->tim_ccmr2;
     case TIM_CCER:
         return s->tim_ccer;
-    case TIM_CNT: {
-        /* The counter runs 0..ARR and wraps (RM0386 18.3.2), so that is
-         * what it reads: the firmware's delays are CCRx = CNT + n, and an
-         * unwrapped count put them anywhere in the 16-bit range. */
-        int64_t c = stm32f2xx_ns_to_ticks(s,
-                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) - s->tick_offset;
-        int64_t period = (int64_t)s->tim_arr + 1;
-
-        if (!s->tim_arr) {
-            return c;
-        }
-        c %= period;
-        return c < 0 ? c + period : c;
-    }
+    case TIM_CNT:
+        return stm32f2xx_timer_cnt(s);
     case TIM_PSC:
         return s->tim_psc;
     case TIM_ARR:
@@ -363,15 +420,76 @@ static void stm32f2xx_timer_write_reg(STM32F2XXTimerState *s, hwaddr offset,
     case TIM_SMCR:
         s->tim_smcr = value;
         return;
-    case TIM_DIER:
+    case TIM_DIER: {
+        /* The request is a level, SR & DIER (RM0386 18.4.4, 18.4.5):
+         * enabling a source whose flag is already set requests at once.
+         * This model raises requests as pulses at the event, so a flag set
+         * while its enable was clear gets its pulse here. The Z 6III body
+         * MCU sets CC3IF by software (EGR CC3G, sub_804D908) and only then
+         * enables CC3IE (sub_804DC68); without this its shutter-sensor
+         * debounce never ended. */
+        uint32_t newly;
+
+        stm32f2xx_timer_cc_sync(s, now);
+        newly = value & ~s->tim_dier & s->tim_sr;
         s->tim_dier = value;
+        if (newly & 1) {
+            qemu_irq_pulse(s->irq);
+        }
+        if (newly & 0x1e) {
+            qemu_irq_pulse(s->cc_irq ? s->cc_irq : s->irq);
+        }
         return;
+    }
     case TIM_SR:
         /* This is set by hardware and cleared by software */
         s->tim_sr &= value;
         return;
     case TIM_EGR:
         s->tim_egr = value;
+        if (value & 0x1e) {
+            /* CC1G..CC4G (RM0386 18.4.6): a capture/compare event by
+             * software -- CCxIF, CCxOF if it was still set, an input
+             * channel's CCRx takes CNT, and CCxIE interrupts. Firmware
+             * that finds a compare deadline already past fires it this
+             * way (the Z 6III body MCU's sub_803A438 -> sub_804D908, its
+             * shutter-sensor debounce); ignored, that event never came. */
+            bool irq = false;
+
+            for (unsigned ch = 0; ch < 4; ch++) {
+                uint32_t ccmr = ch < 2 ? s->tim_ccmr1 : s->tim_ccmr2;
+
+                if (!(value & (2u << ch))) {
+                    continue;
+                }
+                if ((ccmr >> (8 * (ch & 1))) & 3) {
+                    uint32_t cnt = stm32f2xx_timer_cnt(s);
+
+                    switch (ch) {
+                    case 0:
+                        s->tim_ccr1 = cnt;
+                        break;
+                    case 1:
+                        s->tim_ccr2 = cnt;
+                        break;
+                    case 2:
+                        s->tim_ccr3 = cnt;
+                        break;
+                    default:
+                        s->tim_ccr4 = cnt;
+                        break;
+                    }
+                }
+                if (s->tim_sr & (2u << ch)) {
+                    s->tim_sr |= 0x200u << ch;          /* CCxOF */
+                }
+                s->tim_sr |= 2u << ch;                  /* CCxIF */
+                irq |= s->tim_dier & (2u << ch);        /* CCxIE */
+            }
+            if (irq) {
+                qemu_irq_pulse(s->cc_irq ? s->cc_irq : s->irq);
+            }
+        }
         if (s->tim_egr & TIM_EGR_UG) {
             timer_val = 0;
             break;

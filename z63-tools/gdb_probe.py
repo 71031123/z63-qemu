@@ -12,10 +12,12 @@ on /tmp/bt-qmp.sock while it runs. Environment:
                lr -- for tracing a function's
                every call, e.g. the capture modules' trace sub_40FD183C
                (x0 category, x1 code, x2/x3 arguments)
+  REGS=19,20   with LIGHT, also print these registers (x19=.. x20=..)
   MEMREG=r:n   also dump n bytes at the address in x<r>
   DUMP=n       also dump n bytes of the stack as u32
   KEYS="t:keys;t:keys"  set -machine mcu-keys at t seconds (host time)
   WATCH=a:n    write watchpoint (unreliable in this setup -- see plan.md)
+  WTYPE=3      with WATCH: 3 for a read watchpoint, 4 for any access
   ATTACH=1     do not start QEMU: attach to a machine already running with
                -gdb tcp:127.0.0.1:41234 (<qemu> <machine opts> <eg> are
                ignored; pass "-"), and detach at the end, which resumes it.
@@ -80,7 +82,8 @@ for a in addrs:
 WATCH = os.environ.get("WATCH")        # "addr:len" write watchpoint
 if WATCH:
     wa, wl = WATCH.split(":")
-    print("Z2", wa, r.cmd("Z2,%s,%s" % (wa, wl)))
+    wt = os.environ.get("WTYPE", "2")
+    print("Z" + wt, wa, r.cmd("Z%s,%s,%s" % (wt, wa, wl)))
 r.send(b"c")
 KEYS = os.environ.get("KEYS")          # "delay:keys;delay:keys" via qom-set
 if KEYS:
@@ -120,8 +123,10 @@ while time.time() < deadline and hits < maxhits:
         r.send(b"c")
         continue
     if os.environ.get("LIGHT"):
-        print("T %.3f %x %x %x %x %x lr=%x" % (time.time() - t_start, pc, regs[0],
-              regs[1], regs[2], regs[3], regs[30]), flush=True)
+        extra = "".join(" x%s=%x" % (n, regs[int(n)])
+                        for n in os.environ.get("REGS", "").split(",") if n)
+        print("T %.3f %x %x %x %x %x lr=%x%s" % (time.time() - t_start, pc, regs[0],
+              regs[1], regs[2], regs[3], regs[30], extra), flush=True)
         hits += 1
         for a in addrs:
             r.cmd("z1,%x,4" % a)
@@ -154,12 +159,12 @@ while time.time() < deadline and hits < maxhits:
     for a in addrs:
         r.cmd("z1,%x,4" % a)
     if WATCH:
-        r.cmd("z2,%s,%s" % (wa, wl))
+        r.cmd("z%s,%s,%s" % (wt, wa, wl))
     r.cmd("s")
     for a in addrs:
         r.cmd("Z1,%x,4" % a)
     if WATCH:
-        r.cmd("Z2,%s,%s" % (wa, wl))
+        r.cmd("Z%s,%s,%s" % (wt, wa, wl))
     r.send(b"c")
 if q:
     q.kill()

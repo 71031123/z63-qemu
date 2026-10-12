@@ -119,8 +119,8 @@ edit("    .interfaces = aarch64_machine_interfaces,\n", "")
 
 # 7. The Z 6III's live-view edits (the switches are documented in
 # z9lab_attach.c.in).
-edit("    uint64_t drains, drain_acks;\n} Z9Engine1518;\n",
-     "    uint64_t drains, drain_acks;\n"
+edit("    uint64_t stream_frames, stream_acks, stream_cancelled;\n} Z9Engine1518;\n",
+     "    uint64_t stream_frames, stream_acks, stream_cancelled;\n"
      "    uint32_t z63_frames;    /* z63-lv-frame-done: frames since the gate opened */\n"
      "} Z9Engine1518;\n")
 edit("    bool raw_pipeline_refill_notified;\n",
@@ -146,20 +146,6 @@ edit("""static void event_timing_update(NikonZ9State *s)
         return;
     }
     s->event_timing_active = active;
-    if (active) {
-        timer_mod(s->event_timing_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->event_timing_period_ns);
-    } else {
-        timer_del(s->event_timing_timer);
-    }
-}
-
-static void event_timing_expire(void *opaque)
-{
-    NikonZ9State *s = opaque;
-    if (!s->event_timing_active) {
-        return;
-    }
-    s->event_timing_ticks++;
 """, """static bool z63_sensor_timing(NikonZ9State *s);
 
 static void event_timing_update(NikonZ9State *s)
@@ -176,8 +162,25 @@ static void event_timing_update(NikonZ9State *s)
     if (active) {
         s->z63_sensor_started = true;
     }
+    if (active == s->event_timing_active) {
+        if (run && !timer_pending(s->event_timing_timer)) {
+            timer_mod(s->event_timing_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->event_timing_period_ns);
+        } else if (!run) {
+            timer_del(s->event_timing_timer);
+        }
+        return;
+    }
     s->event_timing_active = active;
-    if (run && !timer_pending(s->event_timing_timer)) {
+""")
+edit("""    if (active) {
+        timer_mod(s->event_timing_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->event_timing_period_ns);
+    } else {
+        timer_del(s->event_timing_timer);
+    }
+}
+
+static void raw_source_boundary_tick(NikonZ9State *s);
+""", """    if (run && !timer_pending(s->event_timing_timer)) {
         timer_mod(s->event_timing_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->event_timing_period_ns);
     } else if (!run) {
         timer_del(s->event_timing_timer);
@@ -186,13 +189,18 @@ static void event_timing_update(NikonZ9State *s)
 
 static bool statistics_active(NikonZ9State *s);
 static void statistics_tick(void *opaque);
-
 static void z63_sensor_frame(NikonZ9State *s);
 static void raw_pipeline_tick(void *opaque);
 
-static void event_timing_expire(void *opaque)
-{
-    NikonZ9State *s = opaque;
+static void raw_source_boundary_tick(NikonZ9State *s);
+""")
+edit("""    NikonZ9State *s = opaque;
+    if (!s->event_timing_active) {
+        return;
+    }
+    s->event_timing_ticks++;
+    raw_source_boundary_tick(s);
+""", """    NikonZ9State *s = opaque;
     if (!s->event_timing_active) {
         if (z63_sensor_timing(s)) {
             z63_sensor_frame(s);
@@ -210,6 +218,7 @@ static void event_timing_expire(void *opaque)
             statistics_tick(s);
         }
     }
+    raw_source_boundary_tick(s);
 """)
 edit("""    if (s->engine150c_bit6_model) {
         engine150c_bit6_pulse(s);
@@ -248,26 +257,24 @@ edit("""static void statistics_update(NikonZ9State *s)
         return;
     }
 """)
-edit("                            (s->raw_pipeline_model ? 0x60000000 : 0));\n",
-     "                            (s->raw_pipeline_model ? 0x60000000 : 0) |\n"
-     "                            (s->z63_path2_end ? 0x80000000u : 0));\n")
+edit("                             (s->config150d_model ? 0x10000000 : 0));\n",
+     "                             (s->config150d_model ? 0x10000000 : 0) |\n"
+     "                             (s->z63_path2_end ? 0x80000000u : 0));\n")
 edit("""        e->config[off / 4] = value;
-        engine1518_update_irq(e);
-        fprintf(stderr, "Z9_1518_GATE instance=%d value=%" PRIu64 "\\n", i, value);
+        if (s->capture_nv16_model && i == 0) {
 """, """        if (value && !e->config[off / 4]) {
             e->z63_frames = 0;          /* z63-lv-frame-done */
         }
         e->config[off / 4] = value;
-        engine1518_update_irq(e);
-        fprintf(stderr, "Z9_1518_GATE instance=%d value=%" PRIu64 "\\n", i, value);
+        if (s->capture_nv16_model && i == 0) {
 """)
 edit("""    s->engine1542_config[i][off / 4] = value;
-    if (s->raw_pipeline_model && i == 10 && off >= 0x200 && off < 0x600 &&
+    if (s->engine1542_ram_input_model && i == 2) {
 """, """    s->engine1542_config[i][off / 4] = value;
     if (i == 14 && off == 0x50 && (value & 1)) {
         s->z63_e_armed = true;          /* z63-lv-frame-done */
     }
-    if (s->raw_pipeline_model && i == 10 && off >= 0x200 && off < 0x600 &&
+    if (s->engine1542_ram_input_model && i == 2) {
 """)
 
 # nikon-z9-pixels.h, with its own z63 edits (7).
@@ -296,32 +303,25 @@ pedit("""    if (!s->raw_pipeline_model) { return; }
         timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
     }
 """)
-pedit("""        raw_pipeline_irq_update(s);
+pedit("""    if (s->primary_stopped_source_reset_model && !s->event_timing_active) {
         return;
     }
-    for (unsigned ch = 0; ch < 3; ch++) {
-        const uint32_t *b = s->engine1542_config[3 + ch];
-""", """        raw_pipeline_irq_update(s);
+""", """    if (s->primary_stopped_source_reset_model && !s->event_timing_active) {
         return;
     }
-    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): a frame only while the
-     * sensor's capture timing runs, as ../z9-qemu's later revision does for
-     * its stopped-source profile. */
+    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): the same gate -- a
+     * frame only while the sensor's capture timing runs. */
     if (s->raw_pipeline_output_done && !s->event_timing_active) {
         return;
     }
-    for (unsigned ch = 0; ch < 3; ch++) {
-        const uint32_t *b = s->engine1542_config[3 + ch];
 """)
-pedit("""        total += ybytes + uvbytes;
-    }
-    s->raw_pipeline_frames++;
-""", """        total += ybytes + uvbytes;
-    }
-    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): the frame's other
+pedit("""    s->raw_pipeline_frames++;
+    s->raw_pipeline_bytes += total;
+""", """    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): the frame's other
      * completions. Each output's writer, B0..B2 bit 12; FRECT_LV, while
      * its gate is open, bit 27 and on every fourth frame from the third
-     * bit 29; the RSZ E unit, once enabled, bit 0; MIPU_LV bit 3. */
+     * bit 29; the RSZ E unit, once enabled, bit 0. MIPU_LV's bit 3 is
+     * ../z9-qemu's raw-pipeline-1514-completion-model, above. */
     if (s->raw_pipeline_output_done) {
         Z9Engine1518 *fr = &s->engine1518[2];
 
@@ -339,19 +339,19 @@ pedit("""        total += ybytes + uvbytes;
             s->z63_e_armed = false;
             s->engine1542_pending[14] |= 1;
         }
-        s->engine151_pending[1] |= 8;
-        engine151_update_irq(s, 1);
     }
     s->raw_pipeline_frames++;
     if (s->z63_raw_owed && --s->z63_raw_owed == 0) {
         timer_del(s->raw_pipeline_timer);
     }
+    s->raw_pipeline_bytes += total;
 """)
 
 attach = (here / "z9lab_attach.c.in").read_text()
 (tree / "hw/arm/nikon-z63-z9lab.c").write_text(head + lab + attach)
 (tree / "hw/arm/nikon-z9-pixels.h").write_text(pixels)
-(tree / "hw/arm/nikon-raw-pixels.h").write_bytes(
-    (src / "nikon-raw-pixels.h").read_bytes())
-print("wrote hw/arm/nikon-z63-z9lab.c (source sha256 %s) and the two pixel "
+for header in sorted(src.glob("nikon-*.h")):
+    if header.name != "nikon-z9-pixels.h":
+        (tree / "hw/arm" / header.name).write_bytes(header.read_bytes())
+print("wrote hw/arm/nikon-z63-z9lab.c (source sha256 %s) and the model "
       "headers" % sha)

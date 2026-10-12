@@ -5,9 +5,12 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * hw/arm/nikon-z63-z9lab.c is ../z9-qemu's Z 9 board file (WonderLantern;
- * GPL-2.0-or-later), carried in by z63-tools/import_z9lab.py with the edits
- * that script lists, plus its two pixel headers (nikon-raw-pixels.h
- * unchanged, nikon-z9-pixels.h with the live-view edits the script lists). The Z 9 reached its live view with those
+ * GPL-2.0-or-later; revision deb3a75), carried in by
+ * z63-tools/import_z9lab.py with the edits that script lists, plus its
+ * model headers: nikon-z9-pixels.h with the live-view edits the script
+ * lists, the rest unchanged (nikon-raw-pixels.h, and the capture path's
+ * nikon-z9-capture-nv16.h, -d980.h, -jpeg.h, -thumbnail-nv16.h, -pcie.h;
+ * the JPEG encoder links libjpeg). The Z 9 reached its live view with those
  * models: the sensor-interface event block at 0x15080000 with a periodic
  * frame-boundary input, the ISP_APB configuration/submission blocks
  * (0x194, 0x19b/0x19c, 0x19d), engines 0x150c/0x150d/0x1524 (+MVD), 0x1543,
@@ -125,6 +128,7 @@ static const char z63_z9lab_default_props[] =
     "primary19bc-zero-results-input=on;"
     "pipeline-aux-zero-input=on;"
     "raw-pipeline-model=on;"
+    "raw-pipeline-1514-completion-model=on;"
     "engine150d-control-model=on;"
     "engine150c-stop-model=on;"
     "zr-primary-bank1-model=on;"

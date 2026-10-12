@@ -328,13 +328,12 @@ static bool z63_z9lab_lane0_ack_on;
  *     reads +0x44, writes it back and passes it as the event's argument.
  *     ../z9-qemu's later revision (deb3a75, raw-pipeline-1514-completion-
  *     model) found the same bit 3 completion after the RAW-derived writes
- *     in the ZR image.
+ *     in the ZR image; its raw-pipeline-1514-completion-model is on here.
  *
- * z63-lv-frame-done (default on) raises them with the frame's other bits:
- * B0..B2 bit 12; FRECT_LV, while its gate is open, bit 27 and, on the
- * third frame since the gate opened and every fourth after, bit 29; E bit
- * 0 at the first frame after it is enabled; MIPU_LV bit 3, through the
- * model's own +0x44 pending, +0x40 mask and W1C. And it makes its frames
+ * z63-lv-frame-done (default on) raises the others with the frame's
+ * bits: B0..B2 bit 12; FRECT_LV, while its gate is open, bit 27 and, on
+ * the third frame since the gate opened and every fourth after, bit 29;
+ * E bit 0 at the first frame after it is enabled. And it makes its frames
  * on the capture tick of the sensor's frame timing -- the tick that also
  * delivers the frame's statistics and engine 0x150c's bit 2 -- instead of
  * on a 33.3 ms clock of its own: the sensor-mode cycle below turns capture

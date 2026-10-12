@@ -18272,6 +18272,25 @@ static void z63_z9lab_pcie_init(NikonZ9State *s, DeviceState *gic,
  * asked for anything. That is done here by a timer instead of over QMP, with
  * the same period and the same two inputs; "z63-boundary-ms=0" turns it off.
  * The period is that tool's choice, not a measured sensor timing.
+ *
+ * The still capture needs two more of the block's inputs at that boundary.
+ * Its sensor stage 0x134 (sub_4116307C) clears flags 0x405000 of
+ * 0xA04CE0DA0 and waits, up to 150 ms, for all three of them
+ * (sub_4116C4EC -> sub_40D32750, flag mode 2, which the kernel's
+ * sub_4017FBDC treats as AND; mode 1 is OR): 0x1000 is aux0 status bit 0
+ * (ISR sub_40C29C98, event 0x41190402, sub_4115CD10) -- the input above;
+ * 0x4000 is aux1's, the second bank at 0x15085400 (ISR sub_40C29D34,
+ * event 0x41190404); and 0x400000 is global0 status bit 26 (the global0
+ * callback sub_4115C8A4), which the firmware enables in its mask
+ * (0xffe7feb7) from boot. Nothing produced the last two, so every release
+ * timed out there (log 0x5070, code 0x134) and ended in camera error 0x40.
+ * With event1508-aux1-model the boundary also sets the aux1 bits the
+ * firmware has unmasked (+0x50c, bits 0..1); with
+ * event1508-global0-bit26-model it also sets global0 bit 26 (../z9-qemu's
+ * opt-in, there an injected input: "original ZR subscriber notifies
+ * 400000" -- the ZR shares this body's sensor). DECLARED, both: that they
+ * come with the frame boundary, every frame, is a choice; what the part
+ * signals with them is not known.
  */
 typedef struct Z63Z9Boundary {
     NikonZ9State *s;
@@ -18431,6 +18450,7 @@ static void z63_z9lab_boundary_tick(void *opaque)
     Z63Z9Boundary *b = opaque;
     NikonZ9State *s = b->s;
     unsigned mask = s->event_capture_config_1508[0][0x10c / 4] & 3;
+    unsigned mask1 = s->event_capture_config_1508[1][0x10c / 4] & 3;
 
     s->event_global1_pending |= 0x80;
     s->event_global1_inputs++;
@@ -18440,6 +18460,16 @@ static void z63_z9lab_boundary_tick(void *opaque)
         s->event_aux0_inputs++;
         event_aux0_update_irq(s);
         b->aux_deliveries++;
+    }
+    if (s->event1508_aux1_model && mask1) {
+        s->event_aux1_pending |= mask1;
+        s->event_aux1_inputs++;
+        event_aux1_update_irq(s);
+    }
+    if (s->event1508_global0_model && s->event1508_global0_bit26_model) {
+        s->event_global0_pending |= 0x04000000;
+        s->event_global0_inputs++;
+        event_global0_update_irq(s);
     }
     z63_z9lab_150c_frame_end(b);
     z63_z9lab_150c_path2_end(b);

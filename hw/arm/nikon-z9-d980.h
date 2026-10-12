@@ -183,8 +183,10 @@ static void primary_d980_single_tick(void *opaque)
         s->primary_d980_single_frames++;
         if (s->z63_still) {
             /* z63-still-capture: the upper unit's frame ends with the
-             * still's data, +0x204 bit 6 (z9lab_attach.c.in). */
+             * still's data, +0x204 bit 6, and its +0x14 bit 0 says it
+             * was a capture's frame (z9lab_attach.c.in). */
             s->engine150c_bit6_pending |= 0x40;
+            s->engine_150c_primary[0x14 / 4] |= 1;
             s->z63_still_ends++;
             engine150c_stop_irq_update(s);
         }

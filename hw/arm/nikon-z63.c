@@ -593,6 +593,7 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 #include "hw/arm/nikon-z63-exs1784.h"
 #include "hw/arm/nikon-z63-blk15d8.h"
 #include "hw/arm/nikon-z63-dsp1c80.h"
+#include "hw/arm/nikon-z63-dspipc.h"   /* their mailboxes */
 #include "hw/arm/nikon-z63-dsp1b80.h"
 #include "hw/arm/nikon-z63-spibus.h"
 static uint64_t z63_current_pc(void);
@@ -4282,6 +4283,9 @@ static void z63_init(MachineState *machine)
                            Z63_DSP1C80_SIZE, z63_dsp1c80_offsets,
                            ARRAY_SIZE(z63_dsp1c80_offsets));
     }
+    /* Their mailboxes, and a boot message from each (nikon-z63-dspipc.h). */
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(z63_dspipc) != ARRAY_SIZE(s->dsp1c80));
+    z63_dspipc_init(OBJECT(machine), sysmem, s->gic, s->dsp1c80);
 
     s->storage.caps_stub = s->storage_caps_stub;
     z63_create_storage(&s->storage, OBJECT(machine), sysmem);

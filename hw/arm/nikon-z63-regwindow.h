@@ -56,6 +56,12 @@ typedef struct Z63RegWindow {
     uint32_t *words;
     unsigned long *modelled;    /* indexed by (addr % stride) / 4 */
     bool dense;                 /* the whole span is storage; see below */
+    /* A model that needs to see one register's writes without owning the
+     * block (nikon-z63-dspipc.h watches a DSP's reset release): called
+     * after each stored write, with the window offset. Storage stays the
+     * answer to every read. */
+    void (*write_hook)(void *opaque, hwaddr off, uint32_t value);
+    void *write_hook_opaque;
 } Z63RegWindow;
 
 /*
@@ -127,6 +133,9 @@ static void z63_regwindow_write(void *opaque, hwaddr addr, uint64_t value,
         return;
     }
     w->words[addr / 4] = value;
+    if (w->write_hook) {
+        w->write_hook(w->write_hook_opaque, addr, value);
+    }
 }
 
 static const MemoryRegionOps z63_regwindow_ops = {

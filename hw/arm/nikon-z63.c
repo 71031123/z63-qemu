@@ -821,6 +821,7 @@ typedef struct NikonZ63State {
     char *z9_capture_props;
     char *z9_capture_raw;
     char *mcu_keys;              /* held keys, nikon-z63-mcu.h */
+    char *mcu_rtc;               /* the MCU's calendar at power-on */
     QEMUTimer *li_wait_timer;
     Z63Hdmi hdmi;              /* HDMI transmitter, 0x15496000 */
     Z63Usb usb;                /* DWC3 USB device, 0x17880000 */
@@ -4385,6 +4386,10 @@ static void z63_init(MachineState *machine)
         z63_stm32_init(&s->real_mcu, OBJECT(machine), s->mcu_image, NULL,
                        &error_fatal);
         s->real_mcu_built = true;
+        /* Its clock: running and set, by default (nikon-z63-stm32.h). */
+        if (!z63_stm32_rtc_option(&s->real_mcu, s->mcu_rtc, &error_fatal)) {
+            return;
+        }
         /* The real MCU replaces the synthetic peer, and mcu-peer=on is only
          * a default: until this line the GPIO block's peer overlay answered
          * the EXPEED's port reads from an object nothing had initialised,
@@ -4752,6 +4757,7 @@ static void z63_machine_instance_init(Object *obj)
      * (error 0x1EA7). Nothing answers on the line itself; what the battery
      * would say is a separate matter. Overridable with mcu-pins=. */
     s->mcu_pins = g_strdup("D13=1");
+    s->mcu_rtc = g_strdup("host");
     /* Write-only serial devices (nikon-z63-sio.h): 9 is the rear panel;
      * 8 is the image sensor's control port -- logical serial channel 6
      * (sub_4115B8FC: sub_40C0040C(6)), chip select on the GPIO behind
@@ -5004,6 +5010,20 @@ static void z63_prop_set_imu_mg(Object *obj, const char *value, Error **errp)
 static char *z63_prop_get_mcu_keys(Object *obj, Error **errp)
 {
     return g_strdup(NIKON_Z63(obj)->mcu_keys ? NIKON_Z63(obj)->mcu_keys : "");
+}
+
+static char *z63_prop_get_mcu_rtc(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->mcu_rtc);
+}
+
+static void z63_prop_set_mcu_rtc(Object *obj, const char *value,
+                                 Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->mcu_rtc);
+    s->mcu_rtc = g_strdup(value);
 }
 
 static void z63_prop_set_mcu_keys(Object *obj, const char *value,
@@ -5378,6 +5398,14 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "The posture sensor's input, x:y:z in milligravity; default 0:0:1000, "
         "a body at rest. Settable at run time with qom-set. See "
         "nikon-z63-imu.h.");
+    object_class_property_add_str(oc, "mcu-rtc", z63_prop_get_mcu_rtc,
+                                  z63_prop_set_mcu_rtc);
+    object_class_property_set_description(oc, "mcu-rtc",
+        "The body MCU's clock at power-on, with mcu-image=: host (QEMU's "
+        "RTC time, the default), YYYY-MM-DDTHH:MM:SS, or unset -- a "
+        "calendar that has stopped, as with a flat clock battery, which "
+        "the camera answers with its default time and the clock-not-set "
+        "warning. See nikon-z63-stm32.h.");
     object_class_property_add_str(oc, "mcu-keys",
                                   z63_prop_get_mcu_keys,
                                   z63_prop_set_mcu_keys);

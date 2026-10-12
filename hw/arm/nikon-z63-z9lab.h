@@ -73,8 +73,16 @@
  * event1508-global0-bit10-model for its W1C: the sensor interface's lane-0
  * request (+0x38 = 1) acknowledged on global0 bit 10, which the sensor
  * module's stop before a live-view restart waits 150 ticks for (camera
- * error 0x40 on timeout; see the attachment section). -machine
- * z9-capture-props= replaces the list
+ * error 0x40 on timeout; see the attachment section). After those come
+ * ../z9-qemu's capture models, its capture profile's list, and
+ * z63-still-capture: a release takes the still through engine 0x150c, the
+ * D980 writer, 0x153, 0x151, the 0x1543 NV16 outputs and the JPEG cores,
+ * and the camera's own record path writes DCIM/xxxNZ6_3/DSC_nnnn.JPG to
+ * the card (-machine cfexpress=on and an NVMe drive on dw-pcie). It does
+ * so with the shutter type (custom setting d6) at "electronic shutter";
+ * at "auto", "mechanical" and "electronic front-curtain" the image takes a
+ * path this board does not complete yet (git log, "the still's capture
+ * job ends"). -machine z9-capture-props= replaces the list
  * (items separated by ';'). The statistics and RAW models need an
  * NZ9RAW1 Bayer file: -machine z9-capture-raw=<path>; z63-tools/make_raw.py
  * writes a synthetic one. That picture is an input chosen for the run, not
@@ -147,7 +155,46 @@ static const char z63_z9lab_default_props[] =
     "z63-150c-frame-end=on;"
     "z63-150c-path2-end=on;"
     "z63-sensor-vd=on;"
-    "z63-1508-lane0-ack=on";
+    "z63-1508-lane0-ack=on;"
+    /* The still: ../z9-qemu's capture models (its capture profile's list)
+     * and z63-still-capture (attachment section). */
+    "event1508-secondary-timing-model=on;"
+    "primary-d980-config-model=on;"
+    "primary-d980-stream-model=on;"
+    "engine152c-config-model=on;"
+    "engine152c-request-model=on;"
+    "engine151-raw-output-model=on;"
+    "engine1544-config-model=on;"
+    "engine1544-neutral-copy-model=on;"
+    "engine1540-descriptors-model=on;"
+    "engine1540-parameters-model=on;"
+    "engine1540-control-model=on;"
+    "engine1540-frame-pass-model=on;"
+    "primary-stopped-source-reset-model=on;"
+    "primary-reset-parameter-retention-model=on;"
+    "primary20-empty-reset-model=on;"
+    "primary-d980-packed14-model=on;"
+    "primary-d980-single-frame-model=on;"
+    "primary-d980-source-notify-model=on;"
+    "raw-source-boundary-model=on;"
+    "primary-d980-prepared-start-model=on;"
+    "primary-d980-channel-boundary-model=on;"
+    "primary-capture-direct-stop-model=on;"
+    "engine1543-capture-control-model=on;"
+    "engine15e2-config-model=on;"
+    "engine153-config-model=on;"
+    "engine153-inplace-identity-model=on;"
+    "engine151-capture-pixels-model=on;"
+    "engine151-average-result-model=on;"
+    "engine15e2-jpeg-model=on;"
+    "engine15e2-deferred-input-model=on;"
+    "engine15e2-limit-disabled-model=on;"
+    "engine15e2-result474-model=on;"
+    "engine15e2-preflight-model=on;"
+    "capture-nv16-pipeline-model=on;"
+    "engine1542-ram-input-control-model=on;"
+    "capture-thumbnail-nv16-model=on;"
+    "z63-still-capture=on";
 
 #define Z63_Z9LAB_LO 0x15000000ULL
 #define Z63_Z9LAB_HI 0x16100000ULL

@@ -299,6 +299,89 @@ edit("""    raw_quiescent |= s->primary_stopped_source_reset_model &&
                      !s->event_timing_active;
     raw_quiescent |= s->z63_still;      /* z63-still-capture */
 """)
+edit("""        s->primary_reset_parameter_retained = s->primary_reset_parameter_retention_model ?
+            (s->engine150c_configured & 6) : 0;
+""", """        /* z63-still-capture: every submitted unit keeps its parameters
+         * across the reset; this image may submit the still's units before
+         * its bounded reset and commit them after it. */
+        s->primary_reset_parameter_retained = s->primary_reset_parameter_retention_model ?
+            (s->engine150c_configured & (s->z63_still ? ~0u : 6)) : 0;
+""")
+edit("""    unsigned j = i - 10, mode = value & 3;
+    if (value & ~0x103u ||
+        (mode == 1 && (!engine1543_ready(s, j) || s->engine1543_active[j])) ||
+        (mode == 3 && s->engine1543_active[j])) {
+        unknown_access(s, addr, value, 4, true);
+        return true;
+    }
+""", """    unsigned j = i - 10, mode = value & 3;
+    /* z63-still-capture: the still's instance ends each capture held (2)
+     * and is never stopped (0); held, it has stopped at its frame boundary,
+     * and the next still's mode 3 re-arms it. */
+    bool z63_rearm = s->z63_still && mode == 3 && s->engine1543_held[j];
+    if (value & ~0x103u ||
+        (mode == 1 && (!engine1543_ready(s, j) || s->engine1543_active[j])) ||
+        (mode == 3 && s->engine1543_active[j] && !z63_rearm)) {
+        unknown_access(s, addr, value, 4, true);
+        return true;
+    }
+    if (z63_rearm) {
+        s->engine1543_active[j] = s->engine1543_held[j] = false;
+    }
+""")
+# The JPEG model runs one job at a time on core 0 (0x15e20000); this image
+# starts its next still's main encode on core 1 (0x15e21000, JPEG_1). The job
+# state stays single -- overlapping jobs are still refused -- and belongs to
+# the core whose start claimed it.
+edit("    qemu_irq engine15e2_jpeg_irq;\n",
+     "    qemu_irq engine15e2_jpeg_irq;\n"
+     "    qemu_irq engine15e2_jpeg_irq1;          /* z63-still-capture: JPEG_1 */\n"
+     "    unsigned engine15e2_jpeg_bank;          /* the core that owns the job */\n")
+edit("s->engine15e2_config[0]", "s->engine15e2_config[s->engine15e2_jpeg_bank]", 18)
+edit("""static void engine15e2_jpeg_irq_update(NikonZ9State *s)
+{
+    if (s->engine15e2_jpeg_irq) {
+        qemu_set_irq(s->engine15e2_jpeg_irq,
+            !!(s->engine15e2_jpeg_pending & s->engine15e2_config[s->engine15e2_jpeg_bank][0x484 / 4]));
+    }
+}
+""", """static void engine15e2_jpeg_irq_update(NikonZ9State *s)
+{
+    /* z63-still-capture: the job's core raises its own line. */
+    qemu_irq line = s->engine15e2_jpeg_bank ? s->engine15e2_jpeg_irq1 :
+                                              s->engine15e2_jpeg_irq;
+    if (line) {
+        qemu_set_irq(line,
+            !!(s->engine15e2_jpeg_pending & s->engine15e2_config[s->engine15e2_jpeg_bank][0x484 / 4]));
+    }
+}
+""")
+edit("    if (off == 0x474 && s->engine15e2_result474_model && b == 0) {\n",
+     "    if (off == 0x474 && s->engine15e2_result474_model && b == s->engine15e2_jpeg_bank) {\n")
+edit("""    if (!s->engine15e2_jpeg_model || b != 0 ||
+        (off != 0x20 && off != 0x2c && off != 0x470 && off != 0x480)) { return false; }
+""", """    if (!s->engine15e2_jpeg_model || b != s->engine15e2_jpeg_bank ||
+        (off != 0x20 && off != 0x2c && off != 0x470 && off != 0x480)) { return false; }
+""")
+edit("""    if (!s->engine15e2_jpeg_model || b != 0) { return false; }
+""", """    if (s->z63_still && b <= 1 && b != s->engine15e2_jpeg_bank && off == 4 && value == 1 &&
+        !s->engine15e2_jpeg_requested && !s->engine15e2_jpeg_pending && !s->engine15e2_jpeg_core) {
+        s->engine15e2_jpeg_bank = b;    /* z63-still-capture: this core takes the job */
+    }
+    if (!s->engine15e2_jpeg_model || b != s->engine15e2_jpeg_bank) { return false; }
+""")
+edit("""    if (s->engine15e2_jpeg_model && b == 0 &&
+        (off == 0x484 || off == 0x490 || off == 0x494)) {
+""", """    if (s->engine15e2_jpeg_model && (b == 0 || (s->z63_still && b == 1)) &&
+        (off == 0x484 || off == 0x490 || off == 0x494)) {
+""")
+edit("""    if (s->engine15e2_jpeg_model && b == 0 &&
+        (s->engine15e2_jpeg_requested || s->engine15e2_jpeg_pending) && off != 0x484) {
+""", """    if (s->engine15e2_jpeg_model && b == s->engine15e2_jpeg_bank &&
+        (s->engine15e2_jpeg_requested || s->engine15e2_jpeg_pending) && off != 0x484) {
+""")
+edit("    if (s->engine15e2_jpeg_model && b == 0 && off == 0x484) { engine15e2_jpeg_irq_update(s); }\n",
+     "    if (s->engine15e2_jpeg_model && b == s->engine15e2_jpeg_bank && off == 0x484) { engine15e2_jpeg_irq_update(s); }\n")
 edit("""            bool idle_ok = s->primary_reset_idle_stop_model && s->primary_reset_count &&
                 !s->primary_reset_stage && !s->event_timing_active &&
                 !(inactive & ~s->primary_reset_previous_units);
@@ -476,6 +559,15 @@ dedit("""    if (!s->primary_d980_single_model || channel || previous != 2 || va
         s->primary_reset_stage || (s->event_timing_active && !s->z63_still)) {
 """)
 
+# nikon-z9-capture-nv16.h: the JPEG source check reads the core that owns
+# the job (8).
+nv16 = (src / "nikon-z9-capture-nv16.h").read_text()
+old = "    const uint32_t *c = s->engine15e2_config[0];\n"
+if nv16.count(old) != 1:
+    sys.exit("nikon-z9-capture-nv16.h: expected 1 match, found %d" % nv16.count(old))
+nv16 = nv16.replace(old, "    const uint32_t *c = s->engine15e2_config[s->engine15e2_jpeg_bank];\n")
+(tree / "hw/arm/nikon-z9-capture-nv16.h").write_text(nv16)
+
 attach = (here / "z9lab_attach.c.in").read_text()
 (tree / "hw/arm/nikon-z63-z9lab.c").write_text(head + lab + attach)
 (tree / "hw/arm/nikon-z9-pixels.h").write_text(pixels)
@@ -491,7 +583,7 @@ for old, new, n in (("MACHINE(s)->ram_size", "s->ram_size", 2),
 (tree / "hw/arm/nikon-z9-pcie.h").write_text(pcie)
 for header in sorted(src.glob("nikon-*.h")):
     if header.name not in ("nikon-z9-pixels.h", "nikon-z9-pcie.h",
-                           "nikon-z9-d980.h"):
+                           "nikon-z9-d980.h", "nikon-z9-capture-nv16.h"):
         (tree / "hw/arm" / header.name).write_bytes(header.read_bytes())
 print("wrote hw/arm/nikon-z63-z9lab.c (source sha256 %s) and the model "
       "headers" % sha)

@@ -501,6 +501,8 @@ struct NikonZ9State {
     bool engine15e2_deferred_input_model, engine15e2_deferred_failed;
     uint64_t engine15e2_deferred_waits, engine15e2_deferred_notifications;
     qemu_irq engine15e2_jpeg_irq;
+    qemu_irq engine15e2_jpeg_irq1;          /* z63-still-capture: JPEG_1 */
+    unsigned engine15e2_jpeg_bank;          /* the core that owns the job */
     uint32_t engine15e2_jpeg_pending, engine15e2_jpeg_core;
     uint64_t engine15e2_jpeg_requests, engine15e2_jpeg_jobs, engine15e2_jpeg_bytes;
     uint64_t engine15e2_jpeg_input_bytes, engine15e2_jpeg_acks, engine15e2_jpeg_core_acks;
@@ -9821,8 +9823,11 @@ static bool primary_bounded_reset_write(NikonZ9State *s, hwaddr addr,
         }
         s->engine150c_idle_stop_requested = 0;
         s->primary_idle_direct_done = 0;
+        /* z63-still-capture: every submitted unit keeps its parameters
+         * across the reset; this image may submit the still's units before
+         * its bounded reset and commit them after it. */
         s->primary_reset_parameter_retained = s->primary_reset_parameter_retention_model ?
-            (s->engine150c_configured & 6) : 0;
+            (s->engine150c_configured & (s->z63_still ? ~0u : 6)) : 0;
         if (s->primary_reset_parameter_retained) { s->primary_reset_parameter_retention_events++; }
         s->engine150c_active = s->engine150c_latched = 0;
         s->engine150c_configured = s->primary_reset_parameter_retained;
@@ -12311,11 +12316,18 @@ static bool engine1543_control_write(NikonZ9State *s, unsigned i,
                                     hwaddr addr, uint64_t value)
 {
     unsigned j = i - 10, mode = value & 3;
+    /* z63-still-capture: the still's instance ends each capture held (2)
+     * and is never stopped (0); held, it has stopped at its frame boundary,
+     * and the next still's mode 3 re-arms it. */
+    bool z63_rearm = s->z63_still && mode == 3 && s->engine1543_held[j];
     if (value & ~0x103u ||
         (mode == 1 && (!engine1543_ready(s, j) || s->engine1543_active[j])) ||
-        (mode == 3 && s->engine1543_active[j])) {
+        (mode == 3 && s->engine1543_active[j] && !z63_rearm)) {
         unknown_access(s, addr, value, 4, true);
         return true;
+    }
+    if (z63_rearm) {
+        s->engine1543_active[j] = s->engine1543_held[j] = false;
     }
     if (s->capture_nv16_model && j == 1 && mode == 1 && !capture_nv16_prepare(s)) {
         unknown_access(s, addr, value, 4, true); return true;
@@ -13264,9 +13276,12 @@ static char *get_engine153_config_state(Object *obj, Error **errp)
 
 static void engine15e2_jpeg_irq_update(NikonZ9State *s)
 {
-    if (s->engine15e2_jpeg_irq) {
-        qemu_set_irq(s->engine15e2_jpeg_irq,
-            !!(s->engine15e2_jpeg_pending & s->engine15e2_config[0][0x484 / 4]));
+    /* z63-still-capture: the job's core raises its own line. */
+    qemu_irq line = s->engine15e2_jpeg_bank ? s->engine15e2_jpeg_irq1 :
+                                              s->engine15e2_jpeg_irq;
+    if (line) {
+        qemu_set_irq(line,
+            !!(s->engine15e2_jpeg_pending & s->engine15e2_config[s->engine15e2_jpeg_bank][0x484 / 4]));
     }
 }
 
@@ -13282,7 +13297,7 @@ static int engine15e2_owned_source(NikonZ9State *s)
     /* Original517 reads the same retained small RAM after its first commit.
      * This is another actual codec job, not another sensor generation. */
     if (s->engine15e2_preflight_model && s->capture_nv16_model && s->capture_nv16_jobs) {
-        const uint32_t *p = s->engine15e2_config[0];
+        const uint32_t *p = s->engine15e2_config[s->engine15e2_jpeg_bank];
         for (unsigned j = 0; j < 3; j++) {
             if (p[0x418 / 4] == s->capture_nv16_w[j] && p[0x41c / 4] == s->capture_nv16_h[j] &&
                 p[0x410 / 4] == s->capture_nv16_stride[j] &&
@@ -13292,7 +13307,7 @@ static int engine15e2_owned_source(NikonZ9State *s)
     }
     if (!s->engine15e2_preflight_model || !s->capture_thumbnail_model ||
         !s->capture_thumbnail_jobs || s->capture_thumbnail_failed) { return -1; }
-    const uint32_t *c = s->engine15e2_config[0];
+    const uint32_t *c = s->engine15e2_config[s->engine15e2_jpeg_bank];
     unsigned w = c[0x418 / 4], h = c[0x41c / 4], stride = c[0x410 / 4];
     unsigned active_h = s->capture_thumbnail_h;
     if (w != s->capture_thumbnail_w || h < active_h || h - active_h > 32 ||
@@ -13327,7 +13342,7 @@ static uint64_t engine15e2_source_generation(NikonZ9State *s, int owner)
 
 static bool engine15e2_jpeg_source_ready(NikonZ9State *s)
 {
-    const uint32_t *c = s->engine15e2_config[0];
+    const uint32_t *c = s->engine15e2_config[s->engine15e2_jpeg_bank];
     return engine15e2_owned_source(s) >= 0 || (s->engine151_capture_jobs &&
         s->engine15e2_jpeg_consumed_job != s->engine151_capture_jobs &&
         c[0x418 / 4] == s->engine151_capture_width &&
@@ -13342,7 +13357,7 @@ static bool engine15e2_jpeg_source_ready(NikonZ9State *s)
  * No allocator/firmware addresses or host-injected completion are used. */
 static bool engine15e2_limit_disabled_request(NikonZ9State *s)
 {
-    const uint32_t *c = s->engine15e2_config[0];
+    const uint32_t *c = s->engine15e2_config[s->engine15e2_jpeg_bank];
     int owner = engine15e2_owned_source(s);
     return s->engine15e2_limit_disabled_model &&
         c[0x404 / 4] == 2 && c[0x458 / 4] == 0 && (owner == 1 || owner == 2 || owner == 3);
@@ -13350,7 +13365,7 @@ static bool engine15e2_limit_disabled_request(NikonZ9State *s)
 
 static bool engine15e2_jpeg_request(NikonZ9State *s)
 {
-    const uint32_t *c = s->engine15e2_config[0];
+    const uint32_t *c = s->engine15e2_config[s->engine15e2_jpeg_bank];
     unsigned w = c[0x418 / 4], h = c[0x41c / 4], stride = c[0x410 / 4];
     uint64_t y = (uint64_t)c[0x430 / 4] << 4;
     uint64_t uv = (uint64_t)c[0x434 / 4] << 4;
@@ -13396,7 +13411,7 @@ static bool engine15e2_jpeg_request(NikonZ9State *s)
 
 static bool engine15e2_jpeg_pixels(NikonZ9State *s)
 {
-    const uint32_t *c = s->engine15e2_config[0];
+    const uint32_t *c = s->engine15e2_config[s->engine15e2_jpeg_bank];
     unsigned w = c[0x418 / 4], h = c[0x41c / 4], stride = c[0x410 / 4];
     uint64_t y = (uint64_t)c[0x430 / 4] << 4;
     uint64_t uv = (uint64_t)c[0x434 / 4] << 4;
@@ -13457,7 +13472,7 @@ static bool engine15e2_jpeg_pixels(NikonZ9State *s)
     s->engine15e2_jpeg_capacity = capacity; s->engine15e2_jpeg_width = w;
     s->engine15e2_jpeg_height = h; s->engine15e2_jpeg_stride = stride;
     s->engine15e2_jpeg_requested = false; s->engine15e2_jpeg_result_valid = true;
-    s->engine15e2_config[0][4 / 4] = 0;
+    s->engine15e2_config[s->engine15e2_jpeg_bank][4 / 4] = 0;
     /* Original ISR maps raw bit27/core2c bit31 to flag1, bit15 to flag20000,
      * bit14 to flag40000. Its combined60001 subscription is a functional
      * completion convention, asserted only after real encoded RAM output.
@@ -13474,8 +13489,8 @@ static bool engine15e2_jpeg_pixels(NikonZ9State *s)
 static void engine15e2_deferred_input_notify(NikonZ9State *s)
 {
     if (!s->engine15e2_deferred_input_model || !s->engine15e2_jpeg_requested ||
-        s->engine15e2_deferred_failed || s->engine15e2_config[0][0x400 / 4] != 0x4000 ||
-        s->engine15e2_config[0][0x404 / 4] != 0x4000) { return; }
+        s->engine15e2_deferred_failed || s->engine15e2_config[s->engine15e2_jpeg_bank][0x400 / 4] != 0x4000 ||
+        s->engine15e2_config[s->engine15e2_jpeg_bank][0x404 / 4] != 0x4000) { return; }
     s->engine15e2_deferred_notifications++;
     if (!engine15e2_jpeg_source_ready(s)) { return; }
     if (!engine15e2_jpeg_pixels(s)) {
@@ -13504,8 +13519,8 @@ static char *get_engine15e2_deferred_input_state(Object *obj, Error **errp)
 {
     NikonZ9State *s = NIKON_Z9_LAB(obj);
     bool waiting = s->engine15e2_deferred_input_model && s->engine15e2_jpeg_requested &&
-        s->engine15e2_config[0][0x400 / 4] == 0x4000 &&
-        s->engine15e2_config[0][0x404 / 4] == 0x4000 && !engine15e2_jpeg_source_ready(s);
+        s->engine15e2_config[s->engine15e2_jpeg_bank][0x400 / 4] == 0x4000 &&
+        s->engine15e2_config[s->engine15e2_jpeg_bank][0x404 / 4] == 0x4000 && !engine15e2_jpeg_source_ready(s);
     return g_strdup_printf("{\"enabled\":%s,\"waiting_for_source\":%s,\"failed\":%s,"
         "\"waits\":%" PRIu64 ",\"producer_notifications\":%" PRIu64 ","
         "\"physical_timing_verified\":false,\"native_file_saved\":false,"
@@ -13521,7 +13536,7 @@ static bool engine15e2_jpeg_read(NikonZ9State *s, unsigned b, unsigned off,
     /* Original encode ISR copies474 into opaque packet84 when packet+c/d
      * is nonzero. Opt-in functional units: real completed stream bytes;
      * physical counter units are unproved. Not a guessed success constant. */
-    if (off == 0x474 && s->engine15e2_result474_model && b == 0) {
+    if (off == 0x474 && s->engine15e2_result474_model && b == s->engine15e2_jpeg_bank) {
         if (size != 4 || !s->engine15e2_jpeg_result_valid ||
             s->engine15e2_jpeg_capacity != 0) {
             unknown_access(s, 0x15e20000 + off, 0, size, false);
@@ -13529,7 +13544,7 @@ static bool engine15e2_jpeg_read(NikonZ9State *s, unsigned b, unsigned off,
         }
         *value = s->engine15e2_jpeg_last_bytes; return true;
     }
-    if (!s->engine15e2_jpeg_model || b != 0 ||
+    if (!s->engine15e2_jpeg_model || b != s->engine15e2_jpeg_bank ||
         (off != 0x20 && off != 0x2c && off != 0x470 && off != 0x480)) { return false; }
     if (size != 4 || ((off == 0x20 || off == 0x470) && !s->engine15e2_jpeg_result_valid)) {
         unknown_access(s, 0x15e20000 + off, 0, size, false); *value = 0; return true;
@@ -13543,7 +13558,11 @@ static bool engine15e2_jpeg_read(NikonZ9State *s, unsigned b, unsigned off,
 static bool engine15e2_jpeg_write(NikonZ9State *s, unsigned b, unsigned off,
                                  uint64_t value, unsigned size)
 {
-    if (!s->engine15e2_jpeg_model || b != 0) { return false; }
+    if (s->z63_still && b <= 1 && b != s->engine15e2_jpeg_bank && off == 4 && value == 1 &&
+        !s->engine15e2_jpeg_requested && !s->engine15e2_jpeg_pending && !s->engine15e2_jpeg_core) {
+        s->engine15e2_jpeg_bank = b;    /* z63-still-capture: this core takes the job */
+    }
+    if (!s->engine15e2_jpeg_model || b != s->engine15e2_jpeg_bank) { return false; }
     if (off == 0x480 || off == 0x2c) {
         if (size != 4) { goto invalid; }
         if (off == 0x480) {
@@ -13564,28 +13583,28 @@ static bool engine15e2_jpeg_write(NikonZ9State *s, unsigned b, unsigned off,
         }
         s->engine15e2_deferred_failed = false;
         s->engine15e2_jpeg_requested = true; s->engine15e2_jpeg_result_valid = false;
-        s->engine15e2_config[0][1] = 1; s->engine15e2_jpeg_requests++;
+        s->engine15e2_config[s->engine15e2_jpeg_bank][1] = 1; s->engine15e2_jpeg_requests++;
         return true;
     }
     if (off == 4 && (value == 0x80000000 || value == 0x80000001)) {
         if (size != 4 || s->engine15e2_jpeg_requested || s->engine15e2_jpeg_pending || s->engine15e2_jpeg_core) { goto invalid; }
         s->engine15e2_jpeg_result_valid = false;
-        s->engine15e2_config[0][1] = 0; s->engine15e2_idle_resets[0]++;
+        s->engine15e2_config[s->engine15e2_jpeg_bank][1] = 0; s->engine15e2_idle_resets[0]++;
         return true;
     }
     if ((off == 0x400 || off == 0x404) &&
         (value == 0x4000 || (engine15e2_limit_disabled_request(s) &&
             ((off == 0x404 && value == 0x4002) || (off == 0x400 && value == 0x4020))))) {
         bool no_limit = engine15e2_limit_disabled_request(s);
-        uint32_t scale_bits = s->engine15e2_config[0][0x400 / 4] & 0x30;
+        uint32_t scale_bits = s->engine15e2_config[s->engine15e2_jpeg_bank][0x400 / 4] & 0x30;
         uint32_t initial = no_limit ? (off == 0x404 ? 2 : scale_bits) : 0;
         if (size != 4 || !s->engine15e2_jpeg_requested ||
-            value != (initial | 0x4000) || s->engine15e2_config[0][off / 4] != initial ||
-            (off == 0x404 && s->engine15e2_config[0][0x400 / 4] != (0x4000 | (no_limit ? scale_bits : 0)))) { goto invalid; }
+            value != (initial | 0x4000) || s->engine15e2_config[s->engine15e2_jpeg_bank][off / 4] != initial ||
+            (off == 0x404 && s->engine15e2_config[s->engine15e2_jpeg_bank][0x400 / 4] != (0x4000 | (no_limit ? scale_bits : 0)))) { goto invalid; }
         if (off == 0x404 &&
             !(s->engine15e2_deferred_input_model && !engine15e2_jpeg_source_ready(s)) &&
             !engine15e2_jpeg_pixels(s)) { goto invalid; }
-        s->engine15e2_config[0][off / 4] = value;
+        s->engine15e2_config[s->engine15e2_jpeg_bank][off / 4] = value;
         engine15e2_jpeg_irq_update(s); return true;
     }
     return false;
@@ -13728,7 +13747,7 @@ static bool engine15e2_config_read(NikonZ9State *s, hwaddr addr,
     unsigned b, off; uint32_t mask; bool readable;
     if (!engine15e2_config_register(s, addr, &b, &off, &mask, &readable)) { return false; }
     if (engine15e2_jpeg_read(s, b, off, size, value)) { return true; }
-    if (s->engine15e2_jpeg_model && b == 0 &&
+    if (s->engine15e2_jpeg_model && (b == 0 || (s->z63_still && b == 1)) &&
         (off == 0x484 || off == 0x490 || off == 0x494)) {
         if (size != 4) {
             unknown_access(s, addr, 0, size, false); *value = 0;
@@ -13753,7 +13772,7 @@ static bool engine15e2_config_write(NikonZ9State *s, hwaddr addr,
     unsigned b, off; uint32_t mask; bool readable;
     if (!engine15e2_config_register(s, addr, &b, &off, &mask, &readable)) { return false; }
     if (engine15e2_jpeg_write(s, b, off, value, size)) { return true; }
-    if (s->engine15e2_jpeg_model && b == 0 &&
+    if (s->engine15e2_jpeg_model && b == s->engine15e2_jpeg_bank &&
         (s->engine15e2_jpeg_requested || s->engine15e2_jpeg_pending) && off != 0x484) {
         unknown_access(s, addr, value, size, true); return true;
     }
@@ -13771,7 +13790,7 @@ static bool engine15e2_config_write(NikonZ9State *s, hwaddr addr,
     }
     s->engine15e2_config[b][off / 4] = value;
     s->engine15e2_config_writes[b]++;
-    if (s->engine15e2_jpeg_model && b == 0 && off == 0x484) { engine15e2_jpeg_irq_update(s); }
+    if (s->engine15e2_jpeg_model && b == s->engine15e2_jpeg_bank && off == 0x484) { engine15e2_jpeg_irq_update(s); }
     fprintf(stderr, "Z9_15E2_CONFIG bank=%u offset=%x value=%" PRIx64
         "; no codec processing/completion\n", b, off, value);
     return true;
@@ -18694,12 +18713,31 @@ static void z63_z9lab_lane0_ack(NikonZ9State *s)
  *     The capture job's own upper configuration is empty. So the still's
  *     frame end also sets +0x14 bit 0, until the next configuration of
  *     the upper writes it again; bit 6 then ends the capture job, whose
- *     completion (0x41D0001, sub_410B05A8) is the front end's flag 0x4000.
+ *     completion (0x41D0001, sub_410B05A8) is the front end's flag 0x4000;
+ *   - the still's units are submitted (0x150c0060) either before or after
+ *     the bounded reset, depending on task timing, and committed after it
+ *     with no new submission. The model kept only units 2 and 4 across a
+ *     reset (../z9-qemu's retention, observed there for those two) and
+ *     refused the commit otherwise; every submitted unit now keeps its
+ *     parameters;
+ *   - the still's 0x1543 output instance (0x15432000) ends each capture
+ *     held (0x102) and is never stopped (0x100); the next still's mode 3
+ *     (0x103) found it active and was refused, which stops the machine.
+ *     Held, it has stopped at its frame boundary; mode 3 re-arms it;
+ *   - the JPEG model runs one job on core 0 (0x15e20000, JPEG_0); this
+ *     image encodes alternate stills on core 1 (0x15e21000, JPEG_1, INTID
+ *     122). The job state stays single -- overlapping jobs are refused as
+ *     before -- and belongs to the core whose start (+4 = 1) claimed it,
+ *     with that core's registers and interrupt line.
+ * With these, and the shutter type at "electronic shutter" (custom setting
+ * d6), a release ends in DCIM/xxxNZ6_3/DSC_nnnn.JPG on the card, release
+ * after release, and live view resumes.
  *
  * DECLARED: when the still frame arrives, that its frame end comes with
  * it, and that it marks a capture's frame (+0x14 bit 0) in place of the
- * missing parameter. The edits are in import_z9lab.py (section 8) and
- * nikon-z9-d980.h.
+ * missing parameter; that a reset keeps submitted parameters; that a held
+ * capture instance has stopped. The edits are in import_z9lab.py (section
+ * 8), nikon-z9-d980.h and nikon-z9-capture-nv16.h.
  */
 
 Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
@@ -18887,6 +18925,8 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
     }
     if (s->engine15e2_jpeg_model) {
         s->engine15e2_jpeg_irq = qdev_get_gpio_in(gic, 121 - 32);
+        /* z63-still-capture: the second core, JPEG_1 (SPI 90) */
+        s->engine15e2_jpeg_irq1 = qdev_get_gpio_in(gic, 122 - 32);
     }
     s->event_secondary_timing_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, event_secondary_timing_expire, s);

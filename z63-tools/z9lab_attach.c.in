@@ -492,12 +492,31 @@ static void z63_z9lab_lane0_ack(NikonZ9State *s)
  *     The capture job's own upper configuration is empty. So the still's
  *     frame end also sets +0x14 bit 0, until the next configuration of
  *     the upper writes it again; bit 6 then ends the capture job, whose
- *     completion (0x41D0001, sub_410B05A8) is the front end's flag 0x4000.
+ *     completion (0x41D0001, sub_410B05A8) is the front end's flag 0x4000;
+ *   - the still's units are submitted (0x150c0060) either before or after
+ *     the bounded reset, depending on task timing, and committed after it
+ *     with no new submission. The model kept only units 2 and 4 across a
+ *     reset (../z9-qemu's retention, observed there for those two) and
+ *     refused the commit otherwise; every submitted unit now keeps its
+ *     parameters;
+ *   - the still's 0x1543 output instance (0x15432000) ends each capture
+ *     held (0x102) and is never stopped (0x100); the next still's mode 3
+ *     (0x103) found it active and was refused, which stops the machine.
+ *     Held, it has stopped at its frame boundary; mode 3 re-arms it;
+ *   - the JPEG model runs one job on core 0 (0x15e20000, JPEG_0); this
+ *     image encodes alternate stills on core 1 (0x15e21000, JPEG_1, INTID
+ *     122). The job state stays single -- overlapping jobs are refused as
+ *     before -- and belongs to the core whose start (+4 = 1) claimed it,
+ *     with that core's registers and interrupt line.
+ * With these, and the shutter type at "electronic shutter" (custom setting
+ * d6), a release ends in DCIM/xxxNZ6_3/DSC_nnnn.JPG on the card, release
+ * after release, and live view resumes.
  *
  * DECLARED: when the still frame arrives, that its frame end comes with
  * it, and that it marks a capture's frame (+0x14 bit 0) in place of the
- * missing parameter. The edits are in import_z9lab.py (section 8) and
- * nikon-z9-d980.h.
+ * missing parameter; that a reset keeps submitted parameters; that a held
+ * capture instance has stopped. The edits are in import_z9lab.py (section
+ * 8), nikon-z9-d980.h and nikon-z9-capture-nv16.h.
  */
 
 Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
@@ -685,6 +704,8 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
     }
     if (s->engine15e2_jpeg_model) {
         s->engine15e2_jpeg_irq = qdev_get_gpio_in(gic, 121 - 32);
+        /* z63-still-capture: the second core, JPEG_1 (SPI 90) */
+        s->engine15e2_jpeg_irq1 = qdev_get_gpio_in(gic, 122 - 32);
     }
     s->event_secondary_timing_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, event_secondary_timing_expire, s);

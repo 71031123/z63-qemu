@@ -176,7 +176,7 @@ static void capture_nv16_try(NikonZ9State *s)
 static int capture_nv16_jpeg_owner(NikonZ9State *s)
 {
     if (!s->capture_nv16_model || !s->capture_nv16_jobs) { return -1; }
-    const uint32_t *c = s->engine15e2_config[0];
+    const uint32_t *c = s->engine15e2_config[s->engine15e2_jpeg_bank];
     for (unsigned j = 0; j < 3; j++) {
         if (s->capture_nv16_jpeg_consumed[j] != s->capture_nv16_jobs &&
             c[0x418 / 4] == s->capture_nv16_w[j] && c[0x41c / 4] == s->capture_nv16_h[j] &&

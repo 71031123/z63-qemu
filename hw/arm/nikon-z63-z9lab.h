@@ -48,8 +48,11 @@
  * with eight zero words, which makes the SDES error-status words (+0x24,
  * +0x110, +0x118, +0x11c of both banks; W1C) readable as "no error" --
  * the link to the virtual sensor is healthy -- instead of not answering;
- * live-view start reads bank 1 +0x24 (sub_40C2B218). -machine
- * z9-capture-props= replaces the list (items separated by ';'). The statistics and RAW models need an
+ * live-view start reads bank 1 +0x24 (sub_40C2B218). Also this board's
+ * z63-150c-frame-end: engine 0x150c's primary path ending its frame at the
+ * boundary on its own while the combined RAW pipeline is not engaged (see
+ * the attachment section). -machine z9-capture-props= replaces the list
+ * (items separated by ';'). The statistics and RAW models need an
  * NZ9RAW1 Bayer file: -machine z9-capture-raw=<path>; z63-tools/make_raw.py
  * writes a synthetic one. That picture is an input chosen for the run, not
  * anything the camera's sensor produces.
@@ -112,7 +115,8 @@ static const char z63_z9lab_default_props[] =
     "event1508-stop-model=on;"
     "engine150d-readback-input=0:0:0:0:0;"
     "multi-io-counter-model=on;"
-    "z63-boundary-ms=33";
+    "z63-boundary-ms=33;"
+    "z63-150c-frame-end=on";
 
 #define Z63_Z9LAB_LO 0x15000000ULL
 #define Z63_Z9LAB_HI 0x16100000ULL

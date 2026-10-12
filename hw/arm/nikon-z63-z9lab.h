@@ -6,8 +6,8 @@
  *
  * hw/arm/nikon-z63-z9lab.c is ../z9-qemu's Z 9 board file (WonderLantern;
  * GPL-2.0-or-later), carried in by z63-tools/import_z9lab.py with the edits
- * that script lists, plus its two pixel headers (nikon-z9-pixels.h,
- * nikon-raw-pixels.h) unchanged. The Z 9 reached its live view with those
+ * that script lists, plus its two pixel headers (nikon-raw-pixels.h
+ * unchanged, nikon-z9-pixels.h with the live-view edits the script lists). The Z 9 reached its live view with those
  * models: the sensor-interface event block at 0x15080000 with a periodic
  * frame-boundary input, the ISP_APB configuration/submission blocks
  * (0x194, 0x19b/0x19c, 0x19d), engines 0x150c/0x150d/0x1524 (+MVD), 0x1543,
@@ -51,7 +51,22 @@
  * live-view start reads bank 1 +0x24 (sub_40C2B218). Also this board's
  * z63-150c-frame-end: engine 0x150c's primary path ending its frame at the
  * boundary on its own while the combined RAW pipeline is not engaged (see
- * the attachment section). And z63-1508-lane0-ack, with the z9 model's
+ * the attachment section), and z63-150c-path2-end: +0x210 bit 31, the
+ * frame end this board reads as engine bit 2's, which the live-view
+ * module's lane 2 waits for (attachment section), and z63-sensor-vd: the
+ * sensor's frame boundary (channel bit 0, global0 bit 7) carried on while capture group 0
+ * is off, which the sensor-mode change in the middle of live view waits for
+ * before it turns the group back on (attachment section). A third switch the Z 9
+ * profile leaves off is on: engine150c-bit2-model, the model's own
+ * "primary bit2 input at the lab clock boundary" (+0x204 bit 2, while
+ * engine bit 1 is active). Its note says the real callback maps it to
+ * 0x41d0001, and in this image it does: the front end's sub_410AB2F8
+ * counts +0x204 bit 2 (0x410ab35c) and then sends 0x41d0001 to its type-0
+ * consumers (0x410abe28), among them the live-view module's sub_40E69B78,
+ * which sets flag 1 of 0xa03d22008 -- what lane 0 of each live-view frame
+ * job waits for in its second stage (sub_40E75140, no timeout). Nothing
+ * else raised bit 2, and the first frame job never finished.
+ * And z63-1508-lane0-ack, with the z9 model's
  * event1508-global0-bit10-model for its W1C: the sensor interface's lane-0
  * request (+0x38 = 1) acknowledged on global0 bit 10, which the sensor
  * module's stop before a live-view restart waits 150 ticks for (camera
@@ -115,7 +130,7 @@ static const char z63_z9lab_default_props[] =
     "zr-primary-bank1-model=on;"
     "statistics-model=on;"
     "primary-empty-end-model=on;"
-    "engine150c-bit6-model=on;"
+    "engine150c-bit2-model=on;"
     "stream154c-stop-model=on;"
     "event1508-stop-model=on;"
     "engine150d-readback-input=0:0:0:0:0;"
@@ -123,6 +138,8 @@ static const char z63_z9lab_default_props[] =
     "event1508-global0-bit10-model=on;"
     "z63-boundary-ms=33;"
     "z63-150c-frame-end=on;"
+    "z63-150c-path2-end=on;"
+    "z63-sensor-vd=on;"
     "z63-1508-lane0-ack=on";
 
 #define Z63_Z9LAB_LO 0x15000000ULL

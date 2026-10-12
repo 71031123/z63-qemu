@@ -34,7 +34,16 @@ static void raw_pipeline_tick(void *opaque)
     unsigned widths[3], heights[3], strides[3];
     bool halves[3];
     if (!s->raw_pipeline_model) { return; }
-    timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+    /* Z 6III (z63-lv-frame-done): a frame is owed per capture tick and made
+     * as soon as the last one is acknowledged, retried every 2 ms. */
+    if (s->raw_pipeline_output_done) {
+        if (!s->z63_raw_owed) {
+            return;
+        }
+        timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000000);
+    } else {
+        timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+    }
     /* Wait for the original parameter and source-gate submissions. Holding
      * a pending frame prevents overwriting buffers before the ISR accepts it. */
     if (!s->raw_pixels || !s->engine1543_active[0] || s->engine1543_held[0] ||
@@ -75,6 +84,12 @@ static void raw_pipeline_tick(void *opaque)
         s->raw_pipeline_refill_notified = true;
         s->engine1542_pending[10] |= 8;
         raw_pipeline_irq_update(s);
+        return;
+    }
+    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): a frame only while the
+     * sensor's capture timing runs, as ../z9-qemu's later revision does for
+     * its stopped-source profile. */
+    if (s->raw_pipeline_output_done && !s->event_timing_active) {
         return;
     }
     for (unsigned ch = 0; ch < 3; ch++) {
@@ -119,7 +134,34 @@ static void raw_pipeline_tick(void *opaque)
         s->raw_pipeline_y[ch] = ys[ch]; s->raw_pipeline_uv[ch] = uvs[ch];
         total += ybytes + uvbytes;
     }
+    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): the frame's other
+     * completions. Each output's writer, B0..B2 bit 12; FRECT_LV, while
+     * its gate is open, bit 27 and on every fourth frame from the third
+     * bit 29; the RSZ E unit, once enabled, bit 0; MIPU_LV bit 3. */
+    if (s->raw_pipeline_output_done) {
+        Z9Engine1518 *fr = &s->engine1518[2];
+
+        for (unsigned ch = 0; ch < 3; ch++) {
+            s->engine1542_pending[3 + ch] |= 0x1000;
+        }
+        if (fr->config[0x30 / 4]) {
+            fr->pending |= 1u << 27;
+            if (++fr->z63_frames % 4 == 3) {
+                fr->pending |= 1u << 29;
+            }
+            engine1518_update_irq(fr);
+        }
+        if (s->z63_e_armed && (s->engine1542_config[14][0x50 / 4] & 1)) {
+            s->z63_e_armed = false;
+            s->engine1542_pending[14] |= 1;
+        }
+        s->engine151_pending[1] |= 8;
+        engine151_update_irq(s, 1);
+    }
     s->raw_pipeline_frames++;
+    if (s->z63_raw_owed && --s->z63_raw_owed == 0) {
+        timer_del(s->raw_pipeline_timer);
+    }
     s->raw_pipeline_bytes += total;
     s->raw_pipeline_row = (row + 1) & 3;
     /* The original40e94934 callback consumes A0 bits0/4 as input boundary

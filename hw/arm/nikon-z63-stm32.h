@@ -161,6 +161,10 @@ struct Z63Stm32 {
         uint8_t regs[256], ptr;
         bool ptr_set;
         uint64_t writes, reads;
+        /* The two button expanders (below z63_stm32_i2c_dev_at): input
+         * levels, 1 = released; logged, the last levels reported. */
+        bool expander;
+        uint32_t inputs, logged;
     } i2c_dev[5];
 
     struct Z63Stm32I2c {
@@ -687,6 +691,25 @@ static void z63_stm32_gpio_drive(Z63Stm32Gpio *g, unsigned pin, bool level)
     }
 }
 
+/* Press (active) or release one input of a button expander (addr 0x22 or
+ * 0x23, bit 0..23); the MCU sees it at its next poll. */
+static bool z63_stm32_expander_set(Z63Stm32 *m, uint8_t addr, unsigned bit,
+                                   bool active)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(m->i2c_dev); i++) {
+        struct Z63Stm32I2cDev *d = &m->i2c_dev[i];
+        uint32_t was;
+
+        if (!d->expander || d->addr != addr || bit > 23) {
+            continue;
+        }
+        was = d->inputs;
+        d->inputs = active ? was & ~(1u << bit) : was | (1u << bit);
+        return true;
+    }
+    return false;
+}
+
 /* "G7=1,C5=0": drive those inputs. */
 static bool z63_stm32_pins(Z63Stm32 *m, const char *spec, Error **errp)
 {
@@ -1065,6 +1088,33 @@ static const struct { uint8_t bus, addr; } z63_stm32_i2c_dev_at[5] = {
     { 3, 0x22 }, { 3, 0x23 },                   /* FMPI2C1 */
 };
 
+/*
+ * The two FMPI2C1 devices are the body's button expanders. The switch
+ * service reads each one's three input ports (sub_80352C4 -> sub_8034800:
+ * 8-bit addresses 0x44 and 0x46, register 0, 3 bytes, table 0x80583c8)
+ * and takes a button as pressed when its input bit is 0 and it is enabled
+ * (sub_803D998 / sub_803DA14: ~input & mask) -- active low. MENU, PLAY,
+ * OK, the multi-selector, the sub-selector, DISP, i, DELETE, the zoom
+ * buttons, Fn1/Fn2, the movie-record button and more are here (the map is
+ * in nikon-z63-mcukeys.h). While the camera is on, the expander task
+ * ("IoExpCyc", sub_8034D18) reads both every ~12 ms (sub_803505C ->
+ * sub_80352C4) and hands the bytes to the key task (sub_80449F4 ->
+ * sub_8044960), so no interrupt line is needed for a press to be seen.
+ * Which MCU pins the parts' INT outputs reach is not known; asserting one
+ * on a guessed pin is worse than none (PC7 is a shutter position sensor,
+ * and EXTI7/PG7 reset the MCU), so INT is not modelled.
+ *
+ * Read as the plain register file above, every input was 0: every one of
+ * those buttons held, for ever. So these two answer their input ports
+ * (registers 0..2) from pin levels instead -- 1, released, unless the board
+ * presses a button (z63_stm32_expander_set). That is the input port of a
+ * 24-bit I/O expander of the TCA6424A kind, whose two addresses these
+ * are; the part is not identified, and everything else in it is still the
+ * register file. DECLARED: released = 1 (the firmware's active-low
+ * reading).
+ */
+static const uint8_t z63_stm32_expander_at[2] = { 0x22, 0x23 };
+
 static Z63Stm32I2cDev *z63_stm32_i2c_find(Z63Stm32 *m, unsigned bus,
                                           uint8_t addr, bool read,
                                           uint8_t *nack_named)
@@ -1103,6 +1153,19 @@ static void z63_stm32_i2c_dev_write(Z63Stm32I2cDev *d, uint8_t b)
 static uint8_t z63_stm32_i2c_dev_read(Z63Stm32I2cDev *d)
 {
     d->reads++;
+    if (d->expander && d->ptr < 3) {
+        uint8_t v = d->inputs >> (8 * d->ptr);
+
+        /* The first reads, and then every read that sees a change. */
+        if (d->ptr == 0 && (d->reads <= 4 || d->inputs != d->logged)) {
+            error_report("Z63_STM32: button expander 0x%02x inputs read: "
+                         "0x%06x (pc=0x%08x, read %" PRIu64 ")", d->addr,
+                         d->inputs, z63_stm32_pc(), d->reads);
+            d->logged = d->inputs;
+        }
+        d->ptr++;
+        return v;
+    }
     return d->regs[d->ptr++];
 }
 
@@ -1297,11 +1360,19 @@ static void z63_stm32_i2c_reset(Z63Stm32I2c *c)
 #define Z63_FMP_ISR_STOPF (1u << 5)
 #define Z63_FMP_ISR_BUSY  (1u << 15)
 
+/* Event sources (RM0402 FMPI2C_CR1): TXIE/TXIS, RXIE/RXNE, NACKIE/NACKF,
+ * STOPIE/STOPF and TCIE with TC or TCR. Polled and DMA transfers never
+ * set the first two enables; the button expanders' interrupt-driven reads
+ * (nikon-z63-mcukeys.h) wait on RXNE and TC, and without them a read began
+ * and never finished. No error source is ever raised here. */
 static void z63_stm32_fmpi2c_irq(Z63Stm32 *m)
 {
     uint32_t cr1 = m->fmpi2c.cr1, isr = m->fmpi2c.isr;
-    bool ev = ((cr1 & (1u << 4)) && (isr & Z63_FMP_ISR_NACKF)) ||    /* NACKIE */
-              ((cr1 & (1u << 5)) && (isr & Z63_FMP_ISR_STOPF));      /* STOPIE */
+    bool ev = ((cr1 & (1u << 1)) && (isr & (1u << 1))) ||           /* TXIE */
+              ((cr1 & (1u << 2)) && (isr & (1u << 2))) ||           /* RXIE */
+              ((cr1 & (1u << 4)) && (isr & Z63_FMP_ISR_NACKF)) ||    /* NACKIE */
+              ((cr1 & (1u << 5)) && (isr & Z63_FMP_ISR_STOPF)) ||    /* STOPIE */
+              ((cr1 & (1u << 6)) && (isr & ((1u << 6) | (1u << 7)))); /* TCIE */
 
     qemu_set_irq(m->fmpi2c.ev_irq, ev);
 }
@@ -1384,6 +1455,7 @@ static uint64_t z63_stm32_fmpi2c_read(void *opaque, hwaddr off, unsigned size)
 
             m->fmpi2c.isr &= ~(1u << 2);
             z63_stm32_fmpi2c_step(m);
+            z63_stm32_fmpi2c_irq(m);
             return v;
         }
         }
@@ -2480,8 +2552,16 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
     }
 
     for (unsigned i = 0; i < ARRAY_SIZE(m->i2c_dev); i++) {
-        m->i2c_dev[i].bus = z63_stm32_i2c_dev_at[i].bus;
-        m->i2c_dev[i].addr = z63_stm32_i2c_dev_at[i].addr;
+        Z63Stm32I2cDev *d = &m->i2c_dev[i];
+
+        d->bus = z63_stm32_i2c_dev_at[i].bus;
+        d->addr = z63_stm32_i2c_dev_at[i].addr;
+        for (unsigned e = 0; e < ARRAY_SIZE(z63_stm32_expander_at); e++) {
+            if (d->bus == 3 && d->addr == z63_stm32_expander_at[e]) {
+                d->expander = true;
+                d->inputs = d->logged = 0xffffff; /* every button released */
+            }
+        }
     }
     for (unsigned i = 0; i < 3; i++) {
         g_autofree char *name = g_strdup_printf("z63-mcu-i2c%u", i + 1);

@@ -604,6 +604,7 @@ static uint64_t z63_current_pc(void);
 #include "hw/arm/nikon-z63-audio.h"
 #include "hw/arm/nikon-z63-mcu.h"
 #include "hw/arm/nikon-z63-stm32.h"    /* the MCU itself, as the board's peer */
+#include "hw/arm/nikon-z63-mcukeys.h"   /* its buttons */
 #include "hw/arm/nikon-z63-wlsd.h"
 #include "hw/arm/nikon-z63-stream154c.h"
 #include "hw/arm/nikon-z63-dev199.h"
@@ -3605,10 +3606,18 @@ static void z63_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
     NikonZ63State *s = NIKON_Z63(qdev_get_machine());
     InputKeyEvent *key;
 
-    if (evt->type != INPUT_EVENT_KIND_KEY || !s->mcu_peer || !s->mcu.queue) {
+    if (evt->type != INPUT_EVENT_KIND_KEY) {
         return;
     }
     key = evt->u.key.data;
+    if (s->real_mcu_built) {
+        z63_mcukeys_kbd(&s->real_mcu, qemu_input_key_value_to_qcode(key->key),
+                        key->down);
+        return;
+    }
+    if (!s->mcu_peer || !s->mcu.queue) {
+        return;
+    }
     z63_mcu_kbd(&s->mcu, qemu_input_key_value_to_qcode(key->key), key->down);
 }
 
@@ -4304,6 +4313,12 @@ static void z63_init(MachineState *machine)
          * which is why mcu-image= on its own left the handshake pins
          * reading 0 no matter what the MCU was doing. */
         s->mcu_peer = false;
+        /* Its buttons, released, and any held from the command line
+         * (nikon-z63-mcukeys.h). */
+        z63_mcukeys_init(&s->real_mcu);
+        if (s->mcu_keys && *s->mcu_keys) {
+            z63_mcukeys_set(&s->real_mcu, s->mcu_keys, &error_fatal);
+        }
         /* mcu-pins=G7=1,C5=0 drives the MCU's own inputs, standing in for
          * the wires the EXPEED holds. Without it the MCU's floating inputs
          * read 0 and the handshake never starts. nikon-z63-stm32.h. */
@@ -4908,8 +4923,13 @@ static void z63_prop_set_mcu_keys(Object *obj, const char *value,
     NikonZ63State *s = NIKON_Z63(obj);
 
     /* Before the machine is built this is the report sent after the boot
-     * sequence; afterwards (qom-set) it is sent at once. */
-    if (s->mcu_peer && s->mcu.queue) {
+     * sequence; afterwards (qom-set) it is sent at once. With the real MCU
+     * it is the buttons' levels, applied at once or at machine init. */
+    if (s->real_mcu_built) {
+        if (!z63_mcukeys_set(&s->real_mcu, value, errp)) {
+            return;
+        }
+    } else if (s->mcu_peer && s->mcu.queue) {
         if (!z63_mcu_keys(&s->mcu, value, errp)) {
             return;
         }

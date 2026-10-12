@@ -136,11 +136,23 @@ static const MemoryRegionOps z63_regwindow_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-static void z63_regwindow_init_strided(Object *owner, MemoryRegion *sysmem,
-                                       Z63RegWindow *w, const char *name,
-                                       hwaddr base, unsigned size,
-                                       unsigned stride,
-                                       const uint16_t *offsets, size_t n)
+/* For a block whose driver loads a register pair as one 64-bit access
+ * (named where the window is created): QEMU splits it into two 32-bit
+ * halves, and each half must be in the set like any other access. */
+static const MemoryRegionOps z63_regwindow_ops64 = {
+    .read = z63_regwindow_read,
+    .write = z63_regwindow_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void z63_regwindow_init_ops(Object *owner, MemoryRegion *sysmem,
+                                   Z63RegWindow *w, const char *name,
+                                   hwaddr base, unsigned size,
+                                   unsigned stride,
+                                   const uint16_t *offsets, size_t n,
+                                   const MemoryRegionOps *ops)
 {
     unsigned span = stride ? stride : size;
 
@@ -155,8 +167,18 @@ static void z63_regwindow_init_strided(Object *owner, MemoryRegion *sysmem,
         assert(offsets[i] < span && !(offsets[i] & 3));
         set_bit(offsets[i] / 4, w->modelled);
     }
-    memory_region_init_io(&w->mr, owner, &z63_regwindow_ops, w, name, size);
+    memory_region_init_io(&w->mr, owner, ops, w, name, size);
     memory_region_add_subregion(sysmem, base, &w->mr);
+}
+
+static void z63_regwindow_init_strided(Object *owner, MemoryRegion *sysmem,
+                                       Z63RegWindow *w, const char *name,
+                                       hwaddr base, unsigned size,
+                                       unsigned stride,
+                                       const uint16_t *offsets, size_t n)
+{
+    z63_regwindow_init_ops(owner, sysmem, w, name, base, size, stride,
+                           offsets, n, &z63_regwindow_ops);
 }
 
 static void z63_regwindow_init(Object *owner, MemoryRegion *sysmem,

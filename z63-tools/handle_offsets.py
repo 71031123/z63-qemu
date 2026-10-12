@@ -187,7 +187,9 @@ print(f"{len(fns)} functions, {len(multi)} with branches, "
       f"{sum(len(v) for v in succ.values())} edges")
 
 IMM = r'#(-?0x[0-9A-Fa-f]+|-?\d+)'
-re_handle = re.compile(r'^LDR\s+(X\d+),\s*\[(X\d+),#%d\]$' % field)
+# IDA prints small offsets in decimal and larger ones in hex (#8, #0x10).
+re_handle = re.compile(r'^LDR\s+(X\d+),\s*\[(X\d+),#(?:%d|0x%X)\]$'
+                       % (field, field))
 re_mov_r  = re.compile(r'^MOV\s+([WX]\d+),\s*([WX]\d+)$')
 re_mov_i  = re.compile(r'^(?:MOV|MOVZ)\s+([WX]\d+),\s*' + IMM + r'$')
 re_movk   = re.compile(r'^MOVK\s+([WX]\d+),\s*' + IMM + r'(?:,LSL#(\d+))?$')

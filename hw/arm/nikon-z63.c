@@ -607,6 +607,9 @@ static uint64_t z63_current_pc(void);
 #include "hw/arm/nikon-z63-wlsd.h"
 #include "hw/arm/nikon-z63-stream154c.h"
 #include "hw/arm/nikon-z63-dev199.h"
+#include "hw/arm/nikon-z63-tenc.h"
+#include "hw/arm/nikon-z63-tdec.h"
+#include "hw/arm/nikon-z63-yuvcomp.h"
 #include "hw/arm/nikon-z63-ispfam.h"
 
 typedef struct NikonZ63State NikonZ63State;
@@ -734,6 +737,9 @@ typedef struct NikonZ63State {
     Z63RegWindow top_sel;      /* TOP +0x500 */
     Z63RegWindow stream154c;   /* nikon-z63-stream154c.h */
     Z63RegWindow dev199;       /* nikon-z63-dev199.h */
+    Z63RegWindow tenc, tenc2;  /* nikon-z63-tenc.h */
+    Z63RegWindow tdec, tdec2;  /* nikon-z63-tdec.h */
+    Z63RegWindow yuvcomp, codecdec; /* nikon-z63-yuvcomp.h */
     Z63RegWindow ispfam[17];   /* nikon-z63-ispfam.h */
 
     Z63RegWindow aux;
@@ -2974,8 +2980,11 @@ static void z63_release_write(void *opaque, hwaddr offset, uint64_t value,
     if (win == 1) {
         /* Writing a core bit in the set window holds that core in reset.
          * No image path does it and the model does not implement it, so
-         * report rather than silently swallow it. */
-        if (value & UINT64_C(0x0e)) {
+         * report rather than silently swallow it. The core bits are bits
+         * 1..3 of the offset-4 word only: the same bits of words 0 and 2
+         * are other routes of the table at 0x4184BD5C (word 0 bit 1 is
+         * route 1), which are latched like every other route. */
+        if (idx == 1 && (value & UINT64_C(0x0e))) {
             error_report("Z63_RESET: core reset asserted with 0x%" PRIx64
                          " at +0x%" PRIx64 " -- not modelled, stopping",
                          value, (uint64_t)offset);
@@ -4142,10 +4151,25 @@ static void z63_init(MachineState *machine)
     /* Two blocks whose register sets were read out of the firmware; see
      * nikon-z63-regwindow.h for the contract and each header for the
      * evidence behind its offset set. */
-    z63_regwindow_init(OBJECT(machine), sysmem, &s->sensorif, "SENSOR-IF",
-                       Z63_SENSORIF_BASE, Z63_SENSORIF_SIZE,
-                       z63_sensorif_offsets,
-                       ARRAY_SIZE(z63_sensorif_offsets));
+    {
+        /* The harvested set plus device 0x190's two pages (the comment
+         * above z63_sensorif_dev190_offsets). */
+        size_t n0 = ARRAY_SIZE(z63_sensorif_offsets);
+        size_t n1 = ARRAY_SIZE(z63_sensorif_dev190_offsets);
+        size_t n2 = ARRAY_SIZE(z63_sensorif_dev190_bank1_offsets);
+        g_autofree uint16_t *offs = g_new(uint16_t, n0 + n1 + n2);
+
+        memcpy(offs, z63_sensorif_offsets, sizeof(z63_sensorif_offsets));
+        for (size_t i = 0; i < n1; i++) {
+            offs[n0 + i] = 0x1000 + z63_sensorif_dev190_offsets[i];
+        }
+        for (size_t i = 0; i < n2; i++) {
+            offs[n0 + n1 + i] = 0x4000 + z63_sensorif_dev190_bank1_offsets[i];
+        }
+        z63_regwindow_init(OBJECT(machine), sysmem, &s->sensorif,
+                           "SENSOR-IF", Z63_SENSORIF_BASE, Z63_SENSORIF_SIZE,
+                           offs, n0 + n1 + n2);
+    }
     z63_regwindow_init(OBJECT(machine), sysmem, &s->isp_apb_1a0,
                        "ISP-APB-DEV-0x1A0", Z63_ISP_APB_1A0_BASE,
                        Z63_ISP_APB_DEV_SIZE, z63_isp_apb_offsets,
@@ -4201,6 +4225,33 @@ static void z63_init(MachineState *machine)
                                "STREAM154C", Z63_STRM_BASE, Z63_STRM_SIZE,
                                Z63_STRM_STRIDE, z63_strm_offsets,
                                ARRAY_SIZE(z63_strm_offsets));
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->tenc, "TENC",
+                       Z63_TENC_BASE, Z63_TENC_SIZE, z63_tenc_offsets,
+                       ARRAY_SIZE(z63_tenc_offsets));
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->tenc2, "TENC-2",
+                       Z63_TENC2_BASE, Z63_TENC2_SIZE, z63_tenc2_offsets,
+                       ARRAY_SIZE(z63_tenc2_offsets));
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->tdec, "TDEC",
+                       Z63_TDEC_BASE, Z63_TDEC_SIZE, z63_tdec_offsets,
+                       ARRAY_SIZE(z63_tdec_offsets));
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->tdec2, "TDEC-2",
+                       Z63_TDEC2_BASE, Z63_TDEC2_SIZE, z63_tdec2_offsets,
+                       ARRAY_SIZE(z63_tdec2_offsets));
+    {
+        /* One layout for both blocks; +0x58 is read as one 64-bit load
+         * (0x40c74ef4), hence the 64-bit-capable ops. */
+        uint16_t offs[Z63_YUVCOMP_NOFFS];
+        size_t n = z63_yuvcomp_offsets(offs, ARRAY_SIZE(offs));
+
+        z63_regwindow_init_ops(OBJECT(machine), sysmem, &s->yuvcomp,
+                               "YUV-COMP", Z63_YUVCOMP_BASE,
+                               Z63_YUVCOMP_SIZE, 0, offs, n,
+                               &z63_regwindow_ops64);
+        z63_regwindow_init_ops(OBJECT(machine), sysmem, &s->codecdec,
+                               "CODEC-DECOMP", Z63_CODECDEC_BASE,
+                               Z63_YUVCOMP_SIZE, 0, offs, n,
+                               &z63_regwindow_ops64);
+    }
 
     /* Display complex (see docs/display-registers.md). */
     z63_display_init(OBJECT(machine), sysmem, s->gic, &s->display);

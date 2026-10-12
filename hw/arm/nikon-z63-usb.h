@@ -179,6 +179,7 @@ static void z63_stop_write(const char *block, hwaddr addr, unsigned size,
 #define Z63_EXS_SIZE            0x2000
 #define Z63_EXS_IRQ_FIRST       0x1000 /* ten 2-bit W1C status registers */
 #define Z63_EXS_IRQ_LAST        0x1024
+#define Z63_EXS_SD_DETECT       0x000C /* index 3: bit 0 = SD card absent */
 
 /* The two USB3 PHY / isolation glue blocks, one per port. Not an array
  * with a clean stride: 0x17A40000 sits between them. */
@@ -610,6 +611,28 @@ static uint64_t z63_exs_read(void *opaque, hwaddr off, unsigned size)
          * interrupt and produces no source. The ISR therefore walks all ten
          * channels and dispatches nothing. */
         return 0;
+    }
+
+    if (off == Z63_EXS_SD_DETECT) {
+        /* Bit 0 is the SD slot's card-detect input, active low. The card
+         * service polls each slot every 50 ms (sub_40327600 ->
+         * sub_403276E8); the SD slot's sample is sub_4028DB44, which reads
+         * index 3 of the offset table (this word) and stores ~value & 1
+         * (MVN / AND #1 at 0x4028db78 / 0x4028db88) as "card present". Its
+         * only other user is sub_4028D24C's set-up, a read-modify-write
+         * (& 0xfefcfcff | 0x01010200) that carries bit 0 through. As
+         * storage the bit read 0 -- a card -- and the camera, finding no
+         * card behind the host (nikon-z63-storage.h answers an empty
+         * slot), said "This memory card cannot be accessed": the open
+         * (sub_402E7878 -> sub_4028DBD0) fails, mount state 2, [Err].
+         *
+         * DECLARED CHOICE: the slot is empty, the same configuration
+         * nikon-z63-storage.h's Present State declares; bit 0 reads 1
+         * whatever was written. The CFexpress slot needs nothing: its
+         * detect (sub_4028C1CC, index 2 * port + 13 = +0x044, bit 1,
+         * active high -- inferred to be detect rather than link because
+         * sub_4028C6B0 tests it before powering the card) reads 0. */
+        return u->exs_regs[off / 4] | 1;
     }
 
     /* Everything else is read-modify-written by its users -- the USB clock

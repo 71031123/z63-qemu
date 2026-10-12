@@ -601,6 +601,7 @@ static uint64_t z63_current_pc(void);
 #include "hw/arm/nikon-z63-i2c.h"
 #include "hw/arm/nikon-z63-imu.h"
 #include "hw/arm/nikon-z63-sio.h"
+#include "hw/arm/nikon-z63-audio.h"
 #include "hw/arm/nikon-z63-mcu.h"
 #include "hw/arm/nikon-z63-stm32.h"    /* the MCU itself, as the board's peer */
 #include "hw/arm/nikon-z63-wlsd.h"
@@ -726,6 +727,7 @@ typedef struct NikonZ63State {
     uint32_t cfg7_words[Z63_CFG7_SIZE / 4];
 
     Z63Sio sio;                /* serial-bus controllers, nikon-z63-sio.h */
+    Z63Audio audio;            /* codec on serial instance 10, -audio.h */
     Z63ExtInt extint;          /* EXT_INT edge detector, nikon-z63-extint.h */
     Z63Mcu mcu;                /* synthetic MCU peer, nikon-z63-mcu.h */
     Z63RegWindow wlsd_vendor;  /* Linux's SDIO host, nikon-z63-wlsd.h */
@@ -803,6 +805,7 @@ typedef struct NikonZ63State {
     bool gfx_skip_unmodelled;    /* nikon-z63-gfx.h, skip_unmodelled */
     char *scanout_dump;          /* host-side PPM of the scanout */
     char *sio_sink;              /* write-only serial sinks, nikon-z63-sio.h */
+    bool audio_codec;            /* nikon-z63-audio.h */
     bool z9_capture;             /* nikon-z63-z9lab.h */
     char *z9_capture_props;
     char *z9_capture_raw;
@@ -2048,6 +2051,9 @@ static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
     }
     if (addr < 0x100 && !(addr % 4)) {
         z63_wires_drive_mcu(s, addr / 4, *config);
+    }
+    if (addr == Z63_AUDIO_CS_PORT * 4) {
+        z63_audio_cs(&s->audio, *config);
     }
 }
 
@@ -4259,6 +4265,7 @@ static void z63_init(MachineState *machine)
         qemu_input_handler_activate(
             qemu_input_handler_register(NULL, &z63_kbd_handler));
     }
+    z63_audio_init(&s->audio, &s->sio, s->audio_codec);
     z63_sio_sinks(&s->sio, s->sio_sink);
 
     /* The block named by the single runtime pointer at 0xa02e7b0c0. See
@@ -4600,6 +4607,7 @@ static void z63_machine_instance_init(Object *obj)
      * it with zeros, which is the declared limit of this choice. */
     s->sio_sink = g_strdup("9:8");
     s->storage_caps_stub = true; /* nikon-z63-storage.h, declared values */
+    s->audio_codec = true;       /* nikon-z63-audio.h, declared register file */
     s->soc_chip_id = Z63_SOC_CHIP_ID_DEFAULT;
 }
 
@@ -4861,6 +4869,16 @@ static void z63_prop_set_sio_sink(Object *obj, const char *value,
 
     g_free(s->sio_sink);
     s->sio_sink = g_strdup(value);
+}
+
+static bool z63_prop_get_audio_codec(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->audio_codec;
+}
+
+static void z63_prop_set_audio_codec(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->audio_codec = value;
 }
 
 static bool z63_prop_get_storage_caps_stub(Object *obj, Error **errp)
@@ -5194,6 +5212,14 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "colons: each word sent is logged and a zero word comes back. "
         "Default \"9:8\", the rear panel's and the image sensor's control "
         "port; empty attaches none. See nikon-z63-sio.h.");
+    object_class_property_add_bool(oc, "audio-codec",
+                                   z63_prop_get_audio_codec,
+                                   z63_prop_set_audio_codec);
+    object_class_property_set_description(oc, "audio-codec",
+        "Answer the audio codec on serial instance 10 (chip select GPIO "
+        "port 5 bit 13) as a register file that starts at zero: writes are "
+        "kept, reads return them. Default on; off leaves the instance "
+        "unclocked. See nikon-z63-audio.h.");
     object_class_property_add_bool(oc, "storage-caps-stub",
                                    z63_prop_get_storage_caps_stub,
                                    z63_prop_set_storage_caps_stub);

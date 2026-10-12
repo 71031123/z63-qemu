@@ -610,6 +610,7 @@ static uint64_t z63_current_pc(void);
 #include "hw/arm/nikon-z63-tenc.h"
 #include "hw/arm/nikon-z63-tdec.h"
 #include "hw/arm/nikon-z63-yuvcomp.h"
+#include "hw/arm/nikon-z63-nor.h"
 #include "hw/arm/nikon-z63-ispfam.h"
 
 typedef struct NikonZ63State NikonZ63State;
@@ -790,6 +791,7 @@ typedef struct NikonZ63State {
     hwaddr snor_report[24];
     unsigned snor_reported;
     uint8_t *snor_data;
+    Z63Nor nor;                  /* NOR controller, nikon-z63-nor.h */
     char *snor_user_file;        /* display complex, 0x1548C000 */
     char *loader_file;           /* 0x40000000-0x40160000, the loader */
     char *nand_file;             /* the NAND chip; erased without it */
@@ -2494,7 +2496,15 @@ static uint64_t z63_snor_user_read(void *opaque, hwaddr addr, unsigned size)
 static void z63_snor_user_write(void *opaque, hwaddr addr, uint64_t value,
                                 unsigned size)
 {
-    z63_stop_write("SNOR_USER (serial NOR is not writable here)",
+    NikonZ63State *s = opaque;
+
+    /* Only the data of a page program (nikon-z63-nor.h) goes this way. */
+    if (z63_nor_window_write(&s->nor,
+                             Z63_SNOR_USER_BASE - Z63_NOR_FLASH_VA + addr,
+                             value, size)) {
+        return;
+    }
+    z63_stop_write("SNOR_USER (written outside a page program)",
                    Z63_SNOR_USER_BASE + addr, size, value);
 }
 
@@ -4054,6 +4064,9 @@ static void z63_init(MachineState *machine)
                           s, "z63-snor-user", Z63_SNOR_USER_SIZE);
     memory_region_add_subregion_overlap(sysmem, Z63_SNOR_USER_BASE,
                                         &s->snor_user, 1);
+    /* The controller that erases and programs it (nikon-z63-nor.h). */
+    z63_nor_init(OBJECT(machine), sysmem, &s->nor, &s->snor_data,
+                 Z63_SNOR_USER_BASE - Z63_NOR_FLASH_VA, Z63_SNOR_USER_SIZE);
 
     /* A small scratch page around the boot header in case the boot ROM
      * re-reads it from an SRAM alias; harmless if never touched. */

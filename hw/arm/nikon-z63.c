@@ -814,6 +814,7 @@ typedef struct NikonZ63State {
     bool storage_caps_stub;      /* SD capability words, declared values */
     bool gfx_skip_unmodelled;    /* nikon-z63-gfx.h, skip_unmodelled */
     char *scanout_dump;          /* host-side PPM of the scanout */
+    char *scanout_live;          /* host-side live frame file, ditto */
     char *sio_sink;              /* write-only serial sinks, nikon-z63-sio.h */
     bool audio_codec;            /* nikon-z63-audio.h */
     bool z9_capture;             /* nikon-z63-z9lab.h */
@@ -4352,7 +4353,8 @@ static void z63_init(MachineState *machine)
     z63_display_init(OBJECT(machine), sysmem, s->gic, &s->display);
     /* The consumer for that register file: see nikon-z63-scanout.h for the
      * register meanings and for what it refuses to do. */
-    z63_scanout_init(&s->display, &s->scanout, s->scanout_dump);
+    z63_scanout_init(&s->display, &s->scanout, s->scanout_dump,
+                     s->scanout_live);
 
     /* HDMI transmitter: DDC/E-DDC master, packet slots, PHY page.
      * See docs/hdmi-registers.md. */
@@ -4923,6 +4925,20 @@ static void z63_prop_set_scanout_dump(Object *obj, const char *value,
     s->scanout_dump = g_strdup(value);
 }
 
+static char *z63_prop_get_scanout_live(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->scanout_live);
+}
+
+static void z63_prop_set_scanout_live(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->scanout_live);
+    s->scanout_live = g_strdup(value);
+}
+
 static bool z63_prop_get_camctl(Object *obj, Error **errp)
 {
     return NIKON_Z63(obj)->mcu.camctl_reply;
@@ -5343,6 +5359,13 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "Write the composed scanout frame to this file as a binary PPM about "
         "once a second -- a host-side debugging aid for builds without a "
         "window or screendump. Nothing the guest observes changes.");
+    object_class_property_add_str(oc, "scanout-live",
+                                  z63_prop_get_scanout_live,
+                                  z63_prop_set_scanout_live);
+    object_class_property_set_description(oc, "scanout-live",
+        "Keep the composed scanout frame, every frame, in this file for a "
+        "viewer in another process to map (layout in nikon-z63-scanout.h; "
+        "the z63ui repository reads it). Host-side only, like scanout-dump.");
     object_class_property_add_bool(oc, "mcu-camctl-reply",
                                    z63_prop_get_camctl, z63_prop_set_camctl);
     object_class_property_set_description(oc, "mcu-camctl-reply",

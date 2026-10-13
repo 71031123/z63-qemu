@@ -194,7 +194,9 @@ static const char z63_z9lab_default_props[] =
     "capture-nv16-pipeline-model=on;"
     "engine1542-ram-input-control-model=on;"
     "capture-thumbnail-nv16-model=on;"
-    "z63-still-capture=on";
+    "z63-still-capture=on;"
+    /* Playback: the JPEG cores' decode mode (attachment section). */
+    "z63-jpeg-decode=on";
 
 #define Z63_Z9LAB_LO 0x15000000ULL
 #define Z63_Z9LAB_HI 0x16100000ULL

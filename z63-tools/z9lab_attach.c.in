@@ -522,6 +522,17 @@ static void z63_z9lab_lane0_ack(NikonZ9State *s)
  * missing parameter; that a reset keeps submitted parameters; that a held
  * capture instance has stopped. The edits are in import_z9lab.py (section
  * 8), nikon-z9-d980.h and nikon-z9-capture-nv16.h.
+ *
+ * z63-jpeg-decode (off by default; needs engine15e2-jpeg-model and
+ * engine15e2-config-model): the JPEG cores' decode mode, which playback
+ * and the menus' sample pictures (Setup > monitor colour balance) use on
+ * the cores that encode the stills -- mode 0x39 written by sub_40C0D4B8,
+ * which the encoder's configuration model refuses. A core written a mode
+ * with bit 3 belongs to the decode model until a mode without it; the
+ * model decodes the stream in RAM with libjpeg and gives the handler
+ * sub_40C0C774 its two stops, the header and the end. The protocol, and
+ * what is DECLARED about it, is above z63_jdec_irq_update (import_z9lab.py
+ * section 9, nikon-z63-jpegdec.h).
  */
 
 Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
@@ -546,6 +557,7 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
     bool sensor_vd = false;
     bool lane0_ack = false;
     bool still = false;
+    bool jpeg_decode = false;
 
     s->compat = true;
     s->ram_size = ram_size;
@@ -602,6 +614,14 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
                 goto fail;
             }
             still = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-jpeg-decode")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-jpeg-decode wants on or off");
+                goto fail;
+            }
+            jpeg_decode = !strcmp(kv[1], "on");
             continue;
         }
         if (!strcmp(kv[0], "z63-sensor-vd")) {
@@ -768,6 +788,12 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
         goto fail;
     }
     s->z63_still = still;
+    if (jpeg_decode && (!s->engine15e2_jpeg_model || !s->engine15e2_config_model)) {
+        error_setg(errp, "z9-capture: z63-jpeg-decode needs "
+                   "engine15e2-jpeg-model and engine15e2-config-model");
+        goto fail;
+    }
+    s->z63_jdec_on = jpeg_decode;
     if (boundary_ms) {
         Z63Z9Boundary *b = g_new0(Z63Z9Boundary, 1);
 

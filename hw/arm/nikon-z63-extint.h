@@ -36,6 +36,13 @@
  * line descriptors (0xa02dc3dd8 + 8 * (INTID - 55)) put EXT_INT_2 on GPIO
  * port 3 bit 2 and EXT_INT_3 on port 3 bit 3. Lines are driven through
  * z63_extint_set(); a line nothing drives stays low, as before.
+ *
+ * Nine lines a bank: the line records sub_40C15DFC installs from
+ * ({enable, bank, bit, INTID, ISR, callback}, .data 0xa0280c1b8 onward,
+ * 0x28 apart) put EXT_INT_0..8 at bank 0 bits 0..8 and EXT_INT_9..17 at
+ * bank 1 bits 0..8 (EXT_INT_14, the touch panel's, is {1, 5, INTID 69}).
+ * This model first assumed sixteen a bank, which only bank 0's lines --
+ * all that had been driven -- could not show.
  */
 
 #ifndef HW_ARM_NIKON_Z63_EXTINT_H
@@ -45,6 +52,7 @@
 #define Z63_EXTINT_BANKS    2
 #define Z63_EXTINT_SPAN     0x20        /* overlaid words per bank */
 #define Z63_EXTINT_LINES    18          /* EXT_INT_0..17 */
+#define Z63_EXTINT_PER_BANK 9           /* bits 0..8 of each bank */
 
 typedef struct Z63ExtInt Z63ExtInt;
 
@@ -70,10 +78,10 @@ struct Z63ExtInt {
 static void z63_extint_update(Z63ExtInt *e, unsigned bank)
 {
     for (unsigned bit = 0; bit < 32; bit++) {
-        unsigned line = bank * 16 + bit;
+        unsigned line = bank * Z63_EXTINT_PER_BANK + bit;
         uint32_t m = 1u << bit;
 
-        if (bit >= 16 || line >= Z63_EXTINT_LINES) {
+        if (bit >= Z63_EXTINT_PER_BANK || line >= Z63_EXTINT_LINES) {
             continue;
         }
         if ((e->configured[bank] & m) && !(e->edge[bank] & m) &&
@@ -87,8 +95,8 @@ static void z63_extint_update(Z63ExtInt *e, unsigned bank)
 /* A pin feeding EXT_INT `line` changed level. */
 static void z63_extint_set(Z63ExtInt *e, unsigned line, bool level)
 {
-    unsigned bank = line / 16;
-    uint32_t m = 1u << (line % 16);
+    unsigned bank = line / Z63_EXTINT_PER_BANK;
+    uint32_t m = 1u << (line % Z63_EXTINT_PER_BANK);
     bool was = e->level[bank] & m;
 
     if (was == level) {

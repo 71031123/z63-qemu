@@ -607,6 +607,7 @@ static uint64_t z63_current_pc(void);
 #include "hw/arm/nikon-z63-hdmac.h"
 #include "hw/arm/nikon-z63-i2c.h"
 #include "hw/arm/nikon-z63-imu.h"
+#include "hw/arm/nikon-z63-touch.h"
 #include "hw/arm/nikon-z63-sio.h"
 #include "hw/arm/nikon-z63-audio.h"
 #include "hw/arm/nikon-z63-mcu.h"
@@ -777,6 +778,8 @@ typedef struct NikonZ63State {
     Z63Hdmac hdmac;            /* 0x0e100000, in place of EMIO-E1 */
     Z63I2c i2c;                /* 0x0e005000, over EMIO-E0's last page */
     Z63Imu imu;                /* the posture sensor on I2C bank 3 */
+    Z63Touch touch;            /* the touch panel on I2C bank 0 */
+    bool i2c_to_touch[Z63_I2C_BANKS]; /* the bank's addressed device */
     uint32_t emio_e0_words[Z63_EMIO_E0_SIZE / 4];
     uint32_t emio_e1_words[Z63_EMIO_E1_SIZE / 4];
     uint32_t emio_e2_words[Z63_EMIO_E2_SIZE / 4];
@@ -836,6 +839,7 @@ typedef struct NikonZ63State {
     char *z9_capture_props;
     char *z9_capture_raw;
     char *mcu_keys;              /* held keys, nikon-z63-mcu.h */
+    char *touch_points;          /* fingers on the panel, nikon-z63-touch.h */
     char *mcu_rtc;               /* the MCU's calendar at power-on */
     char *power_off;             /* power-hold dropped: shutdown|continue */
     QEMUTimer *li_wait_timer;
@@ -2187,6 +2191,56 @@ static void z63_power_hold_dropped(NikonZ63State *s)
     }
 }
 
+/* The I2C banks' devices: the touch panel at bank 0 address 0x55
+ * (nikon-z63-touch.h), everything else the posture sensor's endpoint,
+ * which answers its own address and NACKs and names the rest. */
+static bool z63_bus_start(void *opaque, unsigned bank, uint16_t address,
+                          bool receive, bool repeated)
+{
+    NikonZ63State *s = opaque;
+
+    s->i2c_to_touch[bank] = bank == Z63_TOUCH_BANK &&
+                            address == Z63_TOUCH_ADDRESS;
+    if (s->i2c_to_touch[bank]) {
+        return z63_touch_start(&s->touch, receive);
+    }
+    return z63_imu_start(&s->imu, bank, address, receive, repeated);
+}
+
+static bool z63_bus_write(void *opaque, unsigned bank, uint8_t byte)
+{
+    NikonZ63State *s = opaque;
+
+    return s->i2c_to_touch[bank] ? z63_touch_write(&s->touch, byte)
+                                 : z63_imu_write(&s->imu, bank, byte);
+}
+
+static bool z63_bus_read(void *opaque, unsigned bank, uint8_t *byte)
+{
+    NikonZ63State *s = opaque;
+
+    return s->i2c_to_touch[bank] ? z63_touch_read(&s->touch, byte)
+                                 : z63_imu_read(&s->imu, bank, byte);
+}
+
+static void z63_bus_stop(void *opaque, unsigned bank)
+{
+    NikonZ63State *s = opaque;
+
+    if (s->i2c_to_touch[bank]) {
+        s->touch.selected = false;
+    } else {
+        z63_imu_stop(&s->imu, bank);
+    }
+}
+
+static const Z63I2cEndpoint z63_bus_endpoint = {
+    .start = z63_bus_start,
+    .write = z63_bus_write,
+    .read = z63_bus_read,
+    .stop = z63_bus_stop,
+};
+
 static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
                            unsigned size)
 {
@@ -2216,6 +2270,10 @@ static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
     if (addr == Z63_POWER_HOLD_WORD && (mask & Z63_POWER_HOLD_BIT) &&
         !(value & Z63_POWER_HOLD_BIT)) {
         z63_power_hold_dropped(s);
+    }
+    if (addr == Z63_TOUCH_POWER_PORT * 4 &&
+        (mask & (1u << Z63_TOUCH_POWER_BIT))) {
+        z63_touch_power(&s->touch, (*config >> Z63_TOUCH_POWER_BIT) & 1);
     }
 }
 
@@ -4618,6 +4676,7 @@ static void z63_init(MachineState *machine)
      * is behaviour; see nikon-z63-extint.h. Then the MCU on top of it and
      * of the serial bus. */
     z63_extint_init(OBJECT(machine), sysmem, s->gic, &s->extint);
+    z63_touch_init(&s->touch, &s->extint);
     /* The peer on the other end of instances 0/1: either the synthetic one
      * that answers at the transport level (nikon-z63-mcu.h), or the MCU's
      * own image, run on a Cortex-M4 beside the A53s (nikon-z63-stm32.h).
@@ -4821,8 +4880,8 @@ static void z63_init(MachineState *machine)
     z63_hdmac_init(OBJECT(machine), sysmem, s->gic, &s->hdmac,
                    s->emio_e1_words, &s->noc);
     z63_imu_init(&s->imu);
-    z63_i2c_init(OBJECT(machine), sysmem, s->gic, &s->i2c, &z63_imu_endpoint,
-                 &s->imu);
+    z63_i2c_init(OBJECT(machine), sysmem, s->gic, &s->i2c, &z63_bus_endpoint,
+                 s);
     s->sio.hdmac = &s->hdmac;
 
     /*
@@ -5371,6 +5430,29 @@ static void z63_prop_set_mcu_rtc(Object *obj, const char *value,
     s->mcu_rtc = g_strdup(value);
 }
 
+static char *z63_prop_get_touch(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->touch_points ? s->touch_points : "");
+}
+
+static void z63_prop_set_touch(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    if (!s->touch.timer) {
+        error_setg(errp, "touch: settable only while the machine runs "
+                   "(qom-set /machine touch x:y)");
+        return;
+    }
+    if (!z63_touch_set(&s->touch, value, errp)) {
+        return;
+    }
+    g_free(s->touch_points);
+    s->touch_points = g_strdup(value);
+}
+
 static void z63_prop_set_mcu_keys(Object *obj, const char *value,
                                   Error **errp)
 {
@@ -5773,6 +5855,13 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "calendar that has stopped, as with a flat clock battery, which "
         "the camera answers with its default time and the clock-not-set "
         "warning. See nikon-z63-stm32.h.");
+    object_class_property_add_str(oc, "touch", z63_prop_get_touch,
+                                  z63_prop_set_touch);
+    object_class_property_set_description(oc, "touch",
+        "Fingers on the rear touch panel, in its 1024x682 screen space from "
+        "the top left: x:y, or x:y+x:y for two (a pinch); empty or 'up' "
+        "lifts them. Run time only (qom-set /machine touch 512:341). See "
+        "nikon-z63-touch.h.");
     object_class_property_add_str(oc, "mcu-keys",
                                   z63_prop_get_mcu_keys,
                                   z63_prop_set_mcu_keys);

@@ -25,6 +25,9 @@ carry the detail.
   tabs walk top to bottom without a stop.
 * **Input.** Keys through the MCU (`mcu-keys=`, or `qom-set mcu-keys` at
   run time); the shutter button's contacts reach the EXPEED as EXT_INT_4/5.
+  The rear touch panel (`nikon-z63-touch.h`: I2C bank 0 slave 0x55,
+  EXT_INT_14) takes fingers from `qom-set /machine touch x:y` / `up` in its
+  1024x682 screen space; a tap on the live view's i icon opens the i menu.
 * **Live view.** The sensor streams from a Bayer file (`z9-capture-raw=`)
   through `../z9-qemu`'s capture models (`-machine z9-capture=on`, default
   props in `nikon-z63-z9lab.h`), the vector DSPs and the display's direct

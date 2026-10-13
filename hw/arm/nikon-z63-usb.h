@@ -296,10 +296,12 @@ typedef struct Z63UsbWin {
     MemoryRegion region;
 } Z63UsbWin;
 
+typedef struct Z63Dwc3 Z63Dwc3;
+
 typedef struct Z63Usb {
-    /* 0x17880000..0x1788ffff. */
-    MemoryRegion dwc3;
-    uint32_t dwc3_regs[Z63_DWC3_SIZE / 4];
+    /* 0x17880000..0x1788ffff: the device-mode controller,
+     * nikon-z63-dwc3.h. */
+    Z63Dwc3 *ctl;
 
     /* 0x17a00000..0x17a01fff. */
     MemoryRegion exs;
@@ -312,6 +314,8 @@ typedef struct Z63Usb {
     /* 0x17a40000..0x17a40fff. */
     MemoryRegion assist;
     uint32_t assist_regs[Z63_USB_ASSIST_SIZE / 4];
+    uint32_t assist_is;         /* +0x008 status, write one to clear */
+    qemu_irq assist_irq;        /* EXS_USB3_TYPE_C_ASSIST, SPI 109 */
 
     /* -machine cfexpress=on: a card in the CFexpress slot, behind PCIe
      * port 2 (../z9-qemu's adapter, nikon-z9-pcie.h). */
@@ -450,146 +454,10 @@ static bool z63_usb_assist_offset_known(hwaddr off)
     }
 }
 
-/* ------------------------------------------------------------------ */
-/* DWC3 behaviour                                                      */
-/*                                                                    */
-/* Three self-clearing bits and two forced reads. Nothing else in the   */
-/* 0x17880000 window does anything but store and return the last write.  */
-/* ------------------------------------------------------------------ */
-
-static bool z63_dwc3_is_depcmd(hwaddr off)
-{
-    return off >= Z63_DWC3_DEP_BASE && off < Z63_DWC3_DEP_END &&
-           (off & (Z63_DWC3_DEP_STRIDE - 1)) == Z63_DWC3_DEPCMD_IN_BLK;
-}
-
-static uint64_t z63_dwc3_read(void *opaque, hwaddr off, unsigned size)
-{
-    Z63Usb *u = opaque;
-
-    if (size != 4 || (off & 3) || off >= Z63_DWC3_SIZE) {
-        z63_stop_read("DWC3", Z63_DWC3_BASE + off, size);
-        return 0;
-    }
-    if (!z63_dwc3_offset_known(off)) {
-        z63_stop_read("DWC3", Z63_DWC3_BASE + off, size);
-        return 0;
-    }
-
-    switch (off) {
-    case Z63_DWC3_DSTS:
-        /* Read-only. Two call sites. sub_40C7052C (0x40C70534), run before
-         * every STARTTRANSFER, does
-         *     if ((DSTS & 0x3C0000) && (DCTL & 0x80000000)) DCTL |= 0x100;
-         * -- "if USBLNKST is not U0, request link Recovery". 0 means U0 and
-         * the request is skipped, which is the right answer for a
-         * controller with nothing attached.
-         *
-         * The other site, 0x40C6CF6C, uses DSTS[2:0] CONNECTSPD as a 6-way
-         * jump-table index (table at rodata 0x4185B22A, dispatch BR X11 at
-         * 0x40C6CF9C) and treats a value > 5 as fault state 99; 0 is
-         * High-Speed, legal and quiet. That site is only reachable from a
-         * USB-reset EVENT, which cannot arrive while GEVNTCOUNT reads 0.
-         *
-         * Bits 22..29 (RXFIFOEMPTY, SSS, RSS, COREIDLE, DEVCTRLHLT) are
-         * read by nothing in this image and no value is asserted for them;
-         * they are 0 because nothing establishes otherwise. */
-        return 0;
-
-    case Z63_DWC3_GEVNTCOUNT:
-        /* The number of event bytes the controller has produced. The event
-         * walker sub_40C6C454 (read at 0x40C6C514) uses it as the only exit
-         * condition of a `while (1)` loop over the DRAM event buffer, so
-         * this value decides whether the firmware parses garbage.
-         *
-         * 0 is not a placeholder: this model generates no events, so no
-         * event bytes exist. Replayed against the loop it consumes one zero
-         * word from the (zeroed) buffer at 0xA1AA0C000, dispatches nothing
-         * because ((0 >> 6) & 0xF) - 1 fails the loop's own `>= 7` guard,
-         * writes GEVNTCOUNT back as 0 and returns. */
-        return 0;
-
-    default:
-        /* Includes GEVNTADRLO/HI, which sub_40C6C454 reads back at
-         * 0x40C6C4FC/0x40C6C508 to find the event buffer, and
-         * GUSB2PHYCFG, which sub_40C70378 saves at 0x40C703C8 and restores
-         * at 0x40C70514 around every endpoint command. Both need the last
-         * written value, not a synthesised one.
-         *
-         * DEPCMD reads land here too. After STARTTRANSFER, sub_40C701F0
-         * (0x40C70284) keeps bits [31:16] as the transfer resource index
-         * and later hands it to ENDTRANSFER. Real DWC3 returns a
-         * hardware-assigned XferRscIdx in [22:16]; this returns what was
-         * written. UNMEASURED -- the firmware only needs the value to be
-         * stable, and inventing an index would be no more defensible.
-         *
-         * Unwritten offsets read 0. That is NOT a measured reset value;
-         * see docs/usb-registers.md section 5, which lists the registers
-         * whose real reset state the read-modify-writes depend on. */
-        return u->dwc3_regs[off / 4];
-    }
-}
-
-static void z63_dwc3_write(void *opaque, hwaddr off, uint64_t value,
-                           unsigned size)
-{
-    Z63Usb *u = opaque;
-    hwaddr abs = Z63_DWC3_BASE + off;
-    uint32_t v = (uint32_t)value;
-
-    if (size != 4 || (off & 3) || off >= Z63_DWC3_SIZE) {
-        z63_stop_write("DWC3", abs, size, value);
-        return;
-    }
-    if (!z63_dwc3_offset_known(off)) {
-        z63_stop_write("DWC3", abs, size, value);
-        return;
-    }
-    if (off == Z63_DWC3_DSTS) {
-        /* The firmware never writes DSTS. A write means either a new
-         * firmware path or a wrong model, and both are worth a stop. */
-        z63_stop_write("DWC3-RO", abs, size, value);
-        return;
-    }
-
-    if (off == Z63_DWC3_DCTL) {
-        /* bit 30 CSFTRST is a self-clearing core reset. sub_40C71110 sets
-         * it at 0x40C71168 and then polls up to 1000 times, delay(1) each,
-         * for it to read back 0 (read 0x40C7118C, TBZ W0,#0x1E at
-         * 0x40C71190). Clearing it in the store makes the first poll
-         * succeed; leaving it set would cost 1000 scheduler delays and
-         * then be ignored. */
-        v &= ~Z63_DWC3_DCTL_CSFTRST;
-    } else if (off == Z63_DWC3_DGCMD || z63_dwc3_is_depcmd(off)) {
-        /* bit 10 CMDACT is the command-busy bit for both command
-         * interfaces. DEPCMD: written 0x40C70498, polled 0x40C704B0
-         * (TBZ W8,#0xA at 0x40C704BC), 1000 tries, then driver error 8 is
-         * stored to BSS 0xA02E7A8A0 at 0x40C704F8. DGCMD: written
-         * 0x40C705EC, polled 0x40C70608 (TBZ W0,#0xA at 0x40C7060C), same
-         * shape. Clearing it in the store is "the command completed
-         * immediately".
-         *
-         * Note what is NOT done here: the firmware never reads the DWC3
-         * CMDSTATUS field [15:12] anywhere in this image, so no completion
-         * code is synthesised. The written bits are left alone. */
-        v &= ~Z63_DWC3_CMDACT;
-    }
-
-    /* GCTL bit 11 CoreSoftReset is deliberately NOT self-cleared:
-     * sub_40C717EC sets it (0x40C71824), delays, and clears it itself
-     * (0x40C71838) without ever reading it back, so the stored value is
-     * never observed and clearing it would assert behaviour nothing
-     * measures. */
-
-    u->dwc3_regs[off / 4] = v;
-}
-
-static const MemoryRegionOps z63_dwc3_ops = {
-    .read = z63_dwc3_read,
-    .write = z63_dwc3_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
-};
+/* The DWC3's behaviour -- events, endpoint commands, transfers -- is the
+ * controller in nikon-z63-dwc3.h, which keeps this file's offset list
+ * (z63_dwc3_offset_known) and its stops. */
+#include "hw/arm/nikon-z63-dwc3.h"
 
 /* ------------------------------------------------------------------ */
 /* EXS subsystem control at 0x17A00000                                 */
@@ -790,10 +658,9 @@ static uint64_t z63_usb_assist_read(void *opaque, hwaddr off, unsigned size)
     }
 
     if (off == Z63_USB_ASSIST_IS) {
-        /* Write-1-to-clear status, two sources. Nothing here raises them,
-         * so nothing is pending. The read-modify-writes at 0x40C71768 and
-         * in the ISR then write back only the two bits they set. */
-        return 0;
+        /* Write-1-to-clear status, two sources, raised by the arming
+         * write below. */
+        return u->assist_is;
     }
 
     /* +0x010 and +0x014 are read to be modified (0x40C71728, 0x40C7177C);
@@ -813,19 +680,25 @@ static void z63_usb_assist_write(void *opaque, hwaddr off, uint64_t value,
         return;
     }
 
-    if (off == Z63_USB_ASSIST_MODE) {
-        /* The arming write. See the block comment above: completing it
-         * requires an interrupt whose line this image does not reveal, and
-         * the firmware's wait has no bound and no register in it. Stop with
-         * the PC rather than hang. */
-        z63_stop_write("USB-ASSIST-ARM", abs, size, value);
+    if (off == Z63_USB_ASSIST_IS) {
+        u->assist_is &= ~(uint32_t)value;
+        qemu_set_irq(u->assist_irq,
+                     u->assist_is & u->assist_regs[Z63_USB_ASSIST_IE / 4]);
         return;
     }
-    if (off == Z63_USB_ASSIST_IS) {
-        return; /* W1C against an always-0 status */
-    }
-
     u->assist_regs[off / 4] = (uint32_t)value;
+    if (off == Z63_USB_ASSIST_MODE && (value & 0x1f)) {
+        /* The arming write (0x40C71788, mode 0x11 or 0x15), after which
+         * sub_40C716E4 waits, unbounded, for its ISR's flag 0xa02e7b078.
+         * The ISR (sub_40C6A32C -> sub_40C717B4, INTID 141 = SPI 109,
+         * installed at 0x40C6A30C and 0x40C6BFC4) only acknowledges both
+         * sources (+0x008 |= 3) and sets the flag. DECLARED: the block
+         * answers its arming at once with source 0, which is all the
+         * firmware distinguishes. */
+        u->assist_is |= 1;
+        qemu_set_irq(u->assist_irq,
+                     u->assist_is & u->assist_regs[Z63_USB_ASSIST_IE / 4]);
+    }
 }
 
 static const MemoryRegionOps z63_usb_assist_ops = {
@@ -858,7 +731,7 @@ static void z63_usb_reset(Z63Usb *u)
 {
     unsigned i;
 
-    memset(u->dwc3_regs, 0, sizeof(u->dwc3_regs));
+    z63_dwc3_reset(u->ctl);
     memset(u->exs_regs, 0, sizeof(u->exs_regs));
     memset(u->assist_regs, 0, sizeof(u->assist_regs));
     for (i = 0; i < Z63_USB_PHY_INST; i++) {
@@ -876,14 +749,15 @@ static void z63_usb_init(Object *owner, MemoryRegion *sysmem, Z63Usb *u)
     };
     unsigned i;
 
+    u->ctl = g_new0(Z63Dwc3, 1);
     z63_usb_reset(u);
 
     /* 0x17880000..0x1788ffff, one region, so that an offset the driver has
      * never named still reaches this model and stops with the block name
      * rather than landing in the unassigned pool. */
-    memory_region_init_io(&u->dwc3, owner, &z63_dwc3_ops, u,
+    memory_region_init_io(&u->ctl->iomem, owner, &z63_dwc3_dev_ops, u->ctl,
                           "z63-usb-dwc3", Z63_DWC3_SIZE);
-    memory_region_add_subregion(sysmem, Z63_DWC3_BASE, &u->dwc3);
+    memory_region_add_subregion(sysmem, Z63_DWC3_BASE, &u->ctl->iomem);
 
     /* 0x17a00000..0x17a01fff. Shared with the PCIe driver -- see the
      * comment on Z63_EXS_BASE. */

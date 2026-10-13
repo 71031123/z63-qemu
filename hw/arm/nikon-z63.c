@@ -580,6 +580,7 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 #include "hw/arm/nikon-z63-toplcd.h"
 #include "hw/arm/nikon-z63-hdmi.h"
 #include "hw/arm/nikon-z63-usb.h"
+#include "hw/arm/nikon-z63-usbhost.h"
 #include "hw/arm/nikon-z63-sensorif.h"
 #include "hw/arm/nikon-z63-isp-apb.h"
 #include "hw/arm/nikon-z63-spibus.h"
@@ -845,6 +846,9 @@ typedef struct NikonZ63State {
     QEMUTimer *li_wait_timer;
     Z63Hdmi hdmi;              /* HDMI transmitter, 0x15496000 */
     Z63Usb usb;                /* DWC3 USB device, 0x17880000 */
+    Z63UsbHost *usbhost;       /* the host on its port, nikon-z63-usbhost.h */
+    char *usbip;               /* -machine usbip=, the host's USB/IP server */
+    bool usb_cable, usb_cable_set; /* -machine usb-cable=, the VBUS pin */
 
     uint8_t soc_revision; /* virtual; exposed as a machine property */
     uint8_t soc_chip_id;  /* virtual; exposed as a machine property */
@@ -2092,6 +2096,30 @@ static void z63_release_contacts(NikonZ63State *s)
                    (closed >> Z63_RELEASE_FULL_BIT) & 1);
 }
 
+/*
+ * Inputs the board drives on GPIO_TOP that nothing else models.
+ *
+ * The USB cable: logical pin 0xc8, descriptor .data 0xa0280ab38 = {0xc8,
+ * port 14, bit 10}, read through sub_40C15BFC by the cyclic handler
+ * sub_403204D0 every 20 ms, four equal samples to change (0xa02815924 /
+ * 0xa02815928); 1 is a cable with VBUS. Its debounced edge starts the
+ * task "USB" (sub_40321D7C) and, through the connection manager, the
+ * gadget (nikon-z63-dwc3.h). -machine usb-cable=on|off, settable at run
+ * time; on by default when usbip= is given.
+ */
+#define Z63_USB_VBUS_WORD       0x038   /* port 14 */
+#define Z63_USB_VBUS_BIT        10
+
+static uint16_t z63_gpio_board_inputs(NikonZ63State *s, hwaddr addr,
+                                      uint16_t value)
+{
+    if (addr == Z63_USB_VBUS_WORD) {
+        value = (value & ~(1u << Z63_USB_VBUS_BIT)) |
+                (s->usb_cable << Z63_USB_VBUS_BIT);
+    }
+    return value;
+}
+
 static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
 {
     NikonZ63State *s = opaque;
@@ -2127,8 +2155,8 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
         z63_wires_parse(s);
     }
     if (s->real_mcu_built && addr < 0x100 && !(addr % 4)) {
-        return z63_wires_mcu_levels(s, addr / 4,
-                                    s->gpio_config[0][addr / 4]);
+        return z63_gpio_board_inputs(s, addr,
+            z63_wires_mcu_levels(s, addr / 4, s->gpio_config[0][addr / 4]));
     }
 
     /*
@@ -2147,7 +2175,8 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
                      "this model never changes", z63_current_pc(),
                      s->gpio_config[0][4]);
     }
-    return s->gpio_config[addr / 0x100][(addr % 0x100) / 4];
+    return z63_gpio_board_inputs(s, addr,
+                                 s->gpio_config[addr / 0x100][(addr % 0x100) / 4]);
 }
 
 /*
@@ -4659,6 +4688,21 @@ static void z63_init(MachineState *machine)
     /* DWC3 USB in device mode plus its EXS and PHY glue.
      * See docs/usb-registers.md. */
     z63_usb_init(OBJECT(machine), sysmem, &s->usb);
+    /* The other end of the camera's USB port: a host, with -machine
+     * usbip= in front. See nikon-z63-usbhost.h and nikon-z63-dwc3.h. */
+    s->usbhost = g_new0(Z63UsbHost, 1);
+    z63_usbhost_init(s->usbhost, s->usb.ctl, s->usbip, &error_fatal);
+    if (!s->usb_cable_set && s->usbip) {
+        s->usb_cable = true;
+    }
+    if (s->usb_cable) {
+        error_report("Z63_USB: a USB cable is in (GPIO port 14 bit 10)");
+    }
+    /* EXS_USB3_TYPE_C_ASSIST, the 0x17a40000 block's line. */
+    s->usb.assist_irq = qdev_get_gpio_in(s->gic, Z63_GIC_SPI(109));
+    s->usb.ctl->trace = getenv("Z63_DWC3_TRACE") != NULL;
+    /* EXS_USB3_TYPE_C_CONTROLLER, the DWC3's event interrupt. */
+    s->usb.ctl->irq = qdev_get_gpio_in(s->gic, Z63_GIC_SPI(108));
     if (s->cfexpress && !s->z9_capture) {
         error_report("cfexpress=on needs z9-capture=on: the slot's PCIe port "
                      "is ../z9-qemu's adapter (nikon-z63-z9lab.h)");
@@ -5397,6 +5441,36 @@ static char *z63_prop_get_mcu_keys(Object *obj, Error **errp)
     return g_strdup(NIKON_Z63(obj)->mcu_keys ? NIKON_Z63(obj)->mcu_keys : "");
 }
 
+static bool z63_prop_get_usb_cable(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->usb_cable;
+}
+
+static void z63_prop_set_usb_cable(Object *obj, bool value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    if (s->usbhost && value != s->usb_cable) {
+        error_report("Z63_USB: USB cable %s", value ? "plugged in"
+                                                     : "pulled out");
+    }
+    s->usb_cable = value;
+    s->usb_cable_set = true;
+}
+
+static char *z63_prop_get_usbip(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->usbip);
+}
+
+static void z63_prop_set_usbip(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->usbip);
+    s->usbip = g_strdup(value);
+}
+
 static char *z63_prop_get_power_off(Object *obj, Error **errp)
 {
     return g_strdup(NIKON_Z63(obj)->power_off);
@@ -5839,6 +5913,19 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "The posture sensor's input, x:y:z in milligravity; default 0:0:1000, "
         "a body at rest. Settable at run time with qom-set. See "
         "nikon-z63-imu.h.");
+    object_class_property_add_bool(oc, "usb-cable", z63_prop_get_usb_cable,
+                                   z63_prop_set_usb_cable);
+    object_class_property_set_description(oc, "usb-cable",
+        "A USB cable with VBUS in the camera's USB-C port (GPIO port 14 "
+        "bit 10): on or off; settable at run time with qom-set. On by "
+        "default when usbip= is given.");
+    object_class_property_add_str(oc, "usbip", z63_prop_get_usbip,
+                                  z63_prop_set_usbip);
+    object_class_property_set_description(oc, "usbip",
+        "A USB/IP server for the camera's USB port: <path>, unix:<path>, "
+        "or [tcp:]<host>:<port>. The camera appears as bus id 1-1 once it "
+        "is on the bus (usbip attach -r <host> -b 1-1; z63-tools/ptp.py). "
+        "See nikon-z63-usbhost.h.");
     object_class_property_add_str(oc, "power-off", z63_prop_get_power_off,
                                   z63_prop_set_power_off);
     object_class_property_set_description(oc, "power-off",

@@ -10,7 +10,7 @@ what is known not to work, and the order proposed for what is next. The
 history of how it got here is kept short at the end; the commit messages
 carry the detail.
 
-## Where it stands (2026-10-13, `mcu-link` at 3ac1f42)
+## Where it stands (2026-10-13, `mcu-link`)
 
 * **Boot.** The RTOS runs on three A53 cores and starts CPU3 itself
   (`Z63: released CPU3 at pc=0x40160000`); Linux 4.14 boots there to the
@@ -39,6 +39,16 @@ carry the detail.
 * **Storage.** NAND (the "ANAND" store, `nand=`), the settings journal in
   SNOR_USER (written; not saved to the file), a CFexpress card on PCIe
   (`cfexpress=on`, QEMU's nvme; the camera formats it), an empty SD slot.
+* **USB.** `-machine usbip=<socket or host:port>` puts a host on the
+  camera's USB-C port (`nikon-z63-usbhost.h`) in front of a device-mode
+  DWC3 (`nikon-z63-dwc3.h`), with the cable in (`usb-cable=`). The camera
+  enumerates as 04b0:0454 (Still Image class) and answers PTP over USB/IP:
+  `z63-tools/ptp.py <socket> info | ls | get | get-latest | capture`
+  (Linux's `usbip attach` + gphoto2 against `usbip=tcp:...:3240` should
+  work too; not tried). On the camera's screen the first session brings
+  up "upload priority mode"; a remote release (InitiateCaptureRecInMedia,
+  electronic shutter set) writes the picture to the card and the host
+  downloads it.
 * **Standby.** 30 s after live view starts with no key pressed, the
   camera's suspend-to-RAM runs to its end -- cores off, DRAM in
   self-refresh, the power-hold line dropped -- and `-machine power-off=`
@@ -75,7 +85,15 @@ Ranked by how much of the camera each one blocks.
 5. **Settings do not persist across boots.** SNOR_USER writes are not
    saved (an opt-in `snor-user-save=` was proposed), so d6 must be set
    every boot.
-6. **Smaller ones, each seen once:** live-view zoom ends in camera error
+6. **Only the first remote release works.** It is taken from upload
+   priority mode (live-view state 0xA03D8221C = 4); after it the camera
+   is back in live view (state 2), and the next InitiateCaptureRecInMedia
+   answers 0x200F after 20 s: the release (sub_40F903B8, case 2) waits 10 s
+   each for flags 0x40000000 then 0x100000 on group 0xA03D81618 and gets
+   neither (the capture service returns 32, the PTP handler maps it). No
+   static setter of 0x40000000 was found. Releases from the shutter button
+   keep working.
+7. **Smaller ones, each seen once:** live-view zoom ends in camera error
    0x40 with the scanout stopped; AF-ON with no lens leaves the camera
    unresponsive; Setup > clean image sensor NACKs on I2C bank 2 address
    0x34; voice-memo options and the colour-balance picture use GFX draws
@@ -115,6 +133,19 @@ calibration commands of sub_455CB8CC (never reached).
 5. **Persist settings** behind an opt-in property (item 5).
 6. The histogram's bins (computed from the RAW pipeline's frame), and the
    smaller items as the UI sweep reaches them.
+7. **Wi-Fi** (scouted 2026-10-13, nothing built): the radio is a Cypress
+   CYW43455 (FullMAC) on the SDIO host at 0x17830000 (SPI 97-99, the empty
+   slot of `nikon-z63-wlsd.h`), driven by **Linux** -- brcmfmac with
+   firmware cyfmac43455-sdio 7.45.268 from the initramfs, wpa_supplicant /
+   hostapd run by LaIfCtrl, the PTP/IP listener (TCP 15740) in
+   LaNetCameraCtrl. The RTOS only orders it over the IPCU (0x0C851000,
+   deliberately unmodelled), which is the first gate. Then: an SDIO card
+   model (QEMU has none, and `hw/sd/sdhci.c` never raises CARDINT), the
+   chip's backplane and SDPCM/BCDC command responder (the firmware is
+   accepted, never run), and its data channel bridged to `-netdev user`
+   with `hostfwd=tcp::15740`. Roughly 4-5k lines; a first test without the
+   IPCU is modprobe sdhci-nikon + wpa_supplicant + udhcpc by hand from the
+   BusyBox console.
 
 ## How the work is done
 

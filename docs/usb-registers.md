@@ -555,16 +555,13 @@ Model answer: **a write to DGCMD stores the value with bit 10 forced to 0.**
 0x40c7179c  B.NE  loc_40C7178C            ; <-- NO BOUND
 ```
 
-The flag is set only by the ISR `sub_40C717B4`, which the model does not
-drive. There is no register read in the loop, so there is no place to hook
-a stop except the arming write itself. The model therefore **stops on the
-write to 0x17A40014** with the offending PC, rather than spinning forever
-with no diagnostic. The header says exactly what to add if a bring-up run
-needs to get past it (raise the block's interrupt -- `EXS_USB3_TYPE_C_ASSIST`
-is SPI 109, or it may instead arrive through the 0x17A01000 mux; which of
-the two is wired **was not determined**, because the handler is installed
-at runtime and neither `sub_40C6A32C` nor `sub_40C717B4` appears as a
-32-bit constant anywhere in the image).
+The flag is set only by the ISR `sub_40C717B4`. There is no register read
+in the loop. The first model stopped on the arming write; since the USB
+work (2026-10-13) the arming write instead sets status bit 0 and raises
+**SPI 109** (DECLARED: what the block measures is still unknown, so it
+answers at once). The ISR runs on that line, clears the status, sets the
+flag, and the bring-up goes on to the run bit -- so the handler is on SPI
+109 itself, not on a channel of the 0x17A01000 mux.
 
 This path runs only when the gadget stack is started: `sub_40C6C7F8` case
 0x4000004 at 0x40C6DAB8/0x40C6DAC0 calls `sub_40C7160C` then
@@ -658,8 +655,9 @@ stop):
 * `0x17A00000 + 0x2000` -- all 68 enumerated offsets, with 0x1000..0x1024
   reading 0.
 * `0x17A20000 + 0x1000` -- `+0x010` only.
-* `0x17A40000 + 0x1000` -- the six established offsets; `+0x008` reads 0;
-  `+0x014` stops on write.
+* `0x17A40000 + 0x1000` -- the six established offsets; `+0x008` is the
+  status (write 1 to clear); the arming write to `+0x014` sets bit 0 and
+  raises SPI 109 (section 4.5).
 * `0x17A60000 + 0x1000` -- the five established offsets.
 
 **Refused, deliberately:**
@@ -676,18 +674,20 @@ stop):
   the board's `z63_unmapped` trap already names the address and PC. Section
   0 has everything needed to start on it.
 
-**Not attempted at all** (and out of scope by instruction): any USB device
-model, descriptor handling, TRB execution, event generation, or transfer
-emulation. Nothing in this model walks the DRAM rings at 0xA1AA09410 or
-produces an event in the buffer at 0xA1AA0C000.
+**Added later (2026-10-13):** the device side. `hw/arm/nikon-z63-dwc3.h`
+now owns the 0x17880000 window: endpoint commands, the TRB rings at
+0xA1AA09410 + 1040n, the event buffer at 0xA1AA0C000, the interrupt on SPI
+108. `hw/arm/nikon-z63-usbhost.h` is the host on the other end of the cable
+(enumeration, then a USB/IP server, `-machine usbip=`), and
+`-machine usb-cable=` drives the VBUS pin (GPIO port 14 bit 10). PTP from
+a host: `z63-tools/ptp.py`. The headers carry the details.
 
 **Could not be determined:**
 
 1. What 0x17A40000 *is*. Register roles are solid; function is guesswork.
    The constants 93750 and 53 are unexplained.
-2. Which interrupt line the 0x17A40000 ISR is attached to (SPI 109 directly,
-   or a channel of the 0x17A01000 mux). The handler is installed at runtime
-   and its address appears nowhere as a constant.
+2. ~~Which interrupt line the 0x17A40000 ISR is attached to.~~ SPI 109
+   directly (section 4.5).
 3. The bit meanings of `0x17A20010[17:14]` / `0x17A60010[17:14]` beyond
    "clear to run, set to park".
 4. The meaning of the four port-1 tuning words 0x000FE188, 0x00086800,

@@ -47,9 +47,18 @@
  * after power comes on it raises the boot interrupt (S1 bit 7), and
  * repeats the edge every 100 ms until 0x10 has been read, so a line not
  * yet installed does not lose it. The interrupt line idles high and goes
- * low for each report, released when the report has been read (0x10
- * with no finger, or the last record). While a finger is down a report
- * is made every 16 ms; the release makes one more. S1 bit 7 stays set
+ * low when there is something to read, released when it has been read
+ * (0x10 with no finger, or the last record). Register 0x10 answers the
+ * panel as it is at that read -- the fingers down now -- and the records
+ * that follow are that snapshot. While a finger is down the line is
+ * lowered again 16 ms after each report, but never while a report is
+ * still unread: the driver services one edge per report (sub_40CC1BA8
+ * runs well below 62.5 reports a second here), and an edge stacked on an
+ * unread one made it read 0x10 a second time, find no record, and pass
+ * TPIS a release in the middle of a drag -- which the menus then took as
+ * a tap. A lift reports the finger's last position first, if it was not
+ * yet reported (TPIS's release carries the last point it saw), then the
+ * release, once. S1 bit 7 stays set
  * after the boot (a "ready" flag nothing else tests). Touches are made
  * only while registers 1 and 2 both hold 1 (scanning). The version reads
  * 1.00.00. Fingers come from QEMU's multi-touch input (input-send-event
@@ -94,9 +103,12 @@ typedef struct Z63Touch {
     unsigned fingers;           /* down now */
     uint16_t x[Z63_TOUCH_FINGERS], y[Z63_TOUCH_FINGERS];
     bool release_pending;       /* one report with no finger owed */
+    bool final_pending;         /* the lifted finger's last point, unreported */
+    uint16_t final_x, final_y;
     unsigned report_n;          /* fingers in the report being read */
     unsigned records_left;
     uint16_t rx_x[Z63_TOUCH_FINGERS], rx_y[Z63_TOUCH_FINGERS];
+    uint16_t last_x, last_y;    /* finger 0 as last reported */
     uint64_t reports, boot_edges, dropped;
     bool drop_named;            /* this touch's drop already reported */
     /* QEMU multi-touch input, per slot until the sync */
@@ -116,23 +128,39 @@ static void z63_touch_int(Z63Touch *t, bool low)
     z63_extint_set(t->extint, Z63_TOUCH_INT_LINE, !low);
 }
 
-/* A report: the fingers as they are now, latched for the reads. */
+/* Something to report: lower the line, unless a report is still unread
+ * (its read will answer the panel as it is by then). */
 static void z63_touch_report(Z63Touch *t)
 {
-    t->report_n = t->fingers;
-    for (unsigned i = 0; i < t->fingers; i++) {
-        t->rx_x[i] = t->x[i];
-        t->rx_y[i] = t->y[i];
+    if (!t->int_low) {
+        t->reports++;
+        z63_touch_int(t, true);
+    }
+}
+
+/* Register 0x10 read: the snapshot the records are read from. */
+static void z63_touch_snapshot(Z63Touch *t)
+{
+    if (t->fingers) {
+        t->report_n = t->fingers;
+        for (unsigned i = 0; i < t->fingers; i++) {
+            t->rx_x[i] = t->x[i];
+            t->rx_y[i] = t->y[i];
+        }
+    } else if (t->final_pending) {
+        t->final_pending = false;
+        t->report_n = 1;
+        t->rx_x[0] = t->final_x;
+        t->rx_y[0] = t->final_y;
+    } else {
+        t->release_pending = false;
+        t->report_n = 0;
+    }
+    if (t->report_n) {
+        t->last_x = t->rx_x[0];
+        t->last_y = t->rx_y[0];
     }
     t->records_left = t->report_n;
-    if (!t->fingers) {
-        t->release_pending = false;
-    }
-    t->reports++;
-    if (t->int_low) {
-        z63_touch_int(t, false);        /* make an edge for this one */
-    }
-    z63_touch_int(t, true);
 }
 
 static void z63_touch_tick(void *opaque)
@@ -155,10 +183,8 @@ static void z63_touch_tick(void *opaque)
     if (!z63_touch_scanning(t)) {
         return;
     }
-    if (t->fingers || t->release_pending) {
+    if (t->fingers || t->final_pending || t->release_pending) {
         z63_touch_report(t);
-    }
-    if (t->fingers) {
         timer_mod(t->timer, now + Z63_TOUCH_FRAME_NS);
     }
 }
@@ -174,6 +200,7 @@ static void z63_touch_power(Z63Touch *t, bool on)
     t->boot_pending = on;
     t->records_left = 0;
     t->report_n = 0;
+    t->final_pending = t->release_pending = false;
     t->regs[0x01] = t->regs[0x02] = 0;
     z63_touch_int(t, false);
     if (on) {
@@ -203,6 +230,9 @@ static void z63_touch_apply(Z63Touch *t, unsigned n, const uint16_t *x,
         t->drop_named = false;
         if (t->fingers) {
             t->release_pending = true;
+            t->final_x = t->x[0];
+            t->final_y = t->y[0];
+            t->final_pending = t->x[0] != t->last_x || t->y[0] != t->last_y;
         }
     }
     t->fingers = n;
@@ -332,7 +362,12 @@ static bool z63_touch_start(Z63Touch *t, bool receive)
     memset(t->rx, 0, sizeof(t->rx));
     switch (t->pointer) {
     case 0x10:
-        t->rx[0] = t->boot_pending ? 0 : t->report_n;
+        if (t->boot_pending) {
+            t->report_n = t->records_left = 0;
+        } else {
+            z63_touch_snapshot(t);
+        }
+        t->rx[0] = t->report_n;
         t->rx[1] = (t->boot_pending || t->booted) ? 0x80 : 0;
         t->rx_len = 2;
         if (t->boot_pending) {

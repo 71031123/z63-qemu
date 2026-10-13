@@ -118,4 +118,15 @@ static const uint16_t z63_isp_apb_status_offsets[] = {
     0x03a0, 0x03a4,
 };
 
+/*
+ * Device 0x1a0's acknowledge words, reached only through the base its
+ * driver keeps at 0xa0280d6b0 (set by sub_40C1F978), so the harvest above
+ * cannot see them: sub_40C1FBC8 reads +0x2dc, +0x2e8 and +0x2f4 and writes
+ * each back (0x40c1fbf4..0x40c1fc0c), as sub_40C1FB40 does for +0x294..
+ * +0x2d0, which the harvest has. Storage.
+ */
+static const uint16_t z63_isp_apb_1a0_ack_offsets[] = {
+    0x02dc, 0x02e8, 0x02f4,
+};
+
 #endif /* HW_ARM_NIKON_Z63_ISP_APB_H */

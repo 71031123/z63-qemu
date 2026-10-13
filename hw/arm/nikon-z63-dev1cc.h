@@ -30,9 +30,10 @@
  * 0x40c0a000-0x40c0d000, by z63-tools/handle_offsets.py --field 8: a forward
  * dataflow over the basic-block graph.
  *
- * The window is 0x1000, which the table constrains from above -- 0x15180000
- * and 0x15182000 are only 0x2000 apart -- and the highest offset in the set
- * is well inside it.
+ * The window is 0x2000, the most the table allows -- 0x15180000 and
+ * 0x15182000 are only 0x2000 apart -- because the per-channel registers
+ * below run to +0x1c00 + 0x21c. They were 0x1000 while only the harvested
+ * set was known.
  *
  * What is a declared choice
  * -------------------------
@@ -48,7 +49,7 @@
 #ifndef HW_ARM_NIKON_Z63_DEV1CC_H
 #define HW_ARM_NIKON_Z63_DEV1CC_H
 
-#define Z63_DEV1CC_SIZE  0x01000
+#define Z63_DEV1CC_SIZE  0x02000
 
 static const struct {
     const char *name;
@@ -72,6 +73,26 @@ static const uint16_t z63_dev1cc_offsets[] = {
     0x0400, 0x0404, 0x0410, 0x0414, 0x0418, 0x041c, 0x0420, 0x0424,
     0x0428, 0x0430, 0x0434, 0x0470, 0x0474, 0x0480, 0x0484, 0x0488,
     0x0490, 0x0494,
+};
+
+/*
+ * Eight channels, two groups of four, which the harvest cannot see because
+ * the base is computed: the loop at 0x40c0b048-0x40c0b0f0 runs i < 2,
+ * j < 4 over base + 0x1000 * i + 0x400 * j and writes +0x144 (0x40c0b084)
+ * and +0x15c/+0x160 (0x40c0b0ac/0x40c0b0b4), then calls three helpers with
+ * (i, j) that build the same base: sub_40C0B354 (+0x154..+0x1bc),
+ * sub_40C0B4C4 (+0x1c0..+0x1e0) and sub_40C0B524 (+0x200..+0x21c). The
+ * helpers are also called from 0x40c0b1e4, 0x40c0b260 and 0x40c94c60..
+ * 0x40c94d30. The set below is one channel's, relative to its base, and
+ * is applied at all eight. Storage, written only.
+ */
+static const uint16_t z63_dev1cc_chan_offsets[] = {
+    0x0144, 0x0154, 0x0158, 0x015c, 0x0160, 0x0164, 0x0168, 0x016c,
+    0x0170, 0x0174, 0x0178, 0x017c, 0x0180, 0x0184, 0x0188, 0x018c,
+    0x0190, 0x0198, 0x019c, 0x01a0, 0x01a4, 0x01a8, 0x01ac, 0x01b0,
+    0x01b4, 0x01b8, 0x01bc, 0x01c0, 0x01c4, 0x01c8, 0x01cc, 0x01d0,
+    0x01d4, 0x01d8, 0x01dc, 0x01e0, 0x0200, 0x0204, 0x0208, 0x020c,
+    0x0210, 0x0214, 0x0218, 0x021c,
 };
 
 /* Only ever read by the firmware -- the declared choice above. */

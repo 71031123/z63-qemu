@@ -401,7 +401,12 @@ static bool z63_z9lab_lane0_ack_on;
  * z63-lv-frame-done (default on) raises the others with the frame's
  * bits: B0..B2 bit 12; FRECT_LV, while its gate is open, bit 27 and, on
  * the third frame since the gate opened and every fourth after, bit 29;
- * E bit 0 at the first frame after it is enabled. And it makes its frames
+ * E bit 0 at the first frame after it is enabled or started. E is the
+ * live view's histogram: the second DISP press configures it through
+ * sub_40C2767C (+0x04..+0x44 of 0x15430100, admitted as storage with the
+ * bits each store can set) and starts it each frame (+0x00 = 1 at
+ * 0x40c27670, from 0x40e65368), and on bit 0 sub_40C2662C reads its bins
+ * from 0x15c00000 (the board's RSZ-HIST window). And it makes its frames
  * on the capture tick of the sensor's frame timing -- the tick that also
  * delivers the frame's statistics and engine 0x150c's bit 2 -- instead of
  * on a 33.3 ms clock of its own: the sensor-mode cycle below turns capture

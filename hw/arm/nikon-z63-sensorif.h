@@ -96,7 +96,7 @@
 #define HW_ARM_NIKON_Z63_SENSORIF_H
 
 #define Z63_SENSORIF_BASE   0x15080000ULL
-#define Z63_SENSORIF_SIZE   0x5000
+#define Z63_SENSORIF_SIZE   0x5800 /* to device 0x190's 0x15085400 bank */
 
 static const uint16_t z63_sensorif_offsets[] = {
     0x0000, 0x0004, 0x0008, 0x000c, 0x0010, 0x0014, 0x0018, 0x001c,
@@ -220,6 +220,36 @@ static const uint16_t z63_sensorif_dev190_bank1_offsets[] = {
     0x0048, 0x004c, 0x0050, 0x0054, 0x0058, 0x005c, 0x00e0, 0x00e4,
     0x00e8, 0x00ec, 0x00f0, 0x00f4, 0x00f8, 0x00fc, 0x0104, 0x0108,
     0x010c, 0x0110, 0x0114, 0x0118, 0x013c, 0x0144,
+};
+
+/*
+ * Device 0x18e (descriptor 0xa0280d8c8, base +8 = 0x15080000): two words
+ * its interrupt handlers acknowledge through the base the driver keeps at
+ * 0xa0280d8d0, which no [X0,#8] harvest sees: +0x54, read and written back
+ * by sub_40C2B4C8 for line 255 (0x40c2b4f8/0x40c2b514, the status whose
+ * enable is +0x50), and +0x60, by sub_40C2B5D4 (0x40c2b5ec). Storage.
+ */
+static const uint16_t z63_sensorif_dev18e_ack_offsets[] = {
+    0x0054, 0x0060,
+};
+
+/*
+ * Device 0x190's third and fourth bases, descriptor +24 = 0x15085000 and
+ * +32 = 0x15085400, the pages the power-down dump also copies (0x300 bytes
+ * each, see z63_ramdmp_load). No handle-based function applies an offset
+ * to either (handle_offsets.py --field 24 / 32 over 0x40c29000-0x40c2c000
+ * finds none); the only code that touches them is four interrupt handlers
+ * that load the base out of 0xa0280d898 (+24) and 0xa0280d8a0 (+32) and
+ * write back what they read -- acknowledge words:
+ *
+ *   sub_40C29C98 / sub_40C29D34   +0x108
+ *   sub_40C29CCC / sub_40C29D68   +0x24, +0x110, +0x118, +0x11c, the four
+ *                                 values then handed to the callback
+ *
+ * Storage: a word reads what was last written, 0 until then.
+ */
+static const uint16_t z63_sensorif_dev190_bank34_offsets[] = {
+    0x0024, 0x0108, 0x0110, 0x0118, 0x011c,
 };
 
 #endif /* HW_ARM_NIKON_Z63_SENSORIF_H */

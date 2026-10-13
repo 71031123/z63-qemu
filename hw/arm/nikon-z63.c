@@ -35,6 +35,7 @@
 #include "qemu/error-report.h"
 #include "system/reset.h"
 #include "system/runstate.h"
+#include "target/arm/arm-powerctl.h"
 #include "hw/boards.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/arm/boot.h"
@@ -235,6 +236,8 @@
  *   +0x248 clock control: plain storage (the GPU helper read-modify-writes it) */
 #define Z63_RELEASE_BASE    0x0D154000ULL
 #define Z63_RELEASE_SIZE    0x400
+#define Z63_CPUSTAT_BASE    0x0C86A000ULL /* the cores' WFI status page */
+#define Z63_CPUSTAT_SIZE    0x1000
 
 #define Z63_IMAGE_WINDOW_BASE 0x40000000ULL /* RTOS image window (boot header) */
 #define Z63_IMAGE_WINDOW_SIZE (128 * MiB)   /* header declares 0x08200000 */
@@ -553,6 +556,7 @@ typedef struct Z63Win {
 #define Z63_BLK_INST        5
 #define Z63_BLK_WINDOW      0x10000 /* highest register seen is +0xf018 */
 #define Z63_BLK_CAP         0x02c   /* capability word: tested only for zero */
+#define Z63_DDR_CHANNELS    4       /* instances 0..3; 4 writes to all */
 
 /* Driver upload window at 0x14c00000. */
 #define Z63_UPK_BASE        0x14C00000ULL
@@ -587,6 +591,7 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 #include "hw/arm/nikon-z63-dev1cf.h"
 #include "hw/arm/nikon-z63-codec.h"
 #include "hw/arm/nikon-z63-dev1cc.h"
+#include "hw/arm/nikon-z63-dev184.h"
 #include "hw/arm/nikon-z63-noc.h"
 #include "hw/arm/nikon-z63-xdmac.h"
 #include "hw/arm/nikon-z63-nand.h"
@@ -705,6 +710,9 @@ typedef struct NikonZ63State {
      * window: [0..2] = clear window 0x0D154240 + 4*i, [3..5] = set window
      * 0x0D154340 + 4*i. See the comment above z63_reset_masks. */
     uint32_t reset_word[6];
+    MemoryRegion cpustat;        /* 0x0c86a000, see z63_cpustat_read */
+    uint32_t cpustat_last;       /* last status read, for the log */
+    unsigned cpustat_logged;
     ARMCPU *cpu[Z63_NUM_CPU];
     CPUClusterState a53_cluster;     /* cluster 0; the body MCU is 1 */
 
@@ -761,6 +769,8 @@ typedef struct NikonZ63State {
     Z63RegWindow dev1cf;
     Z63RegWindow codec;
     Z63RegWindow dev1cc[ARRAY_SIZE(z63_dev1cc)];
+    Z63RegWindow dev184;         /* nikon-z63-dev184.h */
+    Z63RegWindow rszhist;        /* 0x15c00000, see its creation */
     Z63XdmacCtrl xdmac[Z63_XDMAC_CTRLS];
 
     Z63Win emio[3];
@@ -781,6 +791,7 @@ typedef struct NikonZ63State {
 
     MemoryRegion sib_region;
     uint32_t sib[Z63_BLK_INST][Z63_BLK_WINDOW / 4];
+    bool ddr_req_busy[Z63_DDR_CHANNELS]; /* see z63_ddr_broadcast */
 
     MemoryRegion upk_region;
     uint32_t upk[Z63_UPK_SIZE / 4];
@@ -826,6 +837,7 @@ typedef struct NikonZ63State {
     char *z9_capture_raw;
     char *mcu_keys;              /* held keys, nikon-z63-mcu.h */
     char *mcu_rtc;               /* the MCU's calendar at power-on */
+    char *power_off;             /* power-hold dropped: shutdown|continue */
     QEMUTimer *li_wait_timer;
     Z63Hdmi hdmi;              /* HDMI transmitter, 0x15496000 */
     Z63Usb usb;                /* DWC3 USB device, 0x17880000 */
@@ -2134,6 +2146,47 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
     return s->gpio_config[addr / 0x100][(addr % 0x100) / 4];
 }
 
+/*
+ * The EXPEED's power-hold line: port 3 bit 11. The pin setup drives it
+ * high at boot -- sub_41187B00 writes 0x0d15100c = 0xffff0800 from its
+ * table (0x44b17708), as the loader's sub_40003794 does -- and each of the
+ * image's three ways to switch the body off drives it low and nothing
+ * else does: the standby power-down sub_4019502C as its last store before
+ * WFI (0x401952e8, 0x0d15100c = 0x08000000: mask bit 11, value 0), the
+ * loader's power-off sub_4009360C (0x40093628, after waiting on port 9's
+ * input) and the emergency power-off in sub_40C07EB8 (0x40c08020, through
+ * sub_40C15BB8 after ten bad readings of an input), each followed by a
+ * spin or WFI. The body MCU watches it (its power manager cuts the
+ * EXPEED's rails when the input it polls after the power-off frame reads
+ * low, sub_803C6A8 -> sub_803C7F4, keeping one rail, DRAM's, for a
+ * standby), so it is the EXPEED's "keep my power on".
+ *
+ * What the MCU does with the line is not modelled (it is not in the
+ * default mcu-wires=), nor is the wake: the MCU powering the EXPEED back
+ * up on a key, which the EXPEED's start-up takes as a resume when port 3
+ * bit 6 reads high (the DRAM init's mode 3; sub_40D6F7F0 at 0x40d6f844).
+ * The power-off property decides what the machine does: shutdown (the
+ * default) asks QEMU for a guest shutdown, as a camera that switched
+ * itself off -- -action shutdown=pause keeps the VM for inspection;
+ * continue only logs, leaving the EXPEED in its WFI and the MCU running.
+ */
+#define Z63_POWER_HOLD_WORD     0x00c   /* port 3 */
+#define Z63_POWER_HOLD_BIT      (1u << 11)
+
+static void z63_power_hold_dropped(NikonZ63State *s)
+{
+    bool shutdown = !s->power_off || !strcmp(s->power_off, "shutdown");
+
+    error_report("Z63_POWER: the EXPEED dropped its power-hold line (GPIO "
+                 "port 3 bit 11, pc=0x%" PRIx64 ") -- %s", z63_current_pc(),
+                 shutdown ? "the camera switched itself off; shutting down "
+                            "(power-off=shutdown)"
+                          : "power-off=continue, the EXPEED idles");
+    if (shutdown) {
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+    }
+}
+
 static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
                            unsigned size)
 {
@@ -2159,6 +2212,10 @@ static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
     }
     if (addr == Z63_AUDIO_CS_PORT * 4) {
         z63_audio_cs(&s->audio, *config);
+    }
+    if (addr == Z63_POWER_HOLD_WORD && (mask & Z63_POWER_HOLD_BIT) &&
+        !(value & Z63_POWER_HOLD_BIT)) {
+        z63_power_hold_dropped(s);
     }
 }
 
@@ -2879,6 +2936,46 @@ static const MemoryRegionOps z63_vpipe_ops = {
 /* and a write there stops rather than being absorbed.                  */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Instances 0..3 are the four DDR channels and instance 4 writes to all of
+ * them: the two routines that take DRAM through self-refresh program
+ * 0x138xxxxx only and wait on the same offsets of 0x11800000, 0x12000000,
+ * 0x12800000 and 0x13000000. They are the frequency change sub_418422B8
+ * and the standby power-down sub_4019502C (from 0x401951c0):
+ *
+ *   +0x7800 = 0x100  enter      channels' +0x7940 reads 0x10
+ *                               (sub_418422B8 waits == 0x10, the
+ *                               power-down for bit 4)
+ *   +0x7800 = 0x200  leave      +0x7940 reads 0 (0x41842560..80)
+ *   +0x7458 bit 16   request    the frequency change waits for the
+ *                               channels' +0x7458 == 0x80010001 after
+ *                               writing 0x80010000; the power-down
+ *                               writes (old | 0x80010000), waits for
+ *                               bit 0 clear, drops bit 16 and waits for
+ *                               bit 0 set
+ *
+ * So bit 0 of a channel's +0x7458 is an acknowledge that goes down while
+ * a request is taken and up when it is done. DECLARED: every handshake
+ * completes at once -- +0x7940 answers the 0x7800 command on the write,
+ * and +0x7458 reads the written word with bit 0 = bit 31 (enable), except
+ * that the first read of each channel after a write with bit 16 set shows
+ * bit 0 clear. +0x7d20 and +0x7900, which the same routines wait to read
+ * 0, read what they hold, 0. Nothing else is copied to the channels.
+ */
+static void z63_ddr_broadcast(NikonZ63State *s, hwaddr off, uint32_t value)
+{
+    for (unsigned ch = 0; ch < Z63_DDR_CHANNELS; ch++) {
+        if (off == 0x7800 && value == 0x100) {
+            s->sib[ch][0x7940 / 4] = 0x10;
+        } else if (off == 0x7800 && value == 0x200) {
+            s->sib[ch][0x7940 / 4] = 0;
+        } else if (off == 0x7458) {
+            s->sib[ch][0x7458 / 4] = (value & ~1u) | (value >> 31);
+            s->ddr_req_busy[ch] = value & 0x10000;
+        }
+    }
+}
+
 static uint64_t z63_sib_read(void *opaque, hwaddr addr, unsigned size)
 {
     NikonZ63State *s = opaque;
@@ -2898,6 +2995,10 @@ static uint64_t z63_sib_read(void *opaque, hwaddr addr, unsigned size)
     if (off >= Z63_BLK_WINDOW) {
         z63_stop_read("SIBLING", Z63_BLK_BASE + addr, size);
         return 0;
+    }
+    if (inst < Z63_DDR_CHANNELS && off == 0x7458 && s->ddr_req_busy[inst]) {
+        s->ddr_req_busy[inst] = false;
+        return s->sib[inst][off / 4] & ~1u;
     }
     return s->sib[inst][off / 4];
 }
@@ -2925,6 +3026,9 @@ static void z63_sib_write(void *opaque, hwaddr addr, uint64_t value,
         return;
     }
     s->sib[inst][off / 4] = value;
+    if (inst == Z63_DDR_CHANNELS) {
+        z63_ddr_broadcast(s, off, value);
+    }
 }
 
 static const MemoryRegionOps z63_sib_ops = {
@@ -3086,17 +3190,28 @@ static void z63_release_write(void *opaque, hwaddr offset, uint64_t value,
 
     if (win == 1) {
         /* Writing a core bit in the set window holds that core in reset.
-         * No image path does it and the model does not implement it, so
-         * report rather than silently swallow it. The core bits are bits
-         * 1..3 of the offset-4 word only: the same bits of words 0 and 2
-         * are other routes of the table at 0x4184BD5C (word 0 bit 1 is
-         * route 1), which are latched like every other route. */
-        if (idx == 1 && (value & UINT64_C(0x0e))) {
-            error_report("Z63_RESET: core reset asserted with 0x%" PRIx64
-                         " at +0x%" PRIx64 " -- not modelled, stopping",
-                         value, (uint64_t)offset);
-            qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_GUEST_PANIC,
-                                                   3);
+         * Two paths do, each after 0x0c86a010 shows the core in WFI (see
+         * z63_cpustat_read): the power-down sub_4019502C holds cores 1 and
+         * 2 (0x40195170, 0xf0007fb6) and the CPU3 off routine at
+         * 0x40179f50 holds core 3 (0x40179f80, 8). The core is switched
+         * off as PSCI CPU_OFF does, and its release bit drops, so a later
+         * clear of the same bit starts it afresh from the mailbox. The
+         * core bits are bits 1..3 of the offset-4 word only: the same bits
+         * of words 0 and 2 are other routes of the table at 0x4184BD5C
+         * (word 0 bit 1 is route 1), which are latched like every other
+         * route. */
+        for (i = 1; idx == 1 && i < Z63_NUM_CPU; i++) {
+            if (!(value & (1U << i)) || !s->cpu[i] ||
+                s->cpu[i]->power_state == PSCI_OFF) {
+                continue;
+            }
+            error_report("Z63_RESET: CPU%u held in reset (+0x%" PRIx64
+                         " = 0x%" PRIx64 ", pc=0x%" PRIx64 ")%s", i,
+                         (uint64_t)offset, value, z63_current_pc(),
+                         CPU(s->cpu[i])->halted ? ", from WFI" :
+                         " while running");
+            arm_set_cpu_off(i);
+            s->release_status &= ~(1U << i);
         }
         return;
     }
@@ -3202,6 +3317,70 @@ static const MemoryRegionOps z63_release_ops = {
     .write = z63_release_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/* ------------------------------------------------------------------ */
+/* The cores' WFI status at 0x0c86a010                                  */
+/*                                                                    */
+/* The image reads one word of this page, from two places, and both    */
+/* are about to cut a core's power:                                    */
+/*                                                                    */
+/*   40179f60  the CPU3 off routine (0x40179f50, w0 = core): ldr, tbnz */
+/*             bit 3 -- holds core 3 in reset (0x0d154344 = 8) only     */
+/*             when the bit is up, and returns -1 otherwise             */
+/*   401950a0  the power-down that standby copies to WorkSRAM           */
+/*             (sub_4019502C): spins until bits 1 and 2 are both up,    */
+/*             then gates the clocks and holds cores 1 and 2            */
+/*                                                                    */
+/* Bit n is core n standing by in WFI -- what a cluster's STANDBYWFI    */
+/* lines give -- the one reading under which both are right to pull     */
+/* the core's reset as soon as it is set. ../z9-qemu answers the same   */
+/* word with a constant 6.                                             */
+/*                                                                    */
+/* Modelled from the vCPUs: bit n is set while core n is halted (in     */
+/* WFI with nothing pending) or switched off, which includes a core     */
+/* never released. Read-only; no other offset of the page is named by   */
+/* the image, so any other access stops.                               */
+/* ------------------------------------------------------------------ */
+
+#define Z63_CPUSTAT_WFI     0x010
+#define Z63_CPUSTAT_LOGGED  16 /* changes reported before going quiet */
+
+static uint64_t z63_cpustat_read(void *opaque, hwaddr addr, unsigned size)
+{
+    NikonZ63State *s = opaque;
+    uint32_t value = 0;
+
+    if (addr != Z63_CPUSTAT_WFI || size != 4) {
+        z63_stop_read("CPUSTAT", Z63_CPUSTAT_BASE + addr, size);
+        return 0;
+    }
+    for (unsigned i = 0; i < Z63_NUM_CPU; i++) {
+        if (!s->cpu[i] || qatomic_read(&CPU(s->cpu[i])->halted) ||
+            s->cpu[i]->power_state == PSCI_OFF) {
+            value |= 1U << i;
+        }
+    }
+    if (value != s->cpustat_last && s->cpustat_logged < Z63_CPUSTAT_LOGGED) {
+        s->cpustat_logged++;
+        error_report("Z63_CPUSTAT: cores in WFI or off = 0x%x (pc=0x%" PRIx64
+                     ")", value, z63_current_pc());
+    }
+    s->cpustat_last = value;
+    return value;
+}
+
+static void z63_cpustat_write(void *opaque, hwaddr addr, uint64_t value,
+                              unsigned size)
+{
+    z63_stop_write("CPUSTAT", Z63_CPUSTAT_BASE + addr, size, value);
+}
+
+static const MemoryRegionOps z63_cpustat_ops = {
+    .read = z63_cpustat_read,
+    .write = z63_cpustat_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
 };
 
 /* ------------------------------------------------------------------ */
@@ -4206,6 +4385,9 @@ static void z63_init(MachineState *machine)
     memory_region_init_io(&s->cpu_release, OBJECT(machine), &z63_release_ops, s,
                           "z63-cpu-release", Z63_RELEASE_SIZE);
     memory_region_add_subregion(sysmem, Z63_RELEASE_BASE, &s->cpu_release);
+    memory_region_init_io(&s->cpustat, OBJECT(machine), &z63_cpustat_ops, s,
+                          "z63-cpustat", Z63_CPUSTAT_SIZE);
+    memory_region_add_subregion(sysmem, Z63_CPUSTAT_BASE, &s->cpustat);
 
     /* Bootstrap latches (see the note by z63_int_latch_write). */
     memory_region_init_io(&s->int_latch, OBJECT(machine), &z63_int_latch_ops,
@@ -4276,7 +4458,10 @@ static void z63_init(MachineState *machine)
         size_t n0 = ARRAY_SIZE(z63_sensorif_offsets);
         size_t n1 = ARRAY_SIZE(z63_sensorif_dev190_offsets);
         size_t n2 = ARRAY_SIZE(z63_sensorif_dev190_bank1_offsets);
-        g_autofree uint16_t *offs = g_new(uint16_t, n0 + n1 + n2);
+        size_t n3 = ARRAY_SIZE(z63_sensorif_dev190_bank34_offsets);
+        size_t n4 = ARRAY_SIZE(z63_sensorif_dev18e_ack_offsets);
+        g_autofree uint16_t *offs = g_new(uint16_t,
+                                          n0 + n1 + n2 + 2 * n3 + n4);
 
         memcpy(offs, z63_sensorif_offsets, sizeof(z63_sensorif_offsets));
         for (size_t i = 0; i < n1; i++) {
@@ -4285,14 +4470,32 @@ static void z63_init(MachineState *machine)
         for (size_t i = 0; i < n2; i++) {
             offs[n0 + n1 + i] = 0x4000 + z63_sensorif_dev190_bank1_offsets[i];
         }
+        for (size_t i = 0; i < n3; i++) {
+            offs[n0 + n1 + n2 + i] =
+                0x5000 + z63_sensorif_dev190_bank34_offsets[i];
+            offs[n0 + n1 + n2 + n3 + i] =
+                0x5400 + z63_sensorif_dev190_bank34_offsets[i];
+        }
+        memcpy(offs + n0 + n1 + n2 + 2 * n3, z63_sensorif_dev18e_ack_offsets,
+               sizeof(z63_sensorif_dev18e_ack_offsets));
         z63_regwindow_init(OBJECT(machine), sysmem, &s->sensorif,
                            "SENSOR-IF", Z63_SENSORIF_BASE, Z63_SENSORIF_SIZE,
-                           offs, n0 + n1 + n2);
+                           offs, n0 + n1 + n2 + 2 * n3 + n4);
     }
-    z63_regwindow_init(OBJECT(machine), sysmem, &s->isp_apb_1a0,
-                       "ISP-APB-DEV-0x1A0", Z63_ISP_APB_1A0_BASE,
-                       Z63_ISP_APB_DEV_SIZE, z63_isp_apb_offsets,
-                       ARRAY_SIZE(z63_isp_apb_offsets));
+    {
+        /* The harvested family set plus device 0x1a0's acknowledge
+         * words (the comment above z63_isp_apb_1a0_ack_offsets). */
+        size_t n0 = ARRAY_SIZE(z63_isp_apb_offsets);
+        size_t n1 = ARRAY_SIZE(z63_isp_apb_1a0_ack_offsets);
+        g_autofree uint16_t *offs = g_new(uint16_t, n0 + n1);
+
+        memcpy(offs, z63_isp_apb_offsets, sizeof(z63_isp_apb_offsets));
+        memcpy(offs + n0, z63_isp_apb_1a0_ack_offsets,
+               sizeof(z63_isp_apb_1a0_ack_offsets));
+        z63_regwindow_init(OBJECT(machine), sysmem, &s->isp_apb_1a0,
+                           "ISP-APB-DEV-0x1A0", Z63_ISP_APB_1A0_BASE,
+                           Z63_ISP_APB_DEV_SIZE, offs, n0 + n1);
+    }
 
     /* The two windows docs/storage-registers.md section 8 separates from the
      * SD HAL. They were left unmapped on purpose until the crank reached
@@ -4300,10 +4503,19 @@ static void z63_init(MachineState *machine)
      * controller, whose COMP bit a register file could never set; see
      * nikon-z63-nand.h. */
     z63_nand_init(OBJECT(machine), sysmem, s->gic, &s->nand, s->nand_file);
-    z63_regwindow_init(OBJECT(machine), sysmem, &s->exs1784, "EXS1784",
-                       Z63_EXS1784_BASE, Z63_EXS1784_SIZE,
-                       z63_exs1784_offsets,
-                       ARRAY_SIZE(z63_exs1784_offsets));
+    {
+        /* The generated set plus z63_exs1784_more_offsets. */
+        size_t n0 = ARRAY_SIZE(z63_exs1784_offsets);
+        size_t n1 = ARRAY_SIZE(z63_exs1784_more_offsets);
+        g_autofree uint16_t *offs = g_new(uint16_t, n0 + n1);
+
+        memcpy(offs, z63_exs1784_offsets, sizeof(z63_exs1784_offsets));
+        memcpy(offs + n0, z63_exs1784_more_offsets,
+               sizeof(z63_exs1784_more_offsets));
+        z63_regwindow_init(OBJECT(machine), sysmem, &s->exs1784, "EXS1784",
+                           Z63_EXS1784_BASE, Z63_EXS1784_SIZE, offs,
+                           n0 + n1);
+    }
     z63_regwindow_init(OBJECT(machine), sysmem, &s->blk15d8, "BLK-0x15D8",
                        Z63_BLK15D8_BASE, Z63_BLK15D8_SIZE,
                        z63_exs15d8_offsets,
@@ -4515,12 +4727,63 @@ static void z63_init(MachineState *machine)
 
     /* Devices 0x1cc, 0x1cd and 0x1ce, one table group with one register
      * set. See nikon-z63-dev1cc.h. */
-    for (size_t i = 0; i < ARRAY_SIZE(z63_dev1cc); i++) {
-        z63_regwindow_init(OBJECT(machine), sysmem, &s->dev1cc[i],
-                           z63_dev1cc[i].name, z63_dev1cc[i].base,
-                           Z63_DEV1CC_SIZE, z63_dev1cc_offsets,
-                           ARRAY_SIZE(z63_dev1cc_offsets));
+    {
+        /* The harvested set plus the eight channels' registers (the
+         * comment above z63_dev1cc_chan_offsets). */
+        size_t n0 = ARRAY_SIZE(z63_dev1cc_offsets);
+        size_t n1 = ARRAY_SIZE(z63_dev1cc_chan_offsets);
+        g_autofree uint16_t *offs = g_new(uint16_t, n0 + 8 * n1);
+
+        memcpy(offs, z63_dev1cc_offsets, sizeof(z63_dev1cc_offsets));
+        for (size_t ch = 0; ch < 8; ch++) {
+            for (size_t k = 0; k < n1; k++) {
+                offs[n0 + ch * n1 + k] = 0x1000 * (ch / 4) +
+                                         0x400 * (ch % 4) +
+                                         z63_dev1cc_chan_offsets[k];
+            }
+        }
+        for (size_t i = 0; i < ARRAY_SIZE(z63_dev1cc); i++) {
+            z63_regwindow_init(OBJECT(machine), sysmem, &s->dev1cc[i],
+                               z63_dev1cc[i].name, z63_dev1cc[i].base,
+                               Z63_DEV1CC_SIZE, offs, n0 + 8 * n1);
+        }
     }
+
+    /* Device 0x184's four channels. See nikon-z63-dev184.h. */
+    {
+        GArray *offs = g_array_new(false, false, sizeof(uint16_t));
+
+        g_array_append_vals(offs, z63_dev184_offsets,
+                            ARRAY_SIZE(z63_dev184_offsets));
+        for (unsigned ch = 0; ch < Z63_DEV184_CHANNELS; ch++) {
+            for (size_t r = 0; r < ARRAY_SIZE(z63_dev184_chan_ranges); r++) {
+                for (unsigned o = z63_dev184_chan_ranges[r][0];
+                     o <= z63_dev184_chan_ranges[r][1]; o += 4) {
+                    uint16_t off = ch * Z63_DEV184_CHAN_STRIDE + o;
+
+                    g_array_append_val(offs, off);
+                }
+            }
+        }
+        z63_regwindow_init(OBJECT(machine), sysmem, &s->dev184,
+                           "DEV-0x184", Z63_DEV184_BASE, Z63_DEV184_SIZE,
+                           (const uint16_t *)offs->data, offs->len);
+        g_array_free(offs, true);
+    }
+
+    /*
+     * The histogram RAM of device 0x1f9 (the resizer): sub_40C25C7C puts
+     * 0x15420000 at descriptor +8 and 0x15c00000 at +16 (0xa02dc4888), and
+     * sub_40C2662C copies the bins out of +16 -- 256 words, or three runs
+     * of 256 at +0x000/+0x400/+0x800, each masked to 24 bits -- after the
+     * RSZ E unit's frame end (nikon-z63-z9lab.h, z63-lv-frame-done). The
+     * firmware only reads it. A RAM the unit fills, so the whole 0xc00 is
+     * storage (dense, see nikon-z63-regwindow.h). DECLARED: nothing
+     * computes the bins, so they read 0, an empty histogram.
+     */
+    z63_regwindow_init(OBJECT(machine), sysmem, &s->rszhist, "RSZ-HIST",
+                       0x15c00000ULL, 0xc00, NULL, 0);
+    s->rszhist.dense = true;
 
     /* ../z9-qemu's capture models, asked before the windows above where
      * they cover the same addresses. Opt-in; see nikon-z63-z9lab.h. */
@@ -4792,6 +5055,7 @@ static void z63_machine_instance_init(Object *obj)
      * would say is a separate matter. Overridable with mcu-pins=. */
     s->mcu_pins = g_strdup("D13=1");
     s->mcu_rtc = g_strdup("host");
+    s->power_off = g_strdup("shutdown");
     /* Write-only serial devices (nikon-z63-sio.h): 9 is the rear panel;
      * 8 is the image sensor's control port -- logical serial channel 6
      * (sub_4115B8FC: sub_40C0040C(6)), chip select on the GPIO behind
@@ -5072,6 +5336,25 @@ static void z63_prop_set_imu_mg(Object *obj, const char *value, Error **errp)
 static char *z63_prop_get_mcu_keys(Object *obj, Error **errp)
 {
     return g_strdup(NIKON_Z63(obj)->mcu_keys ? NIKON_Z63(obj)->mcu_keys : "");
+}
+
+static char *z63_prop_get_power_off(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->power_off);
+}
+
+static void z63_prop_set_power_off(Object *obj, const char *value,
+                                   Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    if (strcmp(value, "shutdown") && strcmp(value, "continue")) {
+        error_setg(errp, "power-off: '%s' is not shutdown or continue",
+                   value);
+        return;
+    }
+    g_free(s->power_off);
+    s->power_off = g_strdup(value);
 }
 
 static char *z63_prop_get_mcu_rtc(Object *obj, Error **errp)
@@ -5474,6 +5757,14 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "The posture sensor's input, x:y:z in milligravity; default 0:0:1000, "
         "a body at rest. Settable at run time with qom-set. See "
         "nikon-z63-imu.h.");
+    object_class_property_add_str(oc, "power-off", z63_prop_get_power_off,
+                                  z63_prop_set_power_off);
+    object_class_property_set_description(oc, "power-off",
+        "What the EXPEED dropping its power-hold line (GPIO port 3 bit 11: "
+        "standby after the standby timer, or a power-off) does: shutdown "
+        "(the default; a guest shutdown, so -action shutdown=pause keeps "
+        "the VM) or continue (log it; the EXPEED idles in WFI and the MCU "
+        "runs on).");
     object_class_property_add_str(oc, "mcu-rtc", z63_prop_get_mcu_rtc,
                                   z63_prop_set_mcu_rtc);
     object_class_property_set_description(oc, "mcu-rtc",

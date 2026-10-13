@@ -35,8 +35,9 @@ The edits, each asserted to match exactly once (or the stated count):
      while capture group 0 alone is off, statistics and the RAW pipeline's
      frame on the frame clock's capture tick, +0x210 bit 31 admitted to
      engine 0x150c's W1C, FRECT_LV's frame count reset when its gate opens,
-     the RSZ E unit's arming -- and in nikon-z9-pixels.h the frame's other
-     completions. With every switch off the models behave as ../z9-qemu's;
+     the RSZ E unit's arming, by its enable or by the live-view histogram's
+     start, and that histogram's geometry words -- and in nikon-z9-pixels.h
+     the frame's other completions. With every switch off the models behave as ../z9-qemu's;
   8. the Z 6III's still-capture edits, behind z63-still-capture (documented
      in the attachment): engine 0x150c's bounded reset, idle stops and the
      restart of a unit whose direct-stop cause is unacknowledged admitted
@@ -285,6 +286,72 @@ edit("""    s->engine1542_config[i][off / 4] = value;
     }
     if (s->engine1542_ram_input_model && i == 2) {
 """)
+# The RSZ E unit as the live-view histogram (z63-lv-frame-done): its
+# geometry setter and its start, which ../z9-qemu's E has no route for.
+edit("""static bool engine1542_read(NikonZ9State *s, hwaddr addr, unsigned size,
+                            uint64_t *value)
+{
+    unsigned off;
+    int i = engine1542_instance(s, addr, size, &off);
+    if (i < 0) {
+        return false;
+    }
+""", """/* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): the words the live
+ * view's histogram writes to the RSZ E unit (instance 14, 0x15430100) --
+ * sub_40C2767C's geometry (from sub_40C26618, base + 0x10100) and the
+ * start 0x40c27670 (sub_40C2614C) -- with the bits each store can set. */
+static uint32_t z63_e_histogram_mask(unsigned off)
+{
+    switch (off) {
+    case 0x00: return 1;            /* start */
+    case 0x04: return 0xf3;         /* 2 + 4 bits */
+    case 0x08: return 0xf;          /* four enables */
+    case 0x0c: return 0x7f7f;       /* two 7-bit fields */
+    case 0x10: return 0xfff;        /* byte | byte << 4 | 3 bits << 8 */
+    case 0x20: case 0x24: case 0x28: case 0x2c:
+        return 0x07ff07ff;          /* 11-bit pairs */
+    case 0x30: return 0x7ff;
+    case 0x40: return 0x1fff1fff;   /* 13-bit pair */
+    case 0x44: return 0x1fff;
+    default: return 0;
+    }
+}
+
+static bool engine1542_read(NikonZ9State *s, hwaddr addr, unsigned size,
+                            uint64_t *value)
+{
+    unsigned off;
+    int i = engine1542_instance(s, addr, size, &off);
+    if (i < 0) {
+        return false;
+    }
+    if (s->raw_pipeline_output_done && i == 14 && z63_e_histogram_mask(off)) {
+        *value = s->engine1542_config[i][off / 4];
+        return true;
+    }
+""")
+edit("""    uint32_t mask = engine1542_mask(i, off);
+    if (!mask) {
+        return false;
+    }
+    /* 40c2719c programs lowbits2;""", """    if (s->raw_pipeline_output_done && i == 14 && z63_e_histogram_mask(off)) {
+        /* z63-lv-frame-done: a start arms E's next frame end, as its
+         * enable does; storage otherwise. */
+        if (value & ~(uint64_t)z63_e_histogram_mask(off)) {
+            unknown_access(s, addr, value, size, true);
+            return true;
+        }
+        s->engine1542_config[i][off / 4] = value;
+        if (off == 0 && value == 1) {
+            s->z63_e_armed = true;
+        }
+        return true;
+    }
+    uint32_t mask = engine1542_mask(i, off);
+    if (!mask) {
+        return false;
+    }
+    /* 40c2719c programs lowbits2;""")
 
 # 8. The Z 6III's still capture (z63-still-capture, documented in
 # z9lab_attach.c.in): engine 0x150c's bounded reset, its stops and its

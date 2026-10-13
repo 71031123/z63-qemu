@@ -52,14 +52,18 @@
  * is made every 16 ms; the release makes one more. S1 bit 7 stays set
  * after the boot (a "ready" flag nothing else tests). Touches are made
  * only while registers 1 and 2 both hold 1 (scanning). The version reads
- * 1.00.00. Fingers come from the machine property "touch": "x:y" for one,
- * "x:y+x:y" for two (a pinch), "" or "up" to lift them; settable at run
- * time with qom-set. A touch before the controller has been configured
- * is dropped and named.
+ * 1.00.00. Fingers come from QEMU's multi-touch input (input-send-event
+ * "mtt", as QEMU's own windows and z63ui send them: begin/update/end per
+ * slot, x and y 0..0x7fff across the picture, then a sync) or from the
+ * machine property "touch": "x:y" for one, "x:y+x:y" for two (a pinch),
+ * "" or "up" to lift them; settable at run time with qom-set. A touch
+ * while the controller is not scanning is dropped and named once.
  */
 
 #ifndef HW_ARM_NIKON_Z63_TOUCH_H
 #define HW_ARM_NIKON_Z63_TOUCH_H
+
+#include "ui/input.h"
 
 #define Z63_TOUCH_BANK          0
 #define Z63_TOUCH_ADDRESS       0x55
@@ -94,6 +98,11 @@ typedef struct Z63Touch {
     unsigned records_left;
     uint16_t rx_x[Z63_TOUCH_FINGERS], rx_y[Z63_TOUCH_FINGERS];
     uint64_t reports, boot_edges, dropped;
+    bool drop_named;            /* this touch's drop already reported */
+    /* QEMU multi-touch input, per slot until the sync */
+    QemuInputHandlerState *input;
+    bool mt_down[Z63_TOUCH_FINGERS];
+    uint16_t mt_x[Z63_TOUCH_FINGERS], mt_y[Z63_TOUCH_FINGERS];
 } Z63Touch;
 
 static bool z63_touch_scanning(Z63Touch *t)
@@ -176,6 +185,34 @@ static void z63_touch_power(Z63Touch *t, bool on)
     error_report("Z63_TOUCH: panel power %s", on ? "on" : "off");
 }
 
+/* The fingers on the panel are now these n. */
+static void z63_touch_apply(Z63Touch *t, unsigned n, const uint16_t *x,
+                            const uint16_t *y)
+{
+    if (n && !z63_touch_scanning(t)) {
+        t->dropped++;
+        if (!t->drop_named) {
+            t->drop_named = true;
+            error_report("Z63_TOUCH: touch at %u:%u dropped -- the "
+                         "controller is %s", x[0], y[0], !t->powered ? "off" :
+                         !t->booted ? "starting" : "not scanning");
+        }
+        return;
+    }
+    if (!n) {
+        t->drop_named = false;
+        if (t->fingers) {
+            t->release_pending = true;
+        }
+    }
+    t->fingers = n;
+    memcpy(t->x, x, sizeof(x[0]) * n);
+    memcpy(t->y, y, sizeof(y[0]) * n);
+    if (z63_touch_scanning(t) && !timer_pending(t->timer)) {
+        z63_touch_tick(t);
+    }
+}
+
 /* "x:y", "x:y+x:y", "" or "up". */
 static bool z63_touch_set(Z63Touch *t, const char *text, Error **errp)
 {
@@ -206,22 +243,7 @@ static bool z63_touch_set(Z63Touch *t, const char *text, Error **errp)
             y[n] = fy;
         }
     }
-    if (n && !z63_touch_scanning(t)) {
-        t->dropped++;
-        error_report("Z63_TOUCH: touch at %u:%u dropped -- the controller "
-                     "is %s", x[0], y[0], !t->powered ? "off" :
-                     !t->booted ? "starting" : "not scanning");
-        return true;
-    }
-    if (!n && t->fingers) {
-        t->release_pending = true;
-    }
-    t->fingers = n;
-    memcpy(t->x, x, sizeof(x[0]) * n);
-    memcpy(t->y, y, sizeof(y[0]) * n);
-    if (z63_touch_scanning(t) && !timer_pending(t->timer)) {
-        z63_touch_tick(t);
-    }
+    z63_touch_apply(t, n, x, y);
     return true;
 
 bad:
@@ -229,6 +251,72 @@ bad:
                Z63_TOUCH_WIDTH, Z63_TOUCH_HEIGHT);
     return false;
 }
+
+/* QEMU's multi-touch input: contacts per slot, applied at the sync. One
+ * machine, so one handler; it finds its panel through this pointer. */
+static Z63Touch *z63_touch_input_owner;
+
+static void z63_touch_input_event(DeviceState *dev, QemuConsole *src,
+                                  InputEvent *evt)
+{
+    Z63Touch *t = z63_touch_input_owner;
+    InputMultiTouchEvent *mtt;
+
+    if (!t || evt->type != INPUT_EVENT_KIND_MTT) {
+        return;
+    }
+    mtt = evt->u.mtt.data;
+    if (mtt->slot < 0 || mtt->slot >= Z63_TOUCH_FINGERS) {
+        return;
+    }
+    switch (mtt->type) {
+    case INPUT_MULTI_TOUCH_TYPE_BEGIN:
+    case INPUT_MULTI_TOUCH_TYPE_UPDATE:
+        t->mt_down[mtt->slot] = true;
+        break;
+    case INPUT_MULTI_TOUCH_TYPE_END:
+    case INPUT_MULTI_TOUCH_TYPE_CANCEL:
+        t->mt_down[mtt->slot] = false;
+        break;
+    case INPUT_MULTI_TOUCH_TYPE_DATA:
+        if (mtt->axis == INPUT_AXIS_X) {
+            t->mt_x[mtt->slot] = qemu_input_scale_axis(mtt->value,
+                INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, Z63_TOUCH_WIDTH);
+        } else if (mtt->axis == INPUT_AXIS_Y) {
+            t->mt_y[mtt->slot] = qemu_input_scale_axis(mtt->value,
+                INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, Z63_TOUCH_HEIGHT);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void z63_touch_input_sync(DeviceState *dev)
+{
+    Z63Touch *t = z63_touch_input_owner;
+    uint16_t x[Z63_TOUCH_FINGERS], y[Z63_TOUCH_FINGERS];
+    unsigned n = 0;
+
+    if (!t) {
+        return;
+    }
+    for (unsigned i = 0; i < Z63_TOUCH_FINGERS; i++) {
+        if (t->mt_down[i]) {
+            x[n] = t->mt_x[i];
+            y[n] = t->mt_y[i];
+            n++;
+        }
+    }
+    z63_touch_apply(t, n, x, y);
+}
+
+static const QemuInputHandler z63_touch_input = {
+    .name  = "Nikon Z 6III touch panel",
+    .mask  = INPUT_EVENT_MASK_MTT,
+    .event = z63_touch_input_event,
+    .sync  = z63_touch_input_sync,
+};
 
 /* The I2C endpoint (bank 0, slave 0x55). */
 static bool z63_touch_start(Z63Touch *t, bool receive)
@@ -319,6 +407,9 @@ static void z63_touch_init(Z63Touch *t, Z63ExtInt *extint)
     t->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_touch_tick, t);
     t->regs[0x21] = 0x01;       /* version 1.00.00, DECLARED */
     z63_touch_int(t, false);    /* the line idles high */
+    z63_touch_input_owner = t;
+    t->input = qemu_input_handler_register(NULL, &z63_touch_input);
+    qemu_input_handler_activate(t->input);
 }
 
 #endif /* HW_ARM_NIKON_Z63_TOUCH_H */

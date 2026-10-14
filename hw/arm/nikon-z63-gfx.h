@@ -1746,6 +1746,8 @@ static const char *z63_gfx_clear_packet(Z63Gfx *g, unsigned reg)
             p[1] || (p[2] & (bpp - 1)) || (p[4] & 0xffff) || width > 8192 ||
             height > 8192 || stride > 8192 || bytes > 64 * MiB ||
             !z63_gfx_bus(g, p[2], bytes, &pa)) {
+            error_report("Z63_GFX: the clear's geometry words: %08x %08x "
+                         "%08x %08x %08x", p[0], p[1], p[2], p[3], p[4]);
             return "clear geometry (0x48 0xb10) outside what z9 saw";
         }
         memcpy(g->clear_geometry, p, sizeof(g->clear_geometry));

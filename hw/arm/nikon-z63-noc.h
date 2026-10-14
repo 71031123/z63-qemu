@@ -148,8 +148,8 @@ static void z63_noc_provision(Z63Noc *n)
  * writing (odd slots), as the firmware's own sub_411877B0 would resolve it.
  * True only when the whole span lies inside one window.
  */
-static bool z63_noc_translate(Z63Noc *n, unsigned group, bool write,
-                              uint32_t bus, uint64_t len, hwaddr *pa)
+static bool z63_noc_window(Z63Noc *n, unsigned group, bool write,
+                           uint32_t bus, hwaddr *pa, uint64_t *left)
 {
     unsigned paired = z63_noc_groups[group].paired;
     unsigned slots = z63_noc_groups[group].slots << paired;
@@ -166,13 +166,48 @@ static bool z63_noc_translate(Z63Noc *n, unsigned group, bool write,
         w = z63_noc_slot(n, group, hi, e);
         start = z63_noc_word(w, 0) & 0xffffffc0;
         span = -(uint32_t)(z63_noc_word(w, 1) & 0xffffffc0);
-        if (span && bus >= start && (uint64_t)bus - start + len <= span) {
+        if (span && bus >= start && bus - start < span) {
             *pa = (hi ? 0x800000000ULL : 0xc00000000ULL) +
                   (z63_noc_word(w, 2) & 0xfffffffc0ULL) + (bus - start);
+            *left = span - (bus - start);
             return true;
         }
     }
     return false;
+}
+
+/*
+ * The whole of [bus, bus + len) as one physical range. Each beat on the
+ * bus is translated by itself, so a buffer may run from one window into
+ * the next; it is one range wherever their targets are contiguous, as the
+ * graphics driver programs group 15's 512 MiB windows (bus 0x40000000 and
+ * 0x60000000 -> DRAM +0 and +512 MiB, so the menu's 640x4320 clear at bus
+ * 0x5f979000 crosses into the second one). Anything else is refused, as a
+ * range outside every window is.
+ */
+static bool z63_noc_translate(Z63Noc *n, unsigned group, bool write,
+                              uint32_t bus, uint64_t len, hwaddr *pa)
+{
+    uint64_t at = bus, left;
+    hwaddr first, next;
+
+    if (!z63_noc_window(n, group, write, bus, &first, &left)) {
+        return false;
+    }
+    next = first;
+    while (left < len) {
+        hwaddr p;
+
+        at += left;
+        next += left;
+        len -= left;
+        if (at > UINT32_MAX ||
+            !z63_noc_window(n, group, write, at, &p, &left) || p != next) {
+            return false;
+        }
+    }
+    *pa = first;
+    return true;
 }
 
 #endif /* HW_ARM_NIKON_Z63_NOC_H */

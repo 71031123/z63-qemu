@@ -5372,6 +5372,19 @@ static void z63_prop_set_cfexpress(Object *obj, bool value, Error **errp)
     NIKON_Z63(obj)->cfexpress = value;
 }
 
+/* The slot's detect line, which a run may change: taking the card out and
+ * putting it back is the one thing about this slot the firmware watches
+ * for by itself. */
+static bool z63_prop_get_cfexpress_card(Object *obj, Error **errp)
+{
+    return !NIKON_Z63(obj)->usb.cfexpress_card_out;
+}
+
+static void z63_prop_set_cfexpress_card(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->usb.cfexpress_card_out = !value;
+}
+
 static bool z63_prop_get_z9_capture(Object *obj, Error **errp)
 {
     return NIKON_Z63(obj)->z9_capture;
@@ -5892,6 +5905,15 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "the card itself as an NVMe device on that port: -drive "
         "if=none,id=cf,file=<image>,format=raw -device "
         "nvme,drive=cf,serial=<s>,bus=dw-pcie,addr=0. Needs z9-capture=on.");
+    object_class_property_add_bool(oc, "cfexpress-card",
+                                   z63_prop_get_cfexpress_card,
+                                   z63_prop_set_cfexpress_card);
+    object_class_property_set_description(oc, "cfexpress-card",
+        "Whether the CFexpress slot's detect line says a card is in it. On "
+        "by default with cfexpress=on; set it at run time with qom-set "
+        "/machine cfexpress-card false to take the card out and true to put "
+        "it back, which is what the camera's card-detect service polls for. "
+        "The NVMe endpoint itself is left alone.");
     object_class_property_add_str(oc, "z9-capture-props",
                                   z63_prop_get_z9_capture_props,
                                   z63_prop_set_z9_capture_props);

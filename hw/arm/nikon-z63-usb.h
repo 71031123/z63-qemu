@@ -320,6 +320,13 @@ typedef struct Z63Usb {
     /* -machine cfexpress=on: a card in the CFexpress slot, behind PCIe
      * port 2 (../z9-qemu's adapter, nikon-z9-pcie.h). */
     bool cfexpress;
+    /* Set while the slot's detect says the card has been taken out
+     * (-machine cfexpress-card=off, or qom-set at run time to take it out
+     * and put it back). Absence is what is stored, so the quiet default
+     * stays "a card is in the slot". The card itself -- the NVMe endpoint
+     * on the port -- is left where it is: this is the detect line, which
+     * is what the firmware's card-detect service polls. */
+    bool cfexpress_card_out;
 } Z63Usb;
 
 /* ------------------------------------------------------------------ */
@@ -516,7 +523,20 @@ static uint64_t z63_exs_read(void *opaque, hwaddr off, unsigned size)
          * card is there and its link is up -- ../z9-qemu answers the same
          * word 2 (pcie-link-diagnostic-mask), and its wrapper input then
          * reports the trained link (+0xb4 = 0x11) once an endpoint sits on
-         * the port's bus. */
+         * the port's bus.
+         *
+         * While cfexpress-card is off the bit reads 0, which is the one
+         * thing a photographer does that this slot can report: the card
+         * taken out. The camera's own card-detect service polls this every
+         * 50 ms, needs the sample to hold for two polls, and then runs its
+         * remove path -- the volume goes away and the firmware posts its
+         * own card-out event. Putting it back reports an insert the same
+         * way. Nothing else of the port is touched: the endpoint and its
+         * link stay as they are, so a card the firmware re-powers answers
+         * again. */
+        if (u->cfexpress_card_out) {
+            return u->exs_regs[off / 4] & ~2u;
+        }
         return u->exs_regs[off / 4] | 2;
     }
 

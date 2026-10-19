@@ -165,7 +165,12 @@ static const char *z63_hdmac_pair(Z63Hdmac *h, uint32_t fifo, unsigned *tx,
     *units = (a[0] & 0xffff) + 1;
     if (!z63_hdmac_bus(h, a[4], *units * 2, false, src) ||
         !z63_hdmac_bus(h, b[6], *units * 2, true, dst)) {
-        return "a buffer NoC group 0 does not put in DRAM";
+        static char why[96];
+
+        snprintf(why, sizeof(why), "a buffer NoC group 0 does not put in "
+                 "DRAM (source bus 0x%08x, destination bus 0x%08x)", a[4],
+                 b[6]);
+        return why;
     }
     *tx = t;
     *rx = r;

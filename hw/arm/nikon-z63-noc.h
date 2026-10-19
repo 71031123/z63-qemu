@@ -62,8 +62,13 @@
  * above. So for those three groups only, read window k and its write
  * sibling are given target k * 128 MiB: DSP 0's and DSP 1's eight windows
  * tile the 1 GiB below the RTOS's limit exactly, DSP 2's six the first
- * 768 MiB. The other groups' targets stay 0, as before: their drivers
- * retarget the windows they use (sub_40CB8098).
+ * 768 MiB. Group 0 -- the HDMAC's, so the serial controllers' DMA --
+ * has the same layout and gets the same targets: its users only look a
+ * buffer up (sub_40CB8280, which reports success with bus address 0 when
+ * no window holds the buffer), and the lens link's time-stamp command 0x21
+ * sends from 0xa1cea5840, 476 MiB in, which went out as bus 0 and never
+ * moved (nikon-z63-lens.h). The other groups' targets stay 0, as before:
+ * their drivers retarget the windows they use (sub_40CB8098).
  */
 
 #ifndef HW_ARM_NIKON_Z63_NOC_H
@@ -134,7 +139,7 @@ static void z63_noc_provision(Z63Noc *n)
                 w[1] = start >> 32;
                 w[2] = (uint32_t)-size;
                 w[3] = (-size >> 32) & 0xf;        /* a 36-bit field */
-                if (g >= 3 && g <= 5) {         /* the DSPs' windows */
+                if (g == 0 || (g >= 3 && g <= 5)) {     /* see above */
                     w[4] = (((start & ~0x3fULL) - 0x40000000) >> 28) << 27;
                     w[5] = 0;
                 }

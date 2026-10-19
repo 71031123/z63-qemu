@@ -78,6 +78,7 @@
 #define HW_ARM_NIKON_Z63_SIO_H
 
 #define Z63_SIO_FIFO    64
+#define Z63_SIO_DMA_REPORTS 8    /* DMA enables named per instance */
 
 typedef struct Z63SioPio {
     bool active;
@@ -95,7 +96,8 @@ typedef struct Z63Sio {
     Z63RegWindow win;                   /* storage and tripwire */
     Z63SioPio pio[Z63_SPI_INST];
     qemu_irq irq[Z63_SPI_INST];
-    bool dma_reported[Z63_SPI_INST];
+    unsigned dma_reported[Z63_SPI_INST];  /* DMA enables reported so far */
+    unsigned dma_refused[Z63_SPI_INST];   /* ... and refusals */
     Z63Hdmac *hdmac;                    /* for DMA mode */
     bool idle_reported[Z63_SPI_INST];
     /* The peer that clocks an instance, if any: told when words wait. */
@@ -294,8 +296,8 @@ static void z63_sio_write(void *opaque, hwaddr addr, uint64_t value,
                                          &next.src, &next.dst);
                 }
                 if (why) {
-                    if (!s->dma_reported[inst]) {
-                        s->dma_reported[inst] = true;
+                    if (s->dma_refused[inst] < Z63_SIO_DMA_REPORTS) {
+                        s->dma_refused[inst]++;
                         error_report("Z63_SIO: instance %u enabled in DMA "
                                      "mode, but %s -- the transfer waits "
                                      "(pc=0x%" PRIx64 "); see "
@@ -305,8 +307,8 @@ static void z63_sio_write(void *opaque, hwaddr addr, uint64_t value,
                 } else {
                     *p = next;
                     z63_sio_dma_pump(s, inst);
-                    if (!s->dma_reported[inst]) {
-                        s->dma_reported[inst] = true;
+                    if (s->dma_reported[inst] < Z63_SIO_DMA_REPORTS) {
+                        s->dma_reported[inst]++;
                         error_report("Z63_SIO: instance %u in DMA mode: "
                                      "%u words, HDMAC channels %u/%u, "
                                      "buffers 0x%" HWADDR_PRIx " / 0x%"

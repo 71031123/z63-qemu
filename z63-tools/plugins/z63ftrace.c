@@ -13,7 +13,11 @@
  *   <us> cpu<n> first pc=0x40f62720 x0=0x5 x1=0x0 x2=0x0 from=0x40f7d078
  *
  * in order, with its first three arguments and return address; cap=<n>
- * (default 1) allows more calls per function. At exit each listed function
+ * (default 1) allows more calls per function. stack=<bytes> adds, to each
+ * line, every word in that much of the stack above sp that points into the
+ * A53 code (0x40200000..0x417fffff): this image keeps no frame-pointer
+ * chain, so a stack scan is the only call chain there is, and it includes
+ * stale words. At exit each listed function
  * that ran after the trigger gets a summary line with its count and whether
  * it had run before the trigger ("new" when not). <us> is host time since
  * load, as in z63log.
@@ -37,6 +41,8 @@ typedef struct Func {
 } Func;
 
 static struct qemu_plugin_register *arg[MAX_VCPUS][3], *lr_reg[MAX_VCPUS];
+static struct qemu_plugin_register *sp_reg[MAX_VCPUS];
+static uint64_t stack_bytes;
 static GHashTable *funcs;               /* pc -> Func */
 static FILE *out;
 static GMutex lock;
@@ -79,6 +85,41 @@ static void vcpu_init(qemu_plugin_id_t id, unsigned int idx)
         if (!strcmp(d->name, "x30")) {
             lr_reg[idx] = d->handle;
         }
+        if (!strcmp(d->name, "sp")) {
+            sp_reg[idx] = d->handle;
+        }
+    }
+}
+
+/* The code addresses in the top stack_bytes of the stack, as " stack=a,b". */
+static void stack_scan(unsigned int idx, GString *line)
+{
+    g_autoptr(GByteArray) buf = g_byte_array_new();
+    uint64_t sp = reg_u64(sp_reg[idx]);
+    bool first = true;
+
+    if (!stack_bytes || !sp_reg[idx]) {
+        return;
+    }
+    /* In 256-byte pieces, up to the first that fails: a task's stack may
+     * end at an unmapped page well inside stack_bytes. */
+    for (uint64_t off = 0; off < stack_bytes; off += 256) {
+        g_autoptr(GByteArray) part = g_byte_array_new();
+
+        if (!qemu_plugin_read_memory_vaddr(sp + off, part, 256)) {
+            break;
+        }
+        g_byte_array_append(buf, part->data, part->len);
+    }
+    for (guint o = 0; o + 8 <= buf->len; o += 8) {
+        uint64_t v;
+
+        memcpy(&v, buf->data + o, 8);
+        if (v >= 0x40200000 && v < 0x41800000 && !(v & 3)) {
+            g_string_append_printf(line, "%s0x%" PRIx64, first ? " stack=" : ",",
+                                   v);
+            first = false;
+        }
     }
 }
 
@@ -90,11 +131,15 @@ static void trigger_hit(unsigned int idx, void *udata)
     if (trigger_x0_set && reg_u64(arg[idx][0]) != trigger_x0) {
         return;
     }
+    g_autoptr(GString) line = g_string_new(NULL);
+    stack_scan(idx, line);
     g_mutex_lock(&lock);
     if (!triggered) {
         triggered = true;
-        fprintf(out, "%" PRId64 " cpu%u trigger pc=0x%" PRIx64 "\n",
-                g_get_monotonic_time() - t0, idx, trigger_pc);
+        fprintf(out, "%" PRId64 " cpu%u trigger pc=0x%" PRIx64 " x0=0x%" PRIx64
+                " from=0x%" PRIx64 "%s\n", g_get_monotonic_time() - t0, idx,
+                trigger_pc, reg_u64(arg[idx][0]), reg_u64(lr_reg[idx]),
+                line->str);
     }
     g_mutex_unlock(&lock);
 }
@@ -113,12 +158,14 @@ static void func_hit(unsigned int idx, void *udata)
     if (f->after++ >= cap) {
         return;
     }
+    g_autoptr(GString) line = g_string_new(NULL);
+    stack_scan(idx, line);
     g_mutex_lock(&lock);
     fprintf(out, "%" PRId64 " cpu%u first pc=0x%" PRIx64 " x0=0x%" PRIx64
-            " x1=0x%" PRIx64 " x2=0x%" PRIx64 " from=0x%" PRIx64 "%s\n",
+            " x1=0x%" PRIx64 " x2=0x%" PRIx64 " from=0x%" PRIx64 "%s%s\n",
             g_get_monotonic_time() - t0, idx, f->pc, reg_u64(arg[idx][0]),
             reg_u64(arg[idx][1]), reg_u64(arg[idx][2]),
-            reg_u64(lr_reg[idx]), f->before ? "" : " new");
+            reg_u64(lr_reg[idx]), f->before ? "" : " new", line->str);
     g_mutex_unlock(&lock);
 }
 
@@ -180,6 +227,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             trigger_x0_set = true;
         } else if (g_str_has_prefix(argv[i], "cap=")) {
             cap = g_ascii_strtoull(argv[i] + 4, NULL, 0);
+        } else if (g_str_has_prefix(argv[i], "stack=")) {
+            stack_bytes = MIN(g_ascii_strtoull(argv[i] + 6, NULL, 0), 4096);
         }
     }
     if (!list || !g_file_get_contents(list, &text, NULL, NULL)) {

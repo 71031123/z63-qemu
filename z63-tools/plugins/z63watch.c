@@ -9,6 +9,10 @@
  * max= times (default 4), so a store in a loop does not flood the file.
  * Restricting the code range keeps the cost to the instructions that can
  * matter -- the body MCU's flash, say, with the A53s untouched.
+ * stack=<bytes> adds every word in that much of the stack above sp that
+ * points into the A53 code (0x40200000..0x417fffff), as z63ftrace does: a
+ * store is often a memcpy inside a store-wide setter, and the A53 image
+ * keeps no frame-pointer chain to say whose.
  *
  *   -plugin libz63watch.dylib,lo=0x20014150,hi=0x20014190,
  *           pclo=0x08000000,pchi=0x08080000,out=/tmp/w.txt
@@ -27,6 +31,8 @@ static GMutex lock;
 static GHashTable *seen;               /* (pc << 32 | addr low) -> count */
 static int64_t t0;
 static struct qemu_plugin_register *lr_reg[16];   /* per vCPU: lr / x30 */
+static struct qemu_plugin_register *sp_reg[16];
+static uint64_t stack_bytes;
 
 static uint64_t read_lr(unsigned int vcpu)
 {
@@ -55,6 +61,44 @@ static void vcpu_init(qemu_plugin_id_t id, unsigned int idx)
         if (!strcmp(d->name, "lr") || !strcmp(d->name, "x30")) {
             lr_reg[idx] = d->handle;
         }
+        if (!strcmp(d->name, "sp")) {
+            sp_reg[idx] = d->handle;
+        }
+    }
+}
+
+/* The code addresses in the top stack_bytes of the stack, as " stack=a,b". */
+static void stack_scan(unsigned int vcpu, GString *line)
+{
+    g_autoptr(GByteArray) sp_buf = g_byte_array_new();
+    g_autoptr(GByteArray) buf = g_byte_array_new();
+    uint64_t sp = 0;
+    bool first = true;
+
+    if (!stack_bytes || vcpu >= 16 || !sp_reg[vcpu] ||
+        qemu_plugin_read_register(sp_reg[vcpu], sp_buf) <= 0) {
+        return;
+    }
+    memcpy(&sp, sp_buf->data, MIN(sp_buf->len, sizeof(sp)));
+    /* In 256-byte pieces, up to the first that fails: a task's stack may
+     * end at an unmapped page well inside stack_bytes. */
+    for (uint64_t off = 0; off < stack_bytes; off += 256) {
+        g_autoptr(GByteArray) part = g_byte_array_new();
+
+        if (!qemu_plugin_read_memory_vaddr(sp + off, part, 256)) {
+            break;
+        }
+        g_byte_array_append(buf, part->data, part->len);
+    }
+    for (guint o = 0; o + 8 <= buf->len; o += 8) {
+        uint64_t w;
+
+        memcpy(&w, buf->data + o, 8);
+        if (w >= 0x40200000 && w < 0x41800000 && !(w & 3)) {
+            g_string_append_printf(line, "%s0x%" PRIx64, first ? " stack=" : ",",
+                                   w);
+            first = false;
+        }
     }
 }
 
@@ -82,13 +126,15 @@ static void store(unsigned int vcpu, qemu_plugin_meminfo_t info,
     n = g_hash_table_lookup(seen, &key);
     if (GPOINTER_TO_UINT(n) < maxper) {
         uint64_t *k = g_new(uint64_t, 1);
+        g_autoptr(GString) line = g_string_new(NULL);
 
         *k = key;
         g_hash_table_replace(seen, k, GUINT_TO_POINTER(GPOINTER_TO_UINT(n) + 1));
+        stack_scan(vcpu, line);
         fprintf(out, "%" PRId64 " cpu%u pc=0x%" PRIx64 " lr=0x%" PRIx64
-                " addr=0x%" PRIx64 " size=%u val=0x%" PRIx64 "\n",
+                " addr=0x%" PRIx64 " size=%u val=0x%" PRIx64 "%s\n",
                 g_get_monotonic_time() - t0, vcpu, pc, read_lr(vcpu), vaddr,
-                1u << qemu_plugin_mem_size_shift(info), val);
+                1u << qemu_plugin_mem_size_shift(info), val, line->str);
         fflush(out);
     }
     g_mutex_unlock(&lock);
@@ -142,6 +188,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             pchi = g_ascii_strtoull(kv[1], NULL, 0);
         } else if (!strcmp(kv[0], "max")) {
             maxper = g_ascii_strtoull(kv[1], NULL, 0);
+        } else if (!strcmp(kv[0], "stack")) {
+            stack_bytes = MIN(g_ascii_strtoull(kv[1], NULL, 0), 4096);
         }
     }
     out = path ? fopen(path, "w") : stderr;

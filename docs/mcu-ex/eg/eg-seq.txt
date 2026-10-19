@@ -1,0 +1,84 @@
+ 0 chk 41083c04 p 5b          start 41087b8c |  | done 41087b9c -> 1,81 retry-fail->0
+ 1 chk 41083bf4 p 5b          start 41087c80 |  | done 41087c90 -> 3 retry-fail->1u
+ 2 chk 41083c24 p 5b          start 41087d20 |  via 41087d20(unsigned int a1, __int64 a2) -> MCU kind4(PG4 latch) a1: &v3, a2: a1, a3: a2; MCU kind4(PG4 latch) &v3, a1, a2 | done 41087d48 -> 3 retry-fail->2u
+ 3 chk 41083bf4 p 5b          start 41087dc8 |  via 41087dc8(unsigned int a1, __int64 a2)
+{) -> MCU kind1(mode) a1: 2, a2: a1, a3: a2; MCU kind1(mode) 2, a1, a2 | done 41087e04 -> v4 retry-fail->3u
+ 4 cmd 06 code 001f           start 41087ec0 |  | done 41087ecc -> 11,5,80 retry-fail->4u
+ 5 cmd 06 code 001f           start 41088050 |  | done 4108805c -> 6,80 retry-fail->5u
+ 6 cmd 00 code 0010           start 41088168 |  | done 41088174 -> 7,80 retry-fail->6u
+ 7 cmd 01 code 0011           start 4108826c |  via 4108826c(unsigned int a1, __int64 a2) -> LENS cmd a1: 1u, a2: (__int64)&v3, a3: a1, a4: a2; LENS cmd 1u, (__int64)&v3, a1, a2 | done 41088298 -> 8 retry-fail->7u
+ 8 cmd 15 code 0030           start 41088320 |  via 41088320(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x15u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x15u, (__int64)&v3, a1, a2 | done 41088348 -> 80,v3 retry-fail->8u
+ 9 cmd 19 code 0052           start 41088478 |  via 41088478(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x19u, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x19u, (__int64)v3, a1, a2 | done 410884ac -> 10 retry-fail->9u
+10 cmd 16 code 0031           start 4108852c |  | done 41088530 -> 11 retry-fail->0xAu
+11 cmd 00 code 0010           start 410885b0 |  | done 410885bc -> 12,80 retry-fail->0xBu
+12 cmd 01 code 0011           start 410887e4 |  via 410887e4(unsigned int a1, __int64 a2) -> LENS cmd a1: 1u, a2: (__int64)&v3, a3: a1, a4: a2; LENS cmd 1u, (__int64)&v3, a1, a2 | done 41088810 -> v3 retry-fail->0xCu
+13 cmd 02 code 0012           start 410888e4 |  via 410888e4(unsigned int a1, __int64 a2) -> LENS cmd a1: 2u, a2: (__int64)&v4, a3: a1, a4: a2; LENS cmd 2u, (__int64)&v4, a1, a2 | done 41088940 -> 80,v7 retry-fail->0xDu
+14 chk 41083c04 p 5b          start 41088af0 |  | done 41088b00 -> 15 retry-fail->0xEu
+15 cmd 03 code 0013           start 41088b94 |  via 41083fc0(a1, a2) -> LENS cmd a1: 3u, a2: (__int64)&v15, a3: a1, a4: a | done 41088be0 -> 16 retry-fail->0xFu
+16 cmd 0e code 0024           start 41088ce4 |  via 41088ce4(unsigned int a1, __int64 a2) -> LENS cmd a1: 0xEu, a2: (__int64)v5, a3: a1, a4: a; LENS cmd 0xEu, (__int64)v5, a1, a2 | done 41088d30 -> 17 retry-fail->0x10u
+17 cmd 10 code 1024           start 41088db0 |  via 41088db0(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x10u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x10u, (__int64)&v3, a1, a2 | done 41088dd8 -> v3 retry-fail->0x11u
+18 cmd 0f code 0224           start 41088ec0 |  via 41088ec0(unsigned int a1, __int64 a2) -> LENS cmd a1: 0xFu, a2: (__int64)&v3, a3: a1, a4: ; LENS cmd 0xFu, (__int64)&v3, a1, a2 | done 41088ee8 -> 19 retry-fail->0x12u
+19 cmd 11 code 1224           start 41088f68 |  via 41088f68(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x11u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x11u, (__int64)&v3, a1, a2 | done 41088f90 -> 20 retry-fail->0x13u
+20 cmd 04 code 0015           start 41089024 |  via 41089024(unsigned int a1, __int64 a2) -> LENS cmd a1: 4u, a2: (__int64)&v3, a3: a1, a4: a2; LENS cmd 4u, (__int64)&v3, a1, a2 | done 4108904c -> 20,22,3,80 retry-fail->0x14u
+21 chk 41083c14 p 4a          start 410893a4 |  via 410893a4(unsigned int a1) -> LENS cmd a1: 0x4Au, a2: (__int64)v4, a3: a1, a4: ; LENS cmd 0x4Au, (__int64)v4, a1, 1091081204 | done 410893f4 -> 3,30 retry-fail->0x15u
+22 cmd 0a code 0021           start 41089554 |  via 41089554(unsigned int a1, __int64 a2) -> LENS cmd a1: 0xAu, a2: (__int64)&v5, a3: a1, a4: ; LENS cmd 0xAu, (__int64)&v5, a1, a2 | done 410895bc -> 23 retry-fail->0x16u
+23 cmd 07 code 0020           start 4108963c |  | done 41089640 -> 24,3 retry-fail->0x17u
+24 cmd 08 code 0120           start 41089704 |  via 41089704(unsigned int a1, __int64 a2) -> LENS cmd a1: 8u, a2: (__int64)&v3, a3: a1, a4: a2; LENS cmd 8u, (__int64)&v3, a1, a2 | done 4108972c -> v3 retry-fail->0x18u
+25 cmd 2c code 00a0           start 410897f0 |  via 4108537c(a1: &v5, a2: a1, a3: a2) -> LENS cmd a1: v36, a2: (__int64)v37, a3: a2, a4: a;  via 4108537c(a1: &v5, a2: a1, a3: a2) -> LENS cmd a1: v2 | done 410898b4 -> 26 retry-fail->0x19u
+26 cmd 07 code 0020           start 41089930 |  | done 41089934 -> 26,27,3 retry-fail->0x1Au
+27 cmd 14 code 0027           start 41089ac4 |  via 41089ac4(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x14u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x14u, (__int64)&v3, a1, a2 | done 41089aec -> 29 retry-fail->0x1Bu
+28 cmd 12 code 0025           start 41089b6c |  via 41089b6c(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x12u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x12u, (__int64)&v3, a1, a2 | done 41089b94 -> 29 retry-fail->0x1Cu
+29 cmd 05 code 0016           start 41089c14 |  via 410810b4(a1: 1, a2: a1, a3: a2) -> LENS cmd a1: 5, a2: &v12, a3: a2, a4: a3;  via 410810b4(a1: 0, a2: a1, a3: a2) -> LENS cmd a1: 5, a2: &v12, a3 | done 41089d10 -> 21,3,30,45 retry-fail->0x1Du
+30 chk 4108a010 p 5c          start 41089f34 |  via 41089f34(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x50u, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x50u, (__int64)v3, a1, a2 | done 41089f94 -> 3 retry-fail->0x1Eu
+31 cmd 1e code 0074           start 4108a020 |  via 4108a020(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Eu, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x1Eu, (__int64)&v3, a1, a2 | done 4108a048 -> 33,v4 retry-fail->0x1Fu
+32 chk 41083c04 p 5b          start 4108a23c |  | done 4108a24c -> 33 retry-fail->0x20u
+33 cmd 1b code 0070           start 4108a354 |  | done 4108a364 -> 33,34,37 retry-fail->0x21u
+34 cmd 21 code 0078           start 4108a568 |  via 4108a568(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x21u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x21u, (__int64)&v3, a1, a2 | done 4108a5a4 -> 35,36 retry-fail->0x22u
+35 cmd 1b code 0070           start 4108a6f4 |  via 4108a6f4(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108a728 -> 37,v7 retry-fail->0x23u
+36 cmd 1b code 0070           start 4108a92c |  via 4108a92c(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v7, a3: a1, a4:; LENS cmd 0x1Bu, (__int64)&v7, a1, a2 | done 4108a9e8 -> 37 retry-fail->0x24u
+37 cmd 1b code 0070           start 4108ab8c |  via 4108ab8c(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v6, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v6, a1, a2 | done 4108ac24 -> 37 retry-fail->0x25u
+38 cmd 21 code 0078           start 4108ae40 |  via 4108ae40(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x21u, a2: (__int64)&v8, a3: a1, a4:; LENS cmd 0x21u, (__int64)&v8, a1, a2 | done 4108af24 -> v3 retry-fail->0x26u
+39 cmd 1b code 0070           start 4108b028 |  via 4108b028(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108b05c -> 39 retry-fail->0x27u
+40 cmd 1b code 0070           start 4108b108 |  via 4108b108(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v6, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v6, a1, a2 | done 4108b160 -> 40 retry-fail->0x28u
+41 cmd 1b code 0070           start 4108b20c |  via 4108b20c(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v6, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v6, a1, a2 | done 4108b264 -> 41,42 retry-fail->0x29u
+42 cmd 1f code 0075           start 4108b364 |  via 4108b364(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Fu, a2: 0xA048435C8LL, a3: a1, a4; LENS cmd 0x1Fu, 0xA048435C8LL, a1, a2 | done 4108b3bc -> 43 retry-fail->0x2Au
+43 cmd 26 code 017e           start 4108b46c |  via 4108b46c(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x26u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x26u, (__int64)&v3, a1, a2 | done 4108b498 -> 44 retry-fail->0x2Bu
+44 cmd 05 code 0016           start 4108b550 |  via 410810b4(a1: v4, a2: a1, a3: a2) -> LENS cmd a1: 5, a2: &v12, a3: a2, a4: a3 | done 41089d10 -> 21,3,30,45 retry-fail->0x1Du
+45 cmd 25 code 007e           start 4108b618 |  via 410852c0(a1, a2) -> LENS cmd a1: 0x25u, a2: (__int64)v6, a3: a1, a4:  | done 4108b698 -> 46 retry-fail->0x2Du
+46 cmd 03 code 0013           start 4108b718 |  | done 4108b71c -> v3 retry-fail->0x2Eu
+47 cmd 04 code 0015           start 4108b850 |  via 4108b850(unsigned int a1, __int64 a2) -> LENS cmd a1: 4u, a2: (__int64)&v3, a3: a1, a4: a2; LENS cmd 4u, (__int64)&v3, a1, a2 | done 4108b878 -> 3,47,48,80 retry-fail->0x2Fu
+48 cmd 20 code 0076           start 4108baa4 |  via 4108baa4(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x20u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x20u, (__int64)&v3, a1, a2 | done 4108bacc -> 3,49,v6 retry-fail->0x30u
+49 cmd 1b code 0070           start 4108bca8 |  via 4108bca8(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108bcdc -> 49,v3 retry-fail->0x31u
+50 cmd 23 code 0278           start 4108bdec |  via 4108bdec(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x23u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x23u, (__int64)&v3, a1, a2 | done 4108be18 -> 51 retry-fail->0x32u
+51 cmd 20 code 0076           start 4108be98 |  via 4108be98(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x20u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x20u, (__int64)&v3, a1, a2 | done 4108bec0 -> 3,51,v4 retry-fail->0x33u
+52 cmd 23 code 0278           start 4108c090 |  via 4108c090(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x23u, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x23u, (__int64)&v3, a1, a2 | done 4108c0b8 -> 47,v4 retry-fail->0x34u
+53 cmd 1b code 0070           start 4108c1ac |  via 4108c1ac(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v10, a3: a1, a4; LENS cmd 0x1Bu, (__int64)&v10, a1, a2 | done 4108c24c -> v4 retry-fail->0x35u
+54 cmd 1b code 0070           start 4108c2e0 |  via 4108c2e0(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v26, a3: a1, a4; LENS cmd 0x1Bu, (__int64)&v26, a1, a2 | done 4108c24c -> v4 retry-fail->0x35u
+55 cmd 1b code 0070           start 4108c4b0 |  via 4108c4b0(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108c4e4 -> v3,v5,v6 retry-fail->0x37u
+56 chk 4108a010 p 5c          start 4108c69c |  via 4108c69c(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108c4e4 -> v3,v5,v6 retry-fail->0x37u
+57 cmd 1b code 0070           start 4108c6d0 |  via 4108c6d0(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v5, a3: a1, a4:; LENS cmd 0x1Bu, (__int64)&v5, a1, a2 | done 4108c724 -> 59,v3 retry-fail->0x39u
+58 cmd 1b code 0070           start 4108c884 |  via 4108c884(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v11, a3: a1, a4; LENS cmd 0x1Bu, (__int64)&v11, a1, a2 | done 4108c724 -> 59,v3 retry-fail->0x39u
+59 cmd 1b code 0070           start 4108c950 |  via 4108c950(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108c984 -> 59,60,v4 retry-fail->0x3Bu
+60 cmd 1b code 0070           start 4108cc08 |  via 4108cc08(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108cc3c -> 60,v4 retry-fail->0x3Cu
+61 cmd 1b code 0070           start 4108ce38 |  via 4108ce38(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108ce6c -> v3,v4,v5 retry-fail->0x3Du
+62 cmd 1b code 0070           start 4108d000 |  via 4108d000(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108ce6c -> v3,v4,v5 retry-fail->0x3Du
+63 cmd 1b code 0070           start 4108d034 |  via 4108d034(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v8, a3: a1, a4:; LENS cmd 0x1Bu, (__int64)&v8, a1, a2 | done 4108d0ac -> 63,v3,v4 retry-fail->0x3Fu
+64 cmd 1b code 0070           start 4108d258 |  via 4108d258(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108d28c -> 66,v3,v5 retry-fail->0x40u
+65 cmd 1b code 0070           start 4108d40c |  via 4108d40c(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108d28c -> 66,v3,v5 retry-fail->0x40u
+66 cmd 1b code 0070           start 4108d440 |  via 4108d440(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v6, a3: a1, a4:; LENS cmd 0x1Bu, (__int64)&v6, a1, a2 | done 4108d494 -> 66,67,v4 retry-fail->0x42u
+67 cmd 1b code 0070           start 4108d618 |  via 4108d618(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v9, a3: a1, a4:; LENS cmd 0x1Bu, (__int64)&v9, a1, a2 | done 4108d6cc -> 67,v5,v6 retry-fail->0x43u
+68 cmd 1b code 0070           start 4108d868 |  via 4108d868(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108d89c -> 70,v3,v5 retry-fail->0x44u
+69 cmd 1b code 0070           start 4108da30 |  via 4108da30(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108d89c -> 70,v3,v5 retry-fail->0x44u
+70 cmd 1b code 0070           start 4108da64 |  via 4108da64(unsigned int a1, __int64 a2, l) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v10, a3: a1, a4; LENS cmd 0x1Bu, (__int64)&v10, a1, a2 | done 4108db10 -> 70,v3,v5 retry-fail->0x46u
+71 cmd 1b code 0070           start 4108dcb4 |  via 4108dcb4(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108dce8 -> v3,v4 retry-fail->0x47u
+72 cmd 1b code 0070           start 4108de38 |  via 4108de38(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108dce8 -> v3,v4 retry-fail->0x47u
+73 cmd 1b code 0070           start 4108de6c |  via 4108de6c(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108dea0 -> 73,v3,v6 retry-fail->0x49u
+74 cmd 1b code 0070           start 4108e050 |  via 4108e050(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108e084 -> 74,75 retry-fail->0x4Au
+75 cmd 1b code 0070           start 4108e2e4 |  via 4108e2e4(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108e318 -> 3,75,76 retry-fail->0x4Bu
+76 chk 4108a010 p 5c          start 4108e448 |  via 4108e448(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v6, a3: a1, a4:; LENS cmd 0x1Bu, (__int64)&v6, a1, a2 | done 4108e4b4 -> 3,77,80 
+77 chk 4108a010 p 5c          start 4108e754 |  via 4108e754(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)&v3, a3: a1, a4:; LENS cmd 0x1Bu, (__int64)&v3, a1, a2 | done 4108e7ac -> 3,78 
+78 chk 4108a010 p 5c          start 4108e86c |  via 4108e86c(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108e8a0 -> 3,79 
+79 chk 4108a010 p 5c          start 4108e960 |  via 4108e960(unsigned int a1, __int64 a2) -> LENS cmd a1: 0x1Bu, a2: (__int64)v3, a3: a1, a4: ; LENS cmd 0x1Bu, (__int64)v3, a1, a2 | done 4108e994 -> 3,76 
+80 chk 41083c04 p 5b          start 4108ea54 |  | done 4108ea64 -> 3,81 retry-fail->0x50u
+81 chk 41083bf4 p 5b          start 4108eb40 |  | done 4108eb50 -> 3 retry-fail->0x51u
+82 chk 4108a010 p 5c          start 4108ebcc |  | done 0 ->  

@@ -614,6 +614,7 @@ static uint64_t z63_current_pc(void);
 #include "hw/arm/nikon-z63-mcu.h"
 #include "hw/arm/nikon-z63-stm32.h"    /* the MCU itself, as the board's peer */
 #include "hw/arm/nikon-z63-mcukeys.h"   /* its buttons */
+#include "hw/arm/nikon-z63-lens.h"      /* a synthetic lens on the mount */
 #include "hw/arm/nikon-z63-wlsd.h"
 #include "hw/arm/nikon-z63-stream154c.h"
 #include "hw/arm/nikon-z63-dev199.h"
@@ -850,6 +851,9 @@ typedef struct NikonZ63State {
     Z63UsbHost *usbhost;       /* the host on its port, nikon-z63-usbhost.h */
     char *usbip;               /* -machine usbip=, the host's USB/IP server */
     bool usb_cable, usb_cable_set; /* -machine usb-cable=, the VBUS pin */
+    bool lens_on;                /* -machine lens=, nikon-z63-lens.h */
+    char *lens_replies;          /* -machine lens-replies= */
+    Z63Lens lens;
 
     uint8_t soc_revision; /* virtual; exposed as a machine property */
     uint8_t soc_chip_id;  /* virtual; exposed as a machine property */
@@ -2065,6 +2069,10 @@ static void z63_wires_pin_out(void *opaque, unsigned port, unsigned pin,
                pin == Z63_TOPLCD_START_PIN) {
         z63_toplcd_start(&s->toplcd, level);
     }
+    /* The lens's power paths A (PB0) and B (PA9), nikon-z63-lens.h. */
+    if ((port == 1 && pin == 0) || (port == 0 && pin == 9)) {
+        z63_lens_power(&s->lens);
+    }
     if (!s->wires_parsed) {
         z63_wires_parse(s);
     }
@@ -2117,6 +2125,9 @@ static uint16_t z63_gpio_board_inputs(NikonZ63State *s, hwaddr addr,
     if (addr == Z63_USB_VBUS_WORD) {
         value = (value & ~(1u << Z63_USB_VBUS_BIT)) |
                 (s->usb_cable << Z63_USB_VBUS_BIT);
+    }
+    if (addr == Z63_LENS_RDY_WORD) {
+        value = z63_lens_rdy_word(&s->lens, value);     /* pin 41 */
     }
     return value;
 }
@@ -2296,6 +2307,9 @@ static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
     }
     if (addr == Z63_AUDIO_CS_PORT * 4) {
         z63_audio_cs(&s->audio, *config);
+    }
+    if (addr == Z63_LENS_REQ_WORD && (mask & (1u << Z63_LENS_REQ_BIT))) {
+        z63_lens_request(&s->lens, (*config >> Z63_LENS_REQ_BIT) & 1);
     }
     if (addr == Z63_POWER_HOLD_WORD && (mask & Z63_POWER_HOLD_BIT) &&
         !(value & Z63_POWER_HOLD_BIT)) {
@@ -4805,6 +4819,20 @@ static void z63_init(MachineState *machine)
     }
     z63_audio_init(&s->audio, &s->sio, s->audio_codec);
     z63_sio_sinks(&s->sio, s->sio_sink);
+    /* A synthetic lens on serial instance 3 and pins 41/58, powered and
+     * detected through the real MCU when there is one (nikon-z63-lens.h). */
+    if (s->lens_on) {
+        if (s->sio.kick[Z63_LENS_SIO]) {
+            error_report("lens=on: serial instance %u already has a peer",
+                         Z63_LENS_SIO);
+            exit(1);
+        }
+        z63_lens_init(&s->lens, &s->sio, &s->extint,
+                      s->real_mcu_built ? &s->real_mcu : NULL);
+        if (s->lens_replies) {
+            z63_lens_set_replies(&s->lens, s->lens_replies, &error_fatal);
+        }
+    }
 
     /* The block named by the single runtime pointer at 0xa02e7b0c0. See
      * nikon-z63-vpipe-ctl.h. */
@@ -5556,6 +5584,38 @@ static char *z63_prop_get_mcu_keys(Object *obj, Error **errp)
     return g_strdup(NIKON_Z63(obj)->mcu_keys ? NIKON_Z63(obj)->mcu_keys : "");
 }
 
+static bool z63_prop_get_lens(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->lens_on;
+}
+
+static void z63_prop_set_lens(Object *obj, bool value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    if (s->lens.sio) {
+        error_setg(errp, "lens= is fixed once the machine is built");
+        return;
+    }
+    s->lens_on = value;
+}
+
+static char *z63_prop_get_lens_replies(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z63(obj)->lens_replies ?: "");
+}
+
+static void z63_prop_set_lens_replies(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->lens_replies);
+    s->lens_replies = g_strdup(value);
+    if (s->lens.sio) {                  /* qom-set at run time */
+        z63_lens_set_replies(&s->lens, value, errp);
+    }
+}
 
 static bool z63_prop_get_usb_cable(Object *obj, Error **errp)
 {
@@ -5810,6 +5870,14 @@ static void z63_prop_set_mcu_pins(Object *obj, const char *value, Error **errp)
 
     g_free(s->mcu_pins);
     s->mcu_pins = g_strdup(value);
+    /* qom-set at run time drives the pins at once, as the standalone MCU
+     * machine's pins= does -- e.g. G0=1 / G0=0, the lens-detect line
+     * (lenshw_detect_read 0x08035600: PG0 low is a lens on the mount),
+     * to take a lens off and put it back. */
+    if (s->real_mcu_built) {
+        z63_stm32_pins(&s->real_mcu, value, errp);
+        z63_lens_power(&s->lens);       /* G0: the lens on or off the mount */
+    }
 }
 
 static char *z63_prop_get_mcu_wires(Object *obj, Error **errp)
@@ -6068,6 +6136,22 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "How many parts per million the posture sensor's own clock (its ODR "
         "and FIFO timestamps) runs fast against the virtual clock; default "
         "0. A declared test input, not a measurement.");
+    object_class_property_add_bool(oc, "lens", z63_prop_get_lens,
+                                   z63_prop_set_lens);
+    object_class_property_set_description(oc, "lens",
+        "A synthetic lens on the mount's data link (serial instance 3, "
+        "ready on GPIO port 3 bit 10 / EXT_INT_10, request on port 4 bit "
+        "11): answers the EXPEED's lens transport with declared replies "
+        "and logs every frame (Z63_LENS). Power and presence follow the "
+        "real MCU's PB0/PA9 and PG0. Default off. See nikon-z63-lens.h.");
+    object_class_property_add_str(oc, "lens-replies",
+                                  z63_prop_get_lens_replies,
+                                  z63_prop_set_lens_replies);
+    object_class_property_set_description(oc, "lens-replies",
+        "\"0x15:40+0x1f:0000\": with lens=on, answer these lens commands "
+        "with these payload bytes (hex, after the 0x55) instead of the "
+        "built-in replies; '+' separates entries. Settable at run time. "
+        "See nikon-z63-lens.h.");
     object_class_property_add_bool(oc, "usb-cable", z63_prop_get_usb_cable,
                                    z63_prop_set_usb_cable);
     object_class_property_set_description(oc, "usb-cable",
@@ -6167,7 +6251,9 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "\"G7=1,C5=0\": levels to drive on the real MCU's own input pins at "
         "reset, standing in for the wires the EXPEED holds. Only meaningful "
         "with mcu-image=. Default \"D13=1\" (the battery data line's idle "
-        "level); a value replaces it. See nikon-z63-stm32.h.");
+        "level); a value replaces it. qom-set at run time drives the named "
+        "pins at once (G0=1 / G0=0: lens off / on the mount). See "
+        "nikon-z63-stm32.h.");
     object_class_property_add_str(oc, "mcu-wires", z63_prop_get_mcu_wires,
                                   z63_prop_set_mcu_wires);
     object_class_property_set_description(oc, "mcu-wires",

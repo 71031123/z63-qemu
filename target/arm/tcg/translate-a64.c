@@ -2023,6 +2023,18 @@ static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
     return true;
 }
 
+static bool trans_SEV(DisasContext *s, arg_SEV *a)
+{
+    gen_helper_wl_sev(tcg_env, tcg_constant_i32(0));
+    return true;
+}
+
+static bool trans_SEVL(DisasContext *s, arg_SEVL *a)
+{
+    gen_helper_wl_sev(tcg_env, tcg_constant_i32(1));
+    return true;
+}
+
 static bool trans_WFI(DisasContext *s, arg_WFI *a)
 {
     s->base.is_jmp = DISAS_WFI;

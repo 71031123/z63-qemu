@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Bring ../z9-qemu's capture-side models into this tree, edited only where
-the Z 6III board has to own something the Z 9 board owned.
+"""Bring WonderLantern's capture-side models into this tree, edited only
+where the Z 6III board has to own something the Z 9 board owned.
 
-    import_z9lab.py [<z9-qemu checkout>]       (default ../z9-qemu)
+    import_z9lab.py [<checkout>]               (default ../zr-qemu)
+
+../zr-qemu is the newer checkout of the same shared EXPEED 7 board that
+../z9-qemu held -- the same qemu/nikon-z9-lab.c, grown, at the revision
+where movie recording works. "../z9-qemu" below, and in the comments this
+script writes, names that upstream project, whichever checkout it is read
+from.
 
 ../z9-qemu (WonderLantern, GPL-2.0-or-later; its qemu/nikon-z9-lab.c,
 nikon-z9-pixels.h and nikon-raw-pixels.h) reached the Z 9's live view with a
@@ -42,9 +48,14 @@ The edits, each asserted to match exactly once (or the stated count):
      in the attachment): engine 0x150c's bounded reset, idle stops and the
      restart of a unit whose direct-stop cause is unacknowledged admitted
      in the order this image issues them, +0x204 bit 6 admitted to the W1C,
-     and in nikon-z9-d980.h the single still frame made at the front's
-     request while the frame timing runs, the periodic path held off, and
-     the upper unit's frame end with it. Off, the models behave as before.
+     and in nikon-z9-d980.h the upper unit's frame end with the still's
+     frame. Off, the models behave as before. Two parts of this switch are
+     ../z9-qemu's own models now and no longer edits: the second JPEG core
+     (engine15e2-alternate-bank-model, with Ex7JPEGPort jpeg_ports[2]) and
+     the single still frame made at the front's request while the frame
+     timing runs, with the periodic path standing aside for it
+     (primary-d980-live-single-model). The attachment turns both on with
+     the switch and wires both JPEG ports' lines;
   9. the JPEG cores' decode mode, behind z63-jpeg-decode (documented in the
      attachment and above z63_jdec_irq_update): a core written a decode
      mode is decoded with libjpeg (hw/arm/nikon-z63-jpegdec.h, the board's
@@ -59,7 +70,7 @@ from pathlib import Path
 
 here = Path(__file__).resolve().parent
 tree = here.parent
-src = Path(sys.argv[1] if len(sys.argv) > 1 else tree.parent / "z9-qemu") / "qemu"
+src = Path(sys.argv[1] if len(sys.argv) > 1 else tree.parent / "zr-qemu") / "qemu"
 lab = (src / "nikon-z9-lab.c").read_text()
 sha = hashlib.sha256(lab.encode()).hexdigest()
 
@@ -77,8 +88,8 @@ head = """/*
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * This file is qemu/nikon-z9-lab.c from ../z9-qemu (WonderLantern's Z 9
- * bring-up board; GPL-2.0-or-later), sha256 %s,
+ * This file is qemu/nikon-z9-lab.c from ../zr-qemu (WonderLantern's shared
+ * EXPEED 7 bring-up board; GPL-2.0-or-later), sha256 %s,
  * written by z63-tools/import_z9lab.py with the edits that script lists:
  * a plain object instead of a machine, a compat flag that turns its strict
  * stop into a reported miss, its CPU-patch lines removed, and an attachment
@@ -97,7 +108,7 @@ edit("struct NikonZ9State {\n    MachineState parent;\n",
      "    bool compat;            /* z63: misses are reported, not stopped */\n"
      "    bool compat_miss;\n"
      "    uint64_t compat_misses;\n")
-edit("MACHINE(s)->ram_size", "s->ram_size", 4)
+edit("MACHINE(s)->ram_size", "s->ram_size", 6)
 edit("static void unknown_access(NikonZ9State *s, hwaddr addr, uint64_t value,\n"
      "                           unsigned size, bool write)\n{\n",
      "static void unknown_access(NikonZ9State *s, hwaddr addr, uint64_t value,\n"
@@ -213,7 +224,6 @@ edit("""    NikonZ9State *s = opaque;
         return;
     }
     s->event_timing_ticks++;
-    raw_source_boundary_tick(s);
 """, """    NikonZ9State *s = opaque;
     if (!s->event_timing_active) {
         if (z63_sensor_timing(s)) {
@@ -232,7 +242,6 @@ edit("""    NikonZ9State *s = opaque;
             statistics_tick(s);
         }
     }
-    raw_source_boundary_tick(s);
 """)
 edit("""    if (s->engine150c_bit6_model) {
         engine150c_bit6_pulse(s);
@@ -283,12 +292,10 @@ edit("""        e->config[off / 4] = value;
         if (s->capture_nv16_model && i == 0) {
 """)
 edit("""    s->engine1542_config[i][off / 4] = value;
-    if (s->engine1542_ram_input_model && i == 2) {
 """, """    s->engine1542_config[i][off / 4] = value;
     if (i == 14 && off == 0x50 && (value & 1)) {
         s->z63_e_armed = true;          /* z63-lv-frame-done */
     }
-    if (s->engine1542_ram_input_model && i == 2) {
 """)
 # The RSZ E unit as the live-view histogram (z63-lv-frame-done): its
 # geometry setter and its start, which ../z9-qemu's E has no route for.
@@ -371,28 +378,29 @@ edit("""    raw_quiescent |= s->primary_stopped_source_reset_model &&
     raw_quiescent |= s->z63_still;      /* z63-still-capture */
 """)
 edit("""        s->primary_reset_parameter_retained = s->primary_reset_parameter_retention_model ?
-            (s->engine150c_configured & 6) : 0;
+            (s->engine150c_configured & 0x401e) : 0;
 """, """        /* z63-still-capture: every submitted unit keeps its parameters
          * across the reset; this image may submit the still's units before
          * its bounded reset and commit them after it. */
         s->primary_reset_parameter_retained = s->primary_reset_parameter_retention_model ?
-            (s->engine150c_configured & (s->z63_still ? ~0u : 6)) : 0;
+            (s->engine150c_configured & (s->z63_still ? ~0u : 0x401e)) : 0;
 """)
-edit("""    unsigned j = i - 10, mode = value & 3;
+edit("""    bool rearm = mode == 3 && !video && s->engine1543_active[j] && capture_stream_can_rearm(s, j);
     if (value & ~0x103u ||
-        (mode == 1 && (!engine1543_ready(s, j) || s->engine1543_active[j])) ||
-        (mode == 3 && s->engine1543_active[j])) {
+        (mode == 1 && ((!engine1543_ready(s, j) && !retained_video) || s->engine1543_active[j])) ||
+        (mode == 3 && s->engine1543_active[j] && !rearm)) {
         unknown_access(s, addr, value, 4, true);
         return true;
     }
-""", """    unsigned j = i - 10, mode = value & 3;
+""", """    bool rearm = mode == 3 && !video && s->engine1543_active[j] && capture_stream_can_rearm(s, j);
     /* z63-still-capture: the still's instance ends each capture held (2)
      * and is never stopped (0); held, it has stopped at its frame boundary,
-     * and the next still's mode 3 re-arms it. */
+     * and the next still's mode 3 re-arms it. Upstream's own re-arm is a
+     * narrower case of the same thing and is left as it is. */
     bool z63_rearm = s->z63_still && mode == 3 && s->engine1543_held[j];
     if (value & ~0x103u ||
-        (mode == 1 && (!engine1543_ready(s, j) || s->engine1543_active[j])) ||
-        (mode == 3 && s->engine1543_active[j] && !z63_rearm)) {
+        (mode == 1 && ((!engine1543_ready(s, j) && !retained_video) || s->engine1543_active[j])) ||
+        (mode == 3 && s->engine1543_active[j] && !rearm && !z63_rearm)) {
         unknown_access(s, addr, value, 4, true);
         return true;
     }
@@ -400,148 +408,123 @@ edit("""    unsigned j = i - 10, mode = value & 3;
         s->engine1543_active[j] = s->engine1543_held[j] = false;
     }
 """)
-# The JPEG model runs one job at a time on core 0 (0x15e20000); this image
-# starts its next still's main encode on core 1 (0x15e21000, JPEG_1). The job
-# state stays single -- overlapping jobs are still refused -- and belongs to
-# the core whose start claimed it.
-edit("    qemu_irq engine15e2_jpeg_irq;\n",
-     "    qemu_irq engine15e2_jpeg_irq;\n"
-     "    qemu_irq engine15e2_jpeg_irq1;          /* z63-still-capture: JPEG_1 */\n"
-     "    unsigned engine15e2_jpeg_bank;          /* the core that owns the job */\n")
-edit("s->engine15e2_config[0]", "s->engine15e2_config[s->engine15e2_jpeg_bank]", 18)
-edit("""static void engine15e2_jpeg_irq_update(NikonZ9State *s)
-{
-    if (s->engine15e2_jpeg_irq) {
-        qemu_set_irq(s->engine15e2_jpeg_irq,
-            !!(s->engine15e2_jpeg_pending & s->engine15e2_config[s->engine15e2_jpeg_bank][0x484 / 4]));
-    }
-}
-""", """static void engine15e2_jpeg_irq_update(NikonZ9State *s)
-{
-    /* z63-still-capture: the job's core raises its own line. */
-    qemu_irq line = s->engine15e2_jpeg_bank ? s->engine15e2_jpeg_irq1 :
-                                              s->engine15e2_jpeg_irq;
-    if (line) {
-        qemu_set_irq(line,
-            !!(s->engine15e2_jpeg_pending & s->engine15e2_config[s->engine15e2_jpeg_bank][0x484 / 4]));
-    }
-}
-""")
-edit("    if (off == 0x474 && s->engine15e2_result474_model && b == 0) {\n",
-     "    if (off == 0x474 && s->engine15e2_result474_model && b == s->engine15e2_jpeg_bank) {\n")
-edit("""    if (!s->engine15e2_jpeg_model || b != 0 ||
-        (off != 0x20 && off != 0x2c && off != 0x470 && off != 0x480)) { return false; }
-""", """    if (!s->engine15e2_jpeg_model || b != s->engine15e2_jpeg_bank ||
-        (off != 0x20 && off != 0x2c && off != 0x470 && off != 0x480)) { return false; }
-""")
-edit("""    if (!s->engine15e2_jpeg_model || b != 0) { return false; }
-""", """    if (s->z63_still && b <= 1 && b != s->engine15e2_jpeg_bank && off == 4 && value == 1 &&
-        !s->engine15e2_jpeg_requested && !s->engine15e2_jpeg_pending && !s->engine15e2_jpeg_core) {
-        s->engine15e2_jpeg_bank = b;    /* z63-still-capture: this core takes the job */
-    }
-    if (!s->engine15e2_jpeg_model || b != s->engine15e2_jpeg_bank) { return false; }
-""")
-edit("""    if (s->engine15e2_jpeg_model && b == 0 &&
-        (off == 0x484 || off == 0x490 || off == 0x494)) {
-""", """    if (s->engine15e2_jpeg_model && (b == 0 || (s->z63_still && b == 1)) &&
-        (off == 0x484 || off == 0x490 || off == 0x494)) {
-""")
-edit("""    if (s->engine15e2_jpeg_model && b == 0 &&
-        (s->engine15e2_jpeg_requested || s->engine15e2_jpeg_pending) && off != 0x484) {
-""", """    if (s->engine15e2_jpeg_model && b == s->engine15e2_jpeg_bank &&
-        (s->engine15e2_jpeg_requested || s->engine15e2_jpeg_pending) && off != 0x484) {
-""")
-edit("    if (s->engine15e2_jpeg_model && b == 0 && off == 0x484) { engine15e2_jpeg_irq_update(s); }\n",
-     "    if (s->engine15e2_jpeg_model && b == s->engine15e2_jpeg_bank && off == 0x484) { engine15e2_jpeg_irq_update(s); }\n")
+# The second JPEG core: now redundant (c). This tree used to add it here --
+# an engine15e2_jpeg_irq1 line, an engine15e2_jpeg_bank index, and that index
+# in place of the constant bank 0 through the JPEG model -- because the image
+# encodes alternate stills on core 1 (0x15e21000, JPEG_1) while ../z9-qemu's
+# model ran one job on core 0. The newer source models both ports itself:
+# Ex7JPEGPort jpeg_ports[2] (its own irq, pending, core, result), the core
+# whose start (+4 = 1) claimed the job in engine15e2_active_bank, and
+# engine15e2_alternate_bank_model to admit bank 1 at all; nikon-z9-capture-nv16.h
+# reads s->engine15e2_config[bank] too. All of those edits are gone; the
+# attachment wires both ports' lines and turns the alternate bank on with
+# z63-still-capture (z9lab_attach.c.in).
+
+# The direct stop at 0x150c000c. The newer source grew a forced-video
+# request path (its own idle_ok, left alone), a preview-reset relaxation of
+# the timing test, and two further drain cases, capture_wait and
+# capture_empty, beside capture_drained; our edit is the same three
+# admissions re-expressed on that condition. The idle_ok text is identical
+# in two of the three sites, so each anchor carries its own if () with it.
 edit("""            bool idle_ok = s->primary_reset_idle_stop_model && s->primary_reset_count &&
-                !s->primary_reset_stage && !s->event_timing_active &&
+                !s->primary_reset_stage &&
+                (!s->event_timing_active || s->primary_preview_reset_model) &&
                 !(inactive & ~s->primary_reset_previous_units);
             if (size != 4 || (value & ~command_engines) ||
-                (capture_command && !capture_drained) ||
+                (capture_command && ((!capture_drained && !capture_wait && !capture_empty) || s->primary_capture_deferred)) ||
                 (inactive && !idle_ok) ||
                 (value & (s->engine150c_direct_stop_done &
-                    ~(capture_drained ? s->primary_idle_direct_done : 0)))) {
+                    ~((capture_drained || capture_wait) ? s->primary_idle_direct_done : 0)))) {
 """, """            bool idle_ok = s->z63_still ||    /* z63-still-capture */
                 (s->primary_reset_idle_stop_model && s->primary_reset_count &&
-                !s->primary_reset_stage && !s->event_timing_active &&
+                !s->primary_reset_stage &&
+                (!s->event_timing_active || s->primary_preview_reset_model) &&
                 !(inactive & ~s->primary_reset_previous_units));
             if (size != 4 || (value & ~command_engines) ||
-                (capture_command && !capture_drained && !s->z63_still) ||
+                (!s->z63_still && capture_command &&
+                 ((!capture_drained && !capture_wait && !capture_empty) || s->primary_capture_deferred)) ||
                 (inactive && !idle_ok) ||
                 (!s->z63_still && (value & (s->engine150c_direct_stop_done &
-                    ~(capture_drained ? s->primary_idle_direct_done : 0))))) {
+                    ~((capture_drained || capture_wait) ? s->primary_idle_direct_done : 0))))) {
 """)
 edit("""        bool idle_ok = s->primary_reset_idle_stop_model && s->primary_reset_count &&
-            !s->primary_reset_stage && !s->event_timing_active &&
+            !s->primary_reset_stage &&
+                (!s->event_timing_active || s->primary_preview_reset_model) &&
             !(inactive & ~s->primary_reset_previous_units);
         if (size != 4 || !value || (value & ~allowed_engines) ||
 """, """        bool idle_ok = s->z63_still ||        /* z63-still-capture */
             (s->primary_reset_idle_stop_model && s->primary_reset_count &&
-            !s->primary_reset_stage && !s->event_timing_active &&
+            !s->primary_reset_stage &&
+                (!s->event_timing_active || s->primary_preview_reset_model) &&
             !(inactive & ~s->primary_reset_previous_units));
         if (size != 4 || !value || (value & ~allowed_engines) ||
 """)
-edit("""                                                (s->engine150c_bit6_model ? 0x40 : 0)) :
-""", """                                                ((s->engine150c_bit6_model || s->z63_still) ? 0x40 : 0)) :
-""")
+# +0x204 bit 6 in the W1C's mask. The newer source added more terms to the
+# same chain (and joins them with || rather than |, which is its own
+# business), so the anchor is now just the one term we widen.
+edit("(s->engine150c_bit6_model ? 0x40 : 0)",
+     "((s->engine150c_bit6_model || s->z63_still) ? 0x40 : 0)")
 edit("""    if (size != 4 || !value || (value & ~allowed) ||
         s->primary_reset_stage ||
         (primary_empty_end_causes(value) & s->primary_empty_end_pending) ||
         (addr == 0x150c0008 && (value & s->engine150c_active)) ||
         (s->engine150c_stop_model &&
          (value & (s->engine150c_stop_requested | s->engine150c_stop_done |
-                   (s->engine150c_direct_stop_done & ~s->primary_idle_direct_done))))) {
+                   (s->engine150c_direct_stop_done & ~(s->primary_idle_direct_done | retired)))))) {
         unknown_access(s, addr, value, size, true);
         return true;
     }
 """, """    /* z63-still-capture: a unit whose direct stop is unacknowledged may
-     * be committed and enabled again; its old cause owns no new latch. */
-    uint32_t z63_redone = s->z63_still ? (value & s->engine150c_direct_stop_done) : 0;
+     * be committed and enabled again; its old cause owns no new latch. The
+     * newer source admits one narrow case of this itself (retired, from
+     * primary_masked_capture_end_restart: units 0x401e of a queued-start
+     * reset after a real frame); that case keeps its own ownership rules
+     * and only the rest is this tree's. */
+    uint32_t z63_redone = s->z63_still ?
+        (value & s->engine150c_direct_stop_done & ~retired) : 0;
     if (size != 4 || !value || (value & ~allowed) ||
         s->primary_reset_stage ||
         (primary_empty_end_causes(value) & s->primary_empty_end_pending) ||
         (addr == 0x150c0008 && (value & s->engine150c_active)) ||
         (s->engine150c_stop_model &&
          (value & (s->engine150c_stop_requested | s->engine150c_stop_done |
-                   (s->engine150c_direct_stop_done & ~s->primary_idle_direct_done &
-                    ~z63_redone))))) {
+                   (s->engine150c_direct_stop_done &
+                    ~(s->primary_idle_direct_done | retired | z63_redone)))))) {
         unknown_access(s, addr, value, size, true);
         return true;
     }
     s->primary_idle_direct_done |= z63_redone;
 """)
-edit("""        s->primary_reset_previous_units &= ~value;
-        s->engine150c_active |= value;
-        if (s->primary_d980_single_model && (value & 0x4000)) {
-""", """        s->primary_reset_previous_units &= ~value;
-        s->engine150c_active |= value;
+# (The line after the enable, the single-frame input's arming, has since
+# grown a video test, so the anchor stops at the enable itself.)
+edit("""        s->engine150c_active |= value;
+""", """        s->engine150c_active |= value;
         if (s->z63_still && (value & 0x4000)) {
             /* z63-still-capture: each still re-arms the writer's done
              * status; this image never acknowledges group1 bit 26. */
             s->primary_d980_pending = 0;
             engine150c_stop_irq_update(s);
         }
-        if (s->primary_d980_single_model && (value & 0x4000)) {
 """)
 
 # The JPEG cores' decode mode (z63-jpeg-decode, 9): playback and the menus'
 # sample pictures decode with the same cores, mode 0x39 (sub_40C0D4B8).
-edit("    unsigned engine15e2_jpeg_bank;          /* the core that owns the job */\n",
-     "    unsigned engine15e2_jpeg_bank;          /* the core that owns the job */\n"
+# The decode model's state sits with the JPEG ports it shadows (its old
+# anchor, engine15e2_jpeg_bank, was this tree's own and is gone).
+edit("    Ex7JPEGPort jpeg_ports[2];\n",
+     "    Ex7JPEGPort jpeg_ports[2];\n"
      "    bool z63_jdec_on;                       /* z63-jpeg-decode */\n"
      "    bool z63_jdec_active[2], z63_jdec_start[2], z63_jdec_go[2];\n"
      "    unsigned z63_jdec_phase[2];             /* 0 idle, 1 at the header, 2 done */\n"
      "    uint32_t z63_jdec_pending[2], z63_jdec_core[2], z63_jdec_hold[2];\n"
      "    uint64_t z63_jdec_jobs, z63_jdec_errors;\n")
-edit("""        qemu_set_irq(line,
-            !!(s->engine15e2_jpeg_pending & s->engine15e2_config[s->engine15e2_jpeg_bank][0x484 / 4]));
-    }
-}
-""", """        qemu_set_irq(line,
-            !!((s->engine15e2_jpeg_pending | s->z63_jdec_pending[s->engine15e2_jpeg_bank]) &
-               s->engine15e2_config[s->engine15e2_jpeg_bank][0x484 / 4]));
-    }
-}
+# A core in decode mode raises its port's line from the decode model's own
+# pending word, beside the encoder's (the source's per-port update loop).
+edit("""            qemu_set_irq(s->jpeg_ports[b].irq,
+                !!(s->jpeg_ports[b].pending & s->engine15e2_config[b][0x484 / 4]));
+""", """            qemu_set_irq(s->jpeg_ports[b].irq,
+                !!((s->jpeg_ports[b].pending | s->z63_jdec_pending[b]) &
+                   s->engine15e2_config[b][0x484 / 4]));
 """)
 edit("""static bool engine15e2_config_read(NikonZ9State *s, hwaddr addr,
                                  unsigned size, uint64_t *value)
@@ -589,14 +572,11 @@ edit("""static bool engine15e2_config_read(NikonZ9State *s, hwaddr addr,
 
 static void z63_jdec_irq_update(NikonZ9State *s, unsigned b)
 {
-    qemu_irq line = b ? s->engine15e2_jpeg_irq1 : s->engine15e2_jpeg_irq;
-    uint32_t pending = s->z63_jdec_pending[b];
+    Ex7JPEGPort *port = &s->jpeg_ports[b];
+    uint32_t pending = s->z63_jdec_pending[b] | port->pending;
 
-    if (b == s->engine15e2_jpeg_bank) {
-        pending |= s->engine15e2_jpeg_pending;
-    }
-    if (line) {
-        qemu_set_irq(line, !!(pending & s->engine15e2_config[b][0x484 / 4]));
+    if (port->irq) {
+        qemu_set_irq(port->irq, !!(pending & s->engine15e2_config[b][0x484 / 4]));
     }
 }
 
@@ -880,8 +860,9 @@ pedit("""    if (!s->raw_pipeline_model) { return; }
         timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
     }
 """)
+# (The frame's counters have since gained video ones between these two, so
+# the anchor is the frame count alone and the owed frame is retired on it.)
 pedit("""    s->raw_pipeline_frames++;
-    s->raw_pipeline_bytes += total;
 """, """    /* Z 6III (z63-lv-frame-done, z9lab_attach.c.in): the frame's other
      * completions. Each output's writer, B0..B2 bit 12; FRECT_LV, while
      * its gate is open, bit 27 and on every fourth frame from the third
@@ -909,7 +890,6 @@ pedit("""    s->raw_pipeline_frames++;
     if (s->z63_raw_owed && --s->z63_raw_owed == 0) {
         timer_del(s->raw_pipeline_timer);
     }
-    s->raw_pipeline_bytes += total;
 """)
 
 # nikon-z9-d980.h, with the still capture's edits (8).
@@ -924,24 +904,17 @@ def dedit(old, new):
     d980 = d980.replace(old, new)
 
 
-dedit("""static void primary_d980_tick(NikonZ9State *s)
-{
-    primary_d980_receive(s, false);
-}
-""", """static void primary_d980_tick(NikonZ9State *s)
-{
-    if (s->z63_still) {
-        return;     /* z63-still-capture: the still's frame comes at readout */
-    }
-    primary_d980_receive(s, false);
-}
-""")
-dedit("""    if (s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
-        s->event_timing_active || ++s->primary_d980_single_attempts > 64) {
-""", """    if (s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
-        (s->event_timing_active && !s->z63_still) ||
-        ++s->primary_d980_single_attempts > 64) {
-""")
+# The single still frame while the frame timing runs, and the periodic path
+# held off for it: now redundant (c). This tree used to relax the two
+# event_timing_active tests (the single input's timer and the front's
+# mode 2 -> 3) with z63_still, and to return from primary_d980_tick
+# outright. The newer source has the same capability as a model of its own,
+# primary-d980-live-single-model: both tests read
+# (s->event_timing_active && !s->primary_d980_live_single_model), and the
+# periodic path stands aside for the finite input it owns
+# (primary_d980_finite_input_owned: live single, single frame, unit 0x4000
+# enabled, no video descriptor) instead of for the switch. The attachment
+# turns that model on with z63-still-capture (z9lab_attach.c.in).
 dedit("""        s->primary_d980_single_frames++;
 """, """        s->primary_d980_single_frames++;
         if (s->z63_still) {
@@ -954,20 +927,10 @@ dedit("""        s->primary_d980_single_frames++;
             engine150c_stop_irq_update(s);
         }
 """)
-dedit("""    if (!s->primary_d980_single_model || channel || previous != 2 || value != 3 ||
-        s->primary_reset_stage || s->event_timing_active) {
-""", """    if (!s->primary_d980_single_model || channel || previous != 2 || value != 3 ||
-        s->primary_reset_stage || (s->event_timing_active && !s->z63_still)) {
-""")
-
-# nikon-z9-capture-nv16.h: the JPEG source check reads the core that owns
-# the job (8).
-nv16 = (src / "nikon-z9-capture-nv16.h").read_text()
-old = "    const uint32_t *c = s->engine15e2_config[0];\n"
-if nv16.count(old) != 1:
-    sys.exit("nikon-z9-capture-nv16.h: expected 1 match, found %d" % nv16.count(old))
-nv16 = nv16.replace(old, "    const uint32_t *c = s->engine15e2_config[s->engine15e2_jpeg_bank];\n")
-(tree / "hw/arm/nikon-z9-capture-nv16.h").write_text(nv16)
+# nikon-z9-capture-nv16.h used to need the JPEG source check read from the
+# core that owns the job; the newer source takes the bank as an argument
+# (capture_nv16_jpeg_owner(s, bank)), so the header is copied unchanged with
+# the others below.
 
 attach = (here / "z9lab_attach.c.in").read_text()
 (tree / "hw/arm/nikon-z63-z9lab.c").write_text(head + lab + attach)
@@ -984,7 +947,7 @@ for old, new, n in (("MACHINE(s)->ram_size", "s->ram_size", 2),
 (tree / "hw/arm/nikon-z9-pcie.h").write_text(pcie)
 for header in sorted(src.glob("nikon-*.h")):
     if header.name not in ("nikon-z9-pixels.h", "nikon-z9-pcie.h",
-                           "nikon-z9-d980.h", "nikon-z9-capture-nv16.h"):
+                           "nikon-z9-d980.h"):
         (tree / "hw/arm" / header.name).write_bytes(header.read_bytes())
 print("wrote hw/arm/nikon-z63-z9lab.c (source sha256 %s) and the model "
       "headers" % sha)

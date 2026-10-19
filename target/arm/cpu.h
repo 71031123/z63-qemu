@@ -759,6 +759,12 @@ typedef struct CPUArchState {
     /* Optional fault info across tlb lookup. */
     ARMMMUFaultInfo *tlb_fi;
 
+    /* Optional service-core event state; reset with the CPU. */
+    bool wl_event_pending;
+    bool wl_event_waiting;
+    uint64_t wl_event_sleeps;
+    uint64_t wl_event_wakes;
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
@@ -915,6 +921,8 @@ struct ArchCPU {
     CPUState parent_obj;
 
     CPUARMState env;
+    bool wl_event_peer;
+    bool wl_event_block;
 
     /* Coprocessor information */
     GHashTable *cp_regs;

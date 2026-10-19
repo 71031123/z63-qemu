@@ -212,8 +212,20 @@ static const char z63_z9lab_default_props[] =
  * cfexpress=on only. */
 #define Z63_Z9LAB_PCIEW_LO 0x17b00000ULL
 #define Z63_Z9LAB_PCIEW_HI 0x17c00000ULL
+/* The video reset and peripheral-select block (../zr-qemu's
+ * video-initial-reset, video-nr-reset and video-peripheral-control models:
+ * the seven-bit hold/release bundle at 0x0d154348/0x0d154248, video reset
+ * 15 and the NR mask at 0x0d154240/0x0d154340, and the peripheral
+ * selection at 0x0d154150 with its acknowledgement at 0x0d154030). This
+ * board has a reset window of its own over the same page; the model is
+ * asked first and declines everything but the offsets above, so the
+ * window still answers the rest. Without this, a movie recording stops
+ * the machine at the second step of its start sequence. */
+#define Z63_Z9LAB_VRES_LO 0x0d154000ULL
+#define Z63_Z9LAB_VRES_HI 0x0d155000ULL
 #define Z63_Z9LAB_PAGES  (((Z63_Z9LAB_HI - Z63_Z9LAB_LO) >> 12) + \
                           ((Z63_Z9LAB_MIO_HI - Z63_Z9LAB_MIO_LO) >> 12) + \
+                          ((Z63_Z9LAB_VRES_HI - Z63_Z9LAB_VRES_LO) >> 12) + \
                           ((Z63_Z9LAB_PCIEW_HI - Z63_Z9LAB_PCIEW_LO) >> 12))
 
 static Object *z63_z9lab;   /* NULL unless -machine z9-capture=on */
@@ -232,6 +244,9 @@ static bool z63_z9lab_range(hwaddr addr)
         addr < Z63_Z9LAB_PCIEW_HI) {
         return true;                /* the PCIe link wrappers */
     }
+    if (addr >= Z63_Z9LAB_VRES_LO && addr < Z63_Z9LAB_VRES_HI) {
+        return true;                /* video reset / peripheral select */
+    }
     return addr >= Z63_Z9LAB_LO && addr < Z63_Z9LAB_HI &&
            !(addr >= 0x15480000 && addr < 0x154c0000) &&
            !(addr >= 0x15540000 && addr < 0x15560000);
@@ -241,10 +256,14 @@ static void z63_z9lab_name(hwaddr addr, bool write, uint64_t value)
 {
     unsigned capture = (Z63_Z9LAB_HI - Z63_Z9LAB_LO) >> 12;
     unsigned mio = (Z63_Z9LAB_MIO_HI - Z63_Z9LAB_MIO_LO) >> 12;
+    unsigned vres = (Z63_Z9LAB_VRES_HI - Z63_Z9LAB_VRES_LO) >> 12;
     unsigned page = addr >= Z63_Z9LAB_PCIEW_LO ?
-                        capture + mio + ((addr - Z63_Z9LAB_PCIEW_LO) >> 12) :
+                        capture + mio + vres +
+                        ((addr - Z63_Z9LAB_PCIEW_LO) >> 12) :
                     addr >= Z63_Z9LAB_LO ? (addr - Z63_Z9LAB_LO) >> 12 :
-                    capture + ((addr - Z63_Z9LAB_MIO_LO) >> 12);
+                    addr >= Z63_Z9LAB_MIO_LO ?
+                        capture + ((addr - Z63_Z9LAB_MIO_LO) >> 12) :
+                    capture + mio + ((addr - Z63_Z9LAB_VRES_LO) >> 12);
 
     if (!test_and_set_bit(page, z63_z9lab_named)) {
         error_report("Z63_Z9LAB: page 0x%" HWADDR_PRIx " answered by "

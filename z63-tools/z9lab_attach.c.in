@@ -481,8 +481,11 @@ static void z63_z9lab_lane0_ack(NikonZ9State *s)
  *   - the front then asks for the still frame -- channel 0 mode 2 -> 3,
  *     source bitmap 0x200 -- with the frame timing still running, where the
  *     Z 9 had stopped it. ../z9-qemu's single-frame input
- *     (primary-d980-single-frame-model) makes its one frame there anyway,
- *     and the periodic D980 path stays quiet, so the still's data is
+ *     (primary-d980-single-frame-model) makes its one frame there anyway
+ *     once its live variant is on (primary-d980-live-single-model, which
+ *     this switch sets: it was this tree's own edit until ../z9-qemu took
+ *     the same capability), and the periodic D980 path stands aside for
+ *     the input it owns, so the still's data is
  *     written once, at that request. Each still re-arms the writer's done
  *     status (group1 bit 26), which this image never acknowledges.
  *     With the frame, the upper unit's frame ends: +0x204 bit 6;
@@ -508,11 +511,13 @@ static void z63_z9lab_lane0_ack(NikonZ9State *s)
  *     held (0x102) and is never stopped (0x100); the next still's mode 3
  *     (0x103) found it active and was refused, which stops the machine.
  *     Held, it has stopped at its frame boundary; mode 3 re-arms it;
- *   - the JPEG model runs one job on core 0 (0x15e20000, JPEG_0); this
- *     image encodes alternate stills on core 1 (0x15e21000, JPEG_1, INTID
- *     122). The job state stays single -- overlapping jobs are refused as
- *     before -- and belongs to the core whose start (+4 = 1) claimed it,
- *     with that core's registers and interrupt line.
+ *   - this image encodes alternate stills on the second JPEG core
+ *     (0x15e21000, JPEG_1, INTID 122), which the model once admitted on
+ *     core 0 alone. ../z9-qemu models both ports itself now, so this
+ *     switch only turns its engine15e2-alternate-bank-model on: the job
+ *     state stays single -- overlapping jobs are refused as before -- and
+ *     belongs to the core whose start (+4 = 1) claimed it, with that
+ *     core's registers and interrupt line.
  * With these, and the shutter type at "electronic shutter" (custom setting
  * d6), a release ends in DCIM/xxxNZ6_3/DSC_nnnn.JPG on the card, release
  * after release, and live view resumes.
@@ -521,7 +526,7 @@ static void z63_z9lab_lane0_ack(NikonZ9State *s)
  * it, and that it marks a capture's frame (+0x14 bit 0) in place of the
  * missing parameter; that a reset keeps submitted parameters; that a held
  * capture instance has stopped. The edits are in import_z9lab.py (section
- * 8), nikon-z9-d980.h and nikon-z9-capture-nv16.h.
+ * 8) and nikon-z9-d980.h.
  *
  * z63-jpeg-decode (off by default; needs engine15e2-jpeg-model and
  * engine15e2-config-model): the JPEG cores' decode mode, which playback
@@ -715,22 +720,65 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
      * The still pipeline's engines and timers, created where ../z9-qemu's
      * machine init creates them. Each INTID is this image's own name for
      * the block (hw/arm/nikon-z63-spi.h), and none is driven by anything
-     * else on the board: 0x131 RAW1 (engine 0x1540's frame cause), 0xfd
-     * RAWRS (engine 0x1544's copy), 251/252 SFLT0/SFLT1 (engine 0x153),
-     * 121 JPEG_0 (engine 0x15e2). The timers are the secondary-source timing
-     * and the D980 single-frame input: without them the first still that
+     * else on the board: 0x130/0x131 RAW0/RAW1 (engine 0x1540's frame
+     * cause, one per transport bank), 0xfd RAWRS (engine 0x1544's copy),
+     * 251/252 SFLT0/SFLT1 (engine 0x153), 121/122 JPEG_0/JPEG_1 (engine
+     * 0x15e2's two cores). The timers are the secondary-source timing and
+     * the D980 single-frame input: without them the first still that
      * armed one dereferenced a null timer (timer_mod from a front write).
      */
-    s->engine1540_frame_irq = qdev_get_gpio_in(gic, 0x131 - 32);
+    /* Engine 0x1540's frame cause is per transport bank now (bank 0 on
+     * 0x130 RAW0, bank 1 on 0x131 RAW1, as ../z9-qemu's own init wires
+     * them); it was one line on 0x131 when this attachment was written. */
+    for (unsigned bank = 0; bank < 2; bank++) {
+        s->raw_transport[bank].frame_irq = qdev_get_gpio_in(gic, 0x130 + bank - 32);
+    }
     s->engine1544_copy_irq = qdev_get_gpio_in(gic, 0xfd - 32);
+    /*
+     * The movie chain's backends, its clocks and the encoder, created where
+     * ../zr-qemu's machine init creates them. The INTIDs are the same on
+     * this image: 0x10b is TENC (engine 0x152c, handler sub_40C30BC8) and
+     * 0x10c is TDEC (engine 0x1530, handler sub_40C30400), and the ZR
+     * profile's Wave5 120 is SPI 88, W521C (hw/arm/nikon-z63-spi.h). The
+     * 30 Hz video_raw_tick is also what completes a backend drain: without
+     * it the firmware's drain of both backends at the movie live-view
+     * restart was requested and never finished.
+     */
+    if (s->video_raw_transport_model) {
+        s->video_raw_decoder_irq = qdev_get_gpio_in(gic, 0x10c - 32);
+        s->video_raw_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, video_raw_tick, s);
+        timer_mod(s->video_raw_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+    }
+    if (s->engine152c_stream_model) {
+        s->engine152c_stream_irq = qdev_get_gpio_in(gic, 0x10b - 32);
+    }
+    if (s->engine152c_stream_copy_model) {
+        s->engine152c_stream_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, engine152c_stream_tick, s);
+        timer_mod(s->engine152c_stream_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+    }
+    s->wave5_realized = true;
+    if (s->wave5_model && s->wave5_irq_number) {
+        if (s->wave5_irq_number < 32 || s->wave5_irq_number >= 512) {
+            error_setg(errp, "z9-capture: wave5-irq outside the GIC's SPIs");
+            goto fail;
+        }
+        s->wave5->irq = qdev_get_gpio_in(gic, s->wave5_irq_number - 32);
+    }
+    s->event_front_boundary_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, event_front_boundary_expire, s);
     if (s->engine153_frame_pass_model || s->engine153_inplace_identity_model) {
         s->engine153_irq[0] = qdev_get_gpio_in(gic, 251 - 32);
         s->engine153_irq[1] = qdev_get_gpio_in(gic, 252 - 32);
     }
     if (s->engine15e2_jpeg_model) {
-        s->engine15e2_jpeg_irq = qdev_get_gpio_in(gic, 121 - 32);
-        /* z63-still-capture: the second core, JPEG_1 (SPI 90) */
-        s->engine15e2_jpeg_irq1 = qdev_get_gpio_in(gic, 122 - 32);
+        /* Both JPEG ports: core 0 on INTID 121 (JPEG_0) and core 1 on 122
+         * (JPEG_1), which z63-still-capture admits below. */
+        for (unsigned b = 0; b < 2; b++) {
+            s->jpeg_ports[b].irq = qdev_get_gpio_in(gic, 121 + b - 32);
+        }
     }
     s->event_secondary_timing_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, event_secondary_timing_expire, s);
@@ -782,12 +830,27 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
         goto fail;
     }
     s->z63_sensor_vd = sensor_vd;
-    if (still && (!boundary_ms || !s->engine150c_stop_model)) {
+    if (still && (!boundary_ms || !s->engine150c_stop_model ||
+                  !s->engine15e2_jpeg_model || !s->primary_d980_single_model ||
+                  !s->primary_d980_prepared_start_model)) {
         error_setg(errp, "z9-capture: z63-still-capture needs "
-                   "z63-boundary-ms and engine150c-stop-model");
+                   "z63-boundary-ms, engine150c-stop-model, "
+                   "engine15e2-jpeg-model, primary-d980-single-frame-model "
+                   "and primary-d980-prepared-start-model");
         goto fail;
     }
     s->z63_still = still;
+    if (still) {
+        /* Two of this switch's parts are ../z9-qemu's own models now, so
+         * the switch sets them rather than editing the source: the second
+         * JPEG core (engine15e2-alternate-bank-model, whose ports are
+         * wired above), and the single still frame made while the frame
+         * timing runs, with the periodic D980 path standing aside for it
+         * (primary-d980-live-single-model, which wants the single-frame
+         * and prepared-start models checked above). */
+        s->engine15e2_alternate_bank_model = true;
+        s->primary_d980_live_single_model = true;
+    }
     if (jpeg_decode && (!s->engine15e2_jpeg_model || !s->engine15e2_config_model)) {
         error_setg(errp, "z9-capture: z63-jpeg-decode needs "
                    "engine15e2-jpeg-model and engine15e2-config-model");

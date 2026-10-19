@@ -38,9 +38,14 @@ arm_common_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c'
 arm_common_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('xlnx-zynqmp.c', 'xlnx-zcu102.c'))
 arm_common_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal.c', 'xlnx-versal-virt.c'))
 arm_common_ss.add(when: 'CONFIG_NIKON_Z63', if_true: files('nikon-z63.c'))
-# ../z9-qemu's capture models encode the NEF's JPEG previews with libjpeg.
-arm_ss.add(when: 'CONFIG_NIKON_Z63', if_true: [files('nikon-z63-z9lab.c'),
-                                                dependency('libjpeg')])
+# ../zr-qemu's capture models encode the NEF's JPEG previews with libjpeg,
+# and its Wave5 block encodes HEVC/AVC with x265/x264. nikon-he-runtime-absent.c
+# answers for the HE RAW coder, whose C++ archive this tree does not carry yet.
+arm_ss.add(when: 'CONFIG_NIKON_Z63', if_true: [files('nikon-z63-z9lab.c',
+                                                      'nikon-he-runtime-absent.c'),
+                                                dependency('libjpeg'),
+                                                dependency('x265'),
+                                                dependency('x264')])
 arm_common_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
 arm_common_ss.add(when: 'CONFIG_FSL_IMX31', if_true: files('fsl-imx31.c', 'kzm.c'))
 arm_common_ss.add(when: 'CONFIG_FSL_IMX6', if_true: files('fsl-imx6.c'))

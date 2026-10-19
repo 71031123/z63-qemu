@@ -837,6 +837,7 @@ typedef struct NikonZ63State {
     bool audio_codec;            /* nikon-z63-audio.h */
     bool z9_capture;             /* nikon-z63-z9lab.h */
     bool cfexpress;              /* a card on PCIe port 2, ditto */
+    bool service_core_events;    /* CPU3's WFE sleeps until a SEV */
     char *z9_capture_props;
     char *z9_capture_raw;
     char *mcu_keys;              /* held keys, nikon-z63-mcu.h */
@@ -3238,6 +3239,17 @@ static void z63_start_secondary(CPUState *cs, run_on_cpu_data data)
 static uint64_t z63_release_read(void *opaque, hwaddr offset, unsigned size)
 {
     NikonZ63State *s = opaque;
+    uint64_t front;
+
+    /* ../zr-qemu's video models own six offsets of this page -- the
+     * seven-bit hold/release bundle, video reset 15, the NR mask, the
+     * peripheral selection and its acknowledgement -- and a movie
+     * recording cannot start without them. They are asked first, as every
+     * register window in this board asks them, and they decline anything
+     * else, so the controller below still answers all of its own. */
+    if (z63_front_read(Z63_RELEASE_BASE + offset, size, &front)) {
+        return front;
+    }
 
     if (offset == 0x44) {
         return s->release_status;
@@ -3258,6 +3270,10 @@ static void z63_release_write(void *opaque, hwaddr offset, uint64_t value,
     NikonZ63State *s = opaque;
 
     unsigned win, idx, i;
+
+    if (z63_front_write(Z63_RELEASE_BASE + offset, value, size)) {
+        return;             /* a video reset or peripheral select, above */
+    }
 
     if (offset >= 0x240 && offset < 0x24c && !(offset & 3)) {
         win = 0;
@@ -4297,6 +4313,17 @@ static void z63_init(MachineState *machine)
     qdev_realize(DEVICE(&s->a53_cluster), NULL, &error_fatal);
     for (int i = 0; i < num_cpu; i++) {
         qdev_realize(DEVICE(s->cpu[i]), NULL, &error_fatal);
+    }
+    /* -machine service-core-events=on: ../zr-qemu's target/arm patch
+     * (arm-service-events.patch), wired as its board wires it -- every A53
+     * signals with SEV, and CPU3, the core the LI payload runs on, halts in
+     * WFE until one arrives. Upstream QEMU's WFE only yields; under -icount
+     * a core polling its mailbox around WFE then spends the instruction
+     * clock while the others wait, and this board never reached a live
+     * view (docs/zr-port.md). */
+    for (int i = 0; s->service_core_events && i < num_cpu; i++) {
+        s->cpu[i]->wl_event_peer = true;
+        s->cpu[i]->wl_event_block = i == 3;
     }
 
     z63_create_gic(s, num_cpu);
@@ -5362,6 +5389,17 @@ static void z63_prop_set_camctl(Object *obj, bool value, Error **errp)
     NIKON_Z63(obj)->mcu.camctl_reply = value;
 }
 
+static bool z63_prop_get_service_core_events(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->service_core_events;
+}
+
+static void z63_prop_set_service_core_events(Object *obj, bool value,
+                                             Error **errp)
+{
+    NIKON_Z63(obj)->service_core_events = value;
+}
+
 static bool z63_prop_get_cfexpress(Object *obj, Error **errp)
 {
     return NIKON_Z63(obj)->cfexpress;
@@ -5896,6 +5934,13 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "board's register windows in 0x15000000..0x160fffff: where they "
         "answer, their answer is used. Needs z9-capture-raw. Off by default. "
         "See nikon-z63-z9lab.h.");
+    object_class_property_add_bool(oc, "service-core-events",
+                                   z63_prop_get_service_core_events,
+                                   z63_prop_set_service_core_events);
+    object_class_property_set_description(oc, "service-core-events",
+        "CPU3 (the LI payload's core) halts in WFE until another A53's SEV, "
+        "../zr-qemu's service-core event model. For -accel tcg,thread=single "
+        "-icount, where a WFE that only yields spends the instruction clock.");
     object_class_property_add_bool(oc, "cfexpress",
                                    z63_prop_get_cfexpress,
                                    z63_prop_set_cfexpress);

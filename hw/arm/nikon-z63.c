@@ -5487,10 +5487,75 @@ static void z63_prop_set_imu_mg(Object *obj, const char *value, Error **errp)
     z63_imu_set_mg(&NIKON_Z63(obj)->imu, value, errp);
 }
 
+static char *z63_prop_get_imu_dps(Object *obj, Error **errp)
+{
+    Z63Imu *m = &NIKON_Z63(obj)->imu;
+
+    if (!m->mdps_set) {
+        return g_strdup("sine");
+    }
+    return g_strdup_printf("%d:%d:%d", m->mdps[0], m->mdps[1], m->mdps[2]);
+}
+
+static void z63_prop_set_imu_dps(Object *obj, const char *value, Error **errp)
+{
+    z63_imu_set_dps(&NIKON_Z63(obj)->imu, value, errp);
+}
+
+static void z63_prop_get_i2c_ns(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    uint32_t value = NIKON_Z63(obj)->i2c.step_ns;
+
+    if (!value) {
+        value = Z63_I2C_STEP_NS;
+    }
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void z63_prop_set_i2c_ns(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < 1000 || value > 1000000) {
+        error_setg(errp, "i2c-byte-ns: %u is not in 1000..1000000", value);
+        return;
+    }
+    NIKON_Z63(obj)->i2c.step_ns = value;
+}
+
+static void z63_prop_get_imu_ppm(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    int32_t value = NIKON_Z63(obj)->imu.clock_ppm;
+
+    visit_type_int32(v, name, &value, errp);
+}
+
+static void z63_prop_set_imu_ppm(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    int32_t value;
+
+    if (!visit_type_int32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < -100000 || value > 100000) {
+        error_setg(errp, "imu-clock-ppm: %d is not in -100000..100000", value);
+        return;
+    }
+    NIKON_Z63(obj)->imu.clock_ppm = value;
+}
+
 static char *z63_prop_get_mcu_keys(Object *obj, Error **errp)
 {
     return g_strdup(NIKON_Z63(obj)->mcu_keys ? NIKON_Z63(obj)->mcu_keys : "");
 }
+
 
 static bool z63_prop_get_usb_cable(Object *obj, Error **errp)
 {
@@ -5980,6 +6045,29 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "The posture sensor's input, x:y:z in milligravity; default 0:0:1000, "
         "a body at rest. Settable at run time with qom-set. See "
         "nikon-z63-imu.h.");
+    object_class_property_add_str(oc, "imu-dps",
+                                  z63_prop_get_imu_dps,
+                                  z63_prop_set_imu_dps);
+    object_class_property_set_description(oc, "imu-dps",
+        "The posture sensor's gyroscope input, x:y:z in millidegrees per "
+        "second, or 'sine' (default): a declared synthetic motion. Only seen "
+        "once something powers the gyroscope, which stock firmware never "
+        "does. Settable at run time with qom-set. See nikon-z63-imu.h.");
+    object_class_property_add(oc, "i2c-byte-ns", "uint32",
+                              z63_prop_get_i2c_ns,
+                              z63_prop_set_i2c_ns, NULL, NULL);
+    object_class_property_set_description(oc, "i2c-byte-ns",
+        "Virtual time the I2C masters take per bus step (a byte, an address); "
+        "default 100000. A test input, not a measured rate: the driver's "
+        "divisors give about 24000 at an unmeasured 100 MHz pclk. See "
+        "nikon-z63-i2c.h.");
+    object_class_property_add(oc, "imu-clock-ppm", "int32",
+                              z63_prop_get_imu_ppm,
+                              z63_prop_set_imu_ppm, NULL, NULL);
+    object_class_property_set_description(oc, "imu-clock-ppm",
+        "How many parts per million the posture sensor's own clock (its ODR "
+        "and FIFO timestamps) runs fast against the virtual clock; default "
+        "0. A declared test input, not a measurement.");
     object_class_property_add_bool(oc, "usb-cable", z63_prop_get_usb_cable,
                                    z63_prop_set_usb_cable);
     object_class_property_set_description(oc, "usb-cable",

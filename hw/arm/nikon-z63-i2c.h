@@ -29,7 +29,9 @@
 
 /* Functional Cadence master controller; original 40c16df8/40c16f68/40c17134.
  * Four banks, IRQ a9..ac, FIFO16. The 100us boundary is virtual timing, not
- * a measured I2C rate. No endpoint means address NACK, never invented data.
+ * a measured I2C rate (-machine i2c-byte-ns= changes it; the driver's
+ * divisors, DIV_A 0 / DIV_B 11, give pclk/264, about 24 us a byte at an
+ * unmeasured 100 MHz pclk). No endpoint means address NACK, never invented data.
  * See docs/native-i2c-controller.md for native ISR and callback evidence. */
 #define Z63_I2C_BASE 0x0e005000ULL
 #define Z63_I2C_BANKS 4
@@ -75,6 +77,7 @@ typedef struct Z63I2cBlock {
     bool active, address_pending, bus_started, repeated;
     bool segment_done, tx_empty_announced, irq_level;
     uint64_t starts, tx_bytes, rx_bytes, completions, nacks;
+    int64_t step_due;             /* virtual time the pending step is for */
 } Z63I2cBlock;
 
 struct Z63I2c {
@@ -86,6 +89,7 @@ struct Z63I2c {
     void *peripheral;
     uint32_t configuration_writes, acknowledgements, rejected_accesses;
     bool halted;
+    uint32_t step_ns;          /* virtual time per bus step, 0: the default */
 };
 
 static void z63_i2c_schedule(Z63I2cBlock *b);
@@ -248,8 +252,10 @@ static void z63_i2c_schedule(Z63I2cBlock *b)
     }
     if (z63_i2c_needs_step(b)) {
         if (!timer_pending(b->timer)) {
-            timer_mod(b->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                                   Z63_I2C_STEP_NS);
+            uint32_t step = b->owner->step_ns ? b->owner->step_ns
+                                              : Z63_I2C_STEP_NS;
+            b->step_due = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + step;
+            timer_mod(b->timer, b->step_due);
         }
     } else {
         timer_del(b->timer);
@@ -260,6 +266,19 @@ static void z63_i2c_timer_tick(void *opaque)
 {
     Z63I2cBlock *b = opaque;
     z63_i2c_advance(b);
+    /* With i2c-byte-ns= given, the bus keeps its rate even when the host
+     * runs the timer late: every step the virtual time already covers is
+     * taken now, as long as the FIFO lets the bus go on. Without it, one
+     * step per tick, as always. */
+    uint32_t step = b->owner->step_ns;
+    if (step) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        for (unsigned n = 0; n < 64 && z63_i2c_needs_step(b) &&
+                             b->step_due + step <= now; n++) {
+            b->step_due += step;
+            z63_i2c_advance(b);
+        }
+    }
     z63_i2c_schedule(b);
 }
 

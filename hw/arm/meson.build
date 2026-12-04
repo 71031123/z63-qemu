@@ -45,7 +45,9 @@ arm_ss.add(when: 'CONFIG_NIKON_Z63', if_true: [files('nikon-z63-z9lab.c',
                                                       'nikon-he-runtime-absent.c'),
                                                 dependency('libjpeg'),
                                                 dependency('x265'),
-                                                dependency('x264')])
+                                                dependency('x264'),
+                                                dependency('libavcodec'),
+                                                dependency('libavutil')])
 arm_common_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
 arm_common_ss.add(when: 'CONFIG_FSL_IMX31', if_true: files('fsl-imx31.c', 'kzm.c'))
 arm_common_ss.add(when: 'CONFIG_FSL_IMX6', if_true: files('fsl-imx6.c'))

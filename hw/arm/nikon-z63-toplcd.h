@@ -62,7 +62,7 @@
 #define Z63_TOPLCD_W        128
 #define Z63_TOPLCD_H        128
 #define Z63_TOPLCD_STRIDE   (Z63_TOPLCD_W / 8)
-#define Z63_TOPLCD_READY_NS (5 * SCALE_MS)      /* declared, see above */
+#define Z63_TOPLCD_READY_NS_DEFAULT (5 * SCALE_MS) /* DECLARED default */
 
 typedef struct Z63TopLcd {
     bool scs, disp;
@@ -81,6 +81,8 @@ typedef struct Z63TopLcd {
     unsigned ready_pin;
     QEMUTimer *ready_timer;
     Z63LiveHeader *live;
+    uint64_t ready_ns;              /* DECLARED QOM input */
+    char *content_sha256;           /* latest expanded RGBA frame */
     uint64_t packets, lines, clears;
     unsigned named;                 /* oddities reported so far */
 } Z63TopLcd;
@@ -114,6 +116,17 @@ static void z63_toplcd_publish(Z63TopLcd *t)
     if (!l || !t->dirty) {
         return;
     }
+    /* S6_V7 guard: the mapped live file must be able to hold the whole
+     * 128x128 RGBA payload. z63_live_open() for the top LCD passes exactly
+     * that capacity, but refuse to compose (and later hash) if it ever does
+     * not, so neither the write loop nor the digest can run past
+     * Z63_LIVE_HEADER + capacity. */
+    if ((size_t)l->capacity <
+        (size_t)Z63_TOPLCD_W * Z63_TOPLCD_H * sizeof(uint32_t)) {
+        z63_toplcd_odd(t, "toplcd-live capacity %u too small for %ux%u frame",
+                       (unsigned)l->capacity, Z63_TOPLCD_W, Z63_TOPLCD_H);
+        return;
+    }
     t->dirty = false;
     px = (uint32_t *)((uint8_t *)l + Z63_LIVE_HEADER);
     z63_live_begin(l);
@@ -133,6 +146,26 @@ static void z63_toplcd_publish(Z63TopLcd *t)
                 "blank");
     }
     l->frames = t->packets;
+    /* S6_V7 fix: hash the pixel payload from its BASE, never from the running
+     * `px` cursor. `px` has advanced by exactly W*H elements by the end of the
+     * loop above, i.e. it equals the end of the mapped pixel area
+     * (z63_live_open maps Z63_LIVE_HEADER + W*H*4 bytes for the top LCD). The
+     * S2_D11 draft hashed from `px`, reading a further W*H*4 bytes past the
+     * mapping, which intermittently faulted inside g_compute_checksum_for_data()
+     * (SIGSEGV, libglib read page fault). Guard the base pointer, the mapped
+     * capacity and the multiplication width, then release the previous digest. */
+    {
+        size_t payload = (size_t)Z63_TOPLCD_W * Z63_TOPLCD_H *
+                         sizeof(uint32_t);
+        const uint8_t *base = (const uint8_t *)l + Z63_LIVE_HEADER;
+
+        g_free(t->content_sha256);
+        t->content_sha256 = NULL;
+        if (l->capacity >= payload) {
+            t->content_sha256 = g_compute_checksum_for_data(
+                G_CHECKSUM_SHA256, base, payload);
+        }
+    }
     z63_live_end(l);
 }
 
@@ -237,7 +270,7 @@ static void z63_toplcd_start(Z63TopLcd *t, bool level)
         z63_stm32_gpio_drive(t->ready_gpio, t->ready_pin, false);
     } else {
         timer_mod(t->ready_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  Z63_TOPLCD_READY_NS);
+                  t->ready_ns);
     }
 }
 
@@ -247,7 +280,7 @@ static void z63_toplcd_ready(void *opaque)
 
     error_report("Z63_TOPLCD: ready line P%c%u released (declared: %u ms "
                  "after the start pulse)", 'A' + t->ready_gpio->port,
-                 t->ready_pin, (unsigned)(Z63_TOPLCD_READY_NS / SCALE_MS));
+                 t->ready_pin, (unsigned)(t->ready_ns / SCALE_MS));
     z63_stm32_gpio_drive(t->ready_gpio, t->ready_pin, true);
 }
 
@@ -255,10 +288,12 @@ static void z63_toplcd_ready(void *opaque)
  * before raising DISP), SCS and DISP low, the ready line left to its
  * pull-up. */
 static void z63_toplcd_init(Z63TopLcd *t, const char *live,
-                            Z63Stm32Gpio *ready, unsigned ready_pin)
+                            Z63Stm32Gpio *ready, unsigned ready_pin,
+                            uint64_t ready_ns)
 {
     memset(t->mem, 0xff, sizeof(t->mem));
     t->ready_gpio = ready;
+    t->ready_ns = ready_ns ? ready_ns : Z63_TOPLCD_READY_NS_DEFAULT;
     t->ready_pin = ready_pin;
     t->ready_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_toplcd_ready, t);
     if (live && *live) {

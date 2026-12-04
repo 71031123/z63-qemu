@@ -115,6 +115,10 @@ typedef struct Z63Touch {
     QemuInputHandlerState *input;
     bool mt_down[Z63_TOUCH_FINGERS];
     uint16_t mt_x[Z63_TOUCH_FINGERS], mt_y[Z63_TOUCH_FINGERS];
+    /* Timed tap/drag gesture helper for QMP */
+    QEMUTimer *gesture_timer;
+    uint16_t gesture_x0, gesture_y0, gesture_x1, gesture_y1;
+    unsigned gesture_step, gesture_steps;
 } Z63Touch;
 
 static bool z63_touch_scanning(Z63Touch *t)
@@ -243,13 +247,77 @@ static void z63_touch_apply(Z63Touch *t, unsigned n, const uint16_t *x,
     }
 }
 
-/* "x:y", "x:y+x:y", "" or "up". */
+static void z63_touch_gesture_tick(void *opaque)
+{
+    Z63Touch *t = opaque;
+    if (t->gesture_step >= t->gesture_steps) {
+        z63_touch_apply(t, 0, NULL, NULL);
+        t->gesture_steps = 0;
+        return;
+    }
+    t->gesture_step++;
+    uint16_t gx = t->gesture_x0 +
+        (int)(t->gesture_x1 - t->gesture_x0) * (int)t->gesture_step /
+        (int)t->gesture_steps;
+    uint16_t gy = t->gesture_y0 +
+        (int)(t->gesture_y1 - t->gesture_y0) * (int)t->gesture_step /
+        (int)t->gesture_steps;
+    z63_touch_apply(t, 1, &gx, &gy);
+    timer_mod(t->gesture_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 24 * SCALE_MS);
+}
+
+/* "x:y", "x:y+x:y", "tap:x:y", "drag:x0:y0:x1:y1[:steps]", "" or "up". */
 static bool z63_touch_set(Z63Touch *t, const char *text, Error **errp)
 {
     g_auto(GStrv) fingers = NULL;
     unsigned n = 0;
     uint16_t x[Z63_TOUCH_FINGERS], y[Z63_TOUCH_FINGERS];
 
+    if (t->gesture_timer) {
+        timer_del(t->gesture_timer);
+        t->gesture_steps = 0;
+    }
+    if (text && g_str_has_prefix(text, "tap:")) {
+        unsigned long fx, fy;
+        char *end;
+        fx = strtoul(text + 4, &end, 0);
+        if (*end != ':') { goto bad; }
+        fy = strtoul(end + 1, &end, 0);
+        if (*end || fx > Z63_TOUCH_WIDTH || fy > Z63_TOUCH_HEIGHT) { goto bad; }
+        x[0] = fx; y[0] = fy;
+        z63_touch_apply(t, 1, x, y);
+        if (t->gesture_timer) {
+            t->gesture_step = 0;
+            t->gesture_steps = 0;
+            timer_mod(t->gesture_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 80 * SCALE_MS);
+        }
+        return true;
+    }
+    if (text && g_str_has_prefix(text, "drag:")) {
+        g_auto(GStrv) p = g_strsplit(text + 5, ":", -1);
+        unsigned plen = g_strv_length(p);
+        unsigned long x0, y0, x1, y1, steps = 5;
+        if ((plen != 4 && plen != 5) ||
+            qemu_strtoul(p[0], NULL, 0, &x0) || qemu_strtoul(p[1], NULL, 0, &y0) ||
+            qemu_strtoul(p[2], NULL, 0, &x1) || qemu_strtoul(p[3], NULL, 0, &y1) ||
+            (plen == 5 && (qemu_strtoul(p[4], NULL, 0, &steps) || !steps || steps > 40)) ||
+            x0 > Z63_TOUCH_WIDTH || y0 > Z63_TOUCH_HEIGHT ||
+            x1 > Z63_TOUCH_WIDTH || y1 > Z63_TOUCH_HEIGHT) {
+            goto bad;
+        }
+        x[0] = x0; y[0] = y0;
+        z63_touch_apply(t, 1, x, y);
+        if (t->gesture_timer) {
+            t->gesture_x0 = x0; t->gesture_y0 = y0;
+            t->gesture_x1 = x1; t->gesture_y1 = y1;
+            t->gesture_step = 0; t->gesture_steps = steps;
+            timer_mod(t->gesture_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 24 * SCALE_MS);
+        }
+        return true;
+    }
     if (text && *text && strcmp(text, "up")) {
         fingers = g_strsplit(text, "+", -1);
         for (n = 0; fingers[n]; n++) {
@@ -440,11 +508,25 @@ static void z63_touch_init(Z63Touch *t, Z63ExtInt *extint)
 {
     t->extint = extint;
     t->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_touch_tick, t);
+    t->gesture_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_touch_gesture_tick, t);
     t->regs[0x21] = 0x01;       /* version 1.00.00, DECLARED */
     z63_touch_int(t, false);    /* the line idles high */
     z63_touch_input_owner = t;
     t->input = qemu_input_handler_register(NULL, &z63_touch_input);
     qemu_input_handler_activate(t->input);
+}
+
+static char *z63_touch_status_json(Z63Touch *t)
+{
+    return g_strdup_printf(
+        "{\"powered\":%s,\"booted\":%s,\"scanning\":%s,"
+        "\"fingers\":%u,\"last_x\":%u,\"last_y\":%u,"
+        "\"reports\":%" PRIu64 ",\"boot_edges\":%" PRIu64 ",\"dropped\":%" PRIu64 "}",
+        t->powered ? "true" : "false",
+        t->booted ? "true" : "false",
+        z63_touch_scanning(t) ? "true" : "false",
+        t->fingers, t->last_x, t->last_y,
+        t->reports, t->boot_edges, t->dropped);
 }
 
 #endif /* HW_ARM_NIKON_Z63_TOUCH_H */

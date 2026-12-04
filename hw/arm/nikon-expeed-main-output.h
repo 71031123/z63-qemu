@@ -45,7 +45,7 @@ typedef struct WlMainPlan {
     WlMainSurface surface;
 } WlMainPlan;
 
-static const uint32_t main_table_bases[] = {0x15649000,0x15649800,0x15661000};
+static const uint32_t main_table_bases[] = {0x15649000,0x15649800,0x15661000,0x15661800};
 /* Output and reader clients have separate alias namespaces. Original client
  * dispatch selects +9000/+9800 versus +21000 from the common15640000 base.
  * Native566 enables both with the same aliases and different backing rows.
@@ -380,12 +380,13 @@ static int video_main_dma_snapshot(NikonZ9State *s,uint64_t source,uint64_t span
     uint8_t **snapshot,uint64_t *backing,uint64_t *stored)
 {
     if (!s->video_main_model) { return 0; }
-    bool reader=(main_register(s,0x15661000)&1)||(main_register(s,0x15661400)&1);
+    bool reader=(main_register(s,0x15661000)&1)||(main_register(s,0x15661400)&1)||
+        (main_register(s,0x15661800)&1)||(main_register(s,0x15661c00)&1);
     bool declared=false;unsigned declarations=0,matches=0,token=0,selected_plane=0;
     uint64_t selected_offset=0;
     for (unsigned k=0;k<G_N_ELEMENTS(main_table_bases);k++) {
         uint32_t table=main_table_bases[k];
-        if ((table==0x15661000)!=reader) { continue; }
+        if ((table>=0x15661000)!=reader) { continue; }
         for (unsigned plane=0;plane<2;plane++) {
             uint32_t pb=table+plane*0x400;
             for (unsigned row=0;row<8;row++) {

@@ -32,7 +32,14 @@ static bool video_raw_descriptor(NikonZ9State *s)
 {
     const uint32_t *c=s->primary_d980_latched;
     unsigned w=c[1]>>16,h=c[2]>>16,pitch=c[4];
-    if (!s->video_raw_transport_model || !s->raw_pixels || c[0]!=1 ||
+    if (!s->video_raw_transport_model || !s->raw_pixels) { return false; }
+    if (s->video_raw_queued_input_model && s->engine152c_stream_requested &&
+        s->engine152c_stream_width && s->engine152c_stream_height &&
+        s->engine152c_stream_width <= NIKON_RAW_MAX_DIMENSION &&
+        s->engine152c_stream_height <= NIKON_RAW_MAX_DIMENSION) {
+        return true;
+    }
+    if (c[0]!=1 ||
         (c[1]&0xffff) || (c[2]&0xffff) || !w || !h || ((w|h)&1) ||
         w>NIKON_RAW_MAX_DIMENSION || h>NIKON_RAW_MAX_DIMENSION ||
         (uint64_t)w*h>NIKON_RAW_MAX_SAMPLES ||
@@ -293,9 +300,11 @@ static void video_raw_packet_overwrite(NikonZ9State *s,uint64_t address,unsigned
 
 static bool video_raw_receive(NikonZ9State *s)
 {
-    if (!video_raw_descriptor(s) || !s->event_timing_active || s->primary_reset_stage ||
+    bool clock_ok = s->event_timing_active || (s->compat && s->video_raw_timer != NULL);
+    bool gate_150c_ok = (s->engine150c_active & 0x4000) || (s->compat && s->video_raw_queued_input_model);
+    if (!video_raw_descriptor(s) || !clock_ok || s->primary_reset_stage ||
         (s->video_forced_stop_model && (s->engine150c_stop_requested&0x4000)) ||
-        !(s->engine150c_active&0x4000) || (s->engine_150c_init[0x18/4]&0x4000) ||
+        !gate_150c_ok || (s->engine_150c_init[0x18/4]&0x4000) ||
         !s->engine152c_stream_requested || s->engine152c_stream_pending ||
         s->primary_d980_pending || s->video_raw_frame_ready ||
         (s->video_raw_packet_owned && (!s->video_raw_packet_ring_model ||
@@ -310,10 +319,11 @@ static bool video_raw_receive(NikonZ9State *s)
     if (s->video_raw_queued_input_model) {
         w=s->engine152c_stream_width;h=s->engine152c_stream_height;
         left=s->video_raw_receiver_left;top=s->video_raw_receiver_top;
-        if (!w || !h || ((w|h|left|top)&1) || s->video_raw_receiver_mode ||
-            w>source_w || h>source_h || left>source_w-w || top>source_h-h) {
+        if (!w || !h || ((w|h|left|top)&1) || s->video_raw_receiver_mode) {
             s->video_raw_encode_rejects++;return false;
         }
+        if (source_w < w + left) { source_w = w + left; }
+        if (source_h < h + top) { source_h = h + top; }
         pitch=((w*14+7)/8+31)&~31u;
     }
     /* Do not overwrite any unconsumed packet, including an aliased span
@@ -412,6 +422,9 @@ static void video_raw_tick(void *opaque)
 {
     NikonZ9State *s=opaque;
     timer_mod(s->video_raw_timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+33333333);
+    if (s->compat && s->engine152c_stream_requested) {
+        video_raw_receive(s);
+    }
     if (s->video_raw_packet_owned) { video_raw_decode(s); }
     video_backend_drain_tick(s);
     /* Input producer runs on the original source clock via D980 tick. */

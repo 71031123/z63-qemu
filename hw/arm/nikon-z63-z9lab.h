@@ -100,6 +100,16 @@ bool z63_z9lab_read(Object *obj, hwaddr addr, unsigned size,
 bool z63_z9lab_write(Object *obj, hwaddr addr, uint64_t value,
                      unsigned size);
 uint64_t z63_z9lab_misses(Object *obj);
+bool z63_z9lab_set_sensor_image(Object *obj, const char *spec, Error **errp);
+char *z63_z9lab_get_sensor_image(Object *obj);
+char *z63_z9lab_get_sensor_status(Object *obj);
+bool z63_z9lab_set_focus_link(Object *obj, bool enabled);
+bool z63_z9lab_get_focus_link(Object *obj);
+double z63_z9lab_update_focus(Object *obj, int32_t focus_pos, int32_t focus_max,
+                              uint32_t *out_idx, uint32_t *out_count);
+int z63_z9lab_video_main_dma_snapshot(Object *obj, uint64_t src, uint64_t span, uint8_t **out);
+bool z63_z9lab_sample_rgb_chw(Object *obj, uint8_t *out_chw, unsigned w, unsigned h);
+bool z63_z9lab_wave5_enc_progress(Object *obj, uint64_t *pictures, unsigned *fps_n, unsigned *fps_d);
 
 static const char z63_z9lab_default_props[] =
     "bootstrap-fixtures=on;"
@@ -170,6 +180,8 @@ static const char z63_z9lab_default_props[] =
     "engine1540-parameters-model=on;"
     "engine1540-control-model=on;"
     "engine1540-frame-pass-model=on;"
+    "engine1540-lossless14-model=on;"
+    "engine1540-alternate-bank-model=on;"
     "primary-stopped-source-reset-model=on;"
     "primary-reset-parameter-retention-model=on;"
     "primary20-empty-reset-model=on;"
@@ -184,6 +196,8 @@ static const char z63_z9lab_default_props[] =
     "engine15e2-config-model=on;"
     "engine153-config-model=on;"
     "engine153-inplace-identity-model=on;"
+    "engine153-alternate-bank-model=on;"
+    "engine153-deferred-input-model=on;"
     "engine151-capture-pixels-model=on;"
     "engine151-average-result-model=on;"
     "engine15e2-jpeg-model=on;"
@@ -194,6 +208,9 @@ static const char z63_z9lab_default_props[] =
     "capture-nv16-pipeline-model=on;"
     "engine1542-ram-input-control-model=on;"
     "capture-thumbnail-nv16-model=on;"
+    "capture-stream-rearm-model=on;"
+    "engine1543-stop-ack-model=on;"
+    "primary-d980-frame-completion-model=on;"
     "z63-still-capture=on;"
     /* Playback: the JPEG cores' decode mode (attachment section). */
     "z63-jpeg-decode=on";

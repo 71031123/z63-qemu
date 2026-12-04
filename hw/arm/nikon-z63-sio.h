@@ -208,10 +208,16 @@ static void z63_sio_kick(Z63Sio *s, unsigned inst)
         s->kick[inst](s->kick_opaque[inst], inst);
     } else if (!s->idle_reported[inst]) {
         s->idle_reported[inst] = true;
+        /* DECLARED: an instance with no peer keeps its words -- that is what
+         * an unclocked slave does -- and says so once per instance. The vCPU
+         * is part of the report because the pc is not self-explanatory:
+         * this image's Linux runs at 0xffff... and its RTOS at 0x40..., and
+         * an instance can be reached from either. */
         error_report("Z63_SIO: instance %u has TX words and no peer to clock "
                      "them; the transfer waits (first word 0x%x, pc=0x%"
-                     PRIx64 "); see nikon-z63-sio.h", inst,
-                     s->pio[inst].tx[s->pio[inst].tx_head], z63_current_pc());
+                     PRIx64 ", cpu=%u); see nikon-z63-sio.h", inst,
+                     s->pio[inst].tx[s->pio[inst].tx_head], z63_current_pc(),
+                     z63_current_cpu_index());
     }
 }
 

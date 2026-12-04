@@ -14,8 +14,24 @@ typedef struct WlHevcCodec {
     x264_t *avc_encoder;
     unsigned codec_mode; /* Explicit Wave5 convention: 1 HEVC, 3 AVC. */
     unsigned width, height, depth;
+    unsigned threads;
     uint64_t frames;
 } WlHevcCodec;
+
+static unsigned wl_wave5_resolve_threads(unsigned requested)
+{
+    if (requested == 1) {
+        return 1;
+    }
+    if (requested > 1) {
+        return requested > 32 ? 32 : requested;
+    }
+    unsigned host_cpus = g_get_num_processors();
+    if (host_cpus < 1) {
+        return 1;
+    }
+    return host_cpus > 8 ? 8 : host_cpus;
+}
 
 static void wl_hevc_close(WlHevcCodec *codec)
 {
@@ -32,13 +48,14 @@ static void wl_hevc_close(WlHevcCodec *codec)
 
 static WlHevcCodec *wl_hevc_open(unsigned width, unsigned height, unsigned depth,
                                unsigned fps_n, unsigned fps_d, bool lossless,
-                               unsigned keyframe_period)
+                               unsigned keyframe_period, unsigned threads_req)
 {
     if (!width || !height || (width | height) & 1 || width > 8192 || height > 8192 ||
         (depth != 8 && depth != 10) || !fps_n || !fps_d) { return NULL; }
     const x265_api *api = x265_api_get(depth);
     if (!api || api->bit_depth != depth || api->sizeof_param != sizeof(x265_param) ||
         api->sizeof_picture != sizeof(x265_picture)) { return NULL; }
+    unsigned eff_threads = wl_wave5_resolve_threads(threads_req);
     WlHevcCodec *codec = g_new0(WlHevcCodec, 1);
     codec->api = api;
     codec->param = api->param_alloc();
@@ -49,6 +66,8 @@ static WlHevcCodec *wl_hevc_open(unsigned width, unsigned height, unsigned depth
     p->sourceWidth = width; p->sourceHeight = height;
     p->internalCsp = X265_CSP_I420; p->internalBitDepth = depth;
     p->fpsNum = fps_n; p->fpsDenom = fps_d;
+    /* Keep frameNumThreads=1 so every encode_picture call emits 1 access unit
+     * with zero frame-pipeline latency; parallelize intra-frame via WPP + pools. */
     p->frameNumThreads = 1;
     p->bframes = 0; p->lookaheadDepth = 0;
     p->bRepeatHeaders = 0; p->bAnnexB = 1;
@@ -59,25 +78,36 @@ static WlHevcCodec *wl_hevc_open(unsigned width, unsigned height, unsigned depth
         p->keyframeMax = keyframe_period; p->keyframeMin = 1;
         p->scenecutThreshold = 0; p->bOpenGOP = 0;
     }
-    p->bEnableWavefront = 0; p->bEnablePsnr = 0; p->bEnableSsim = 0;
+    p->bEnableWavefront = eff_threads > 1 ? 1 : 0;
+    p->bEnablePsnr = 0; p->bEnableSsim = 0;
     p->logLevel = X265_LOG_ERROR;
     p->bLossless = lossless;
     p->rc.rfConstant = 18;
-    if (api->param_parse(p, "pools", "none") < 0 ||
+    p->levelIdc = (width > 1920) ? 51 : 41;
+    p->bHighTier = 1;
+    char pools_arg[16];
+    if (eff_threads > 1) {
+        snprintf(pools_arg, sizeof(pools_arg), "%u", eff_threads);
+    } else {
+        snprintf(pools_arg, sizeof(pools_arg), "none");
+    }
+    if (api->param_parse(p, "pools", pools_arg) < 0 ||
         api->param_apply_profile(p, depth == 10 ? "main10" : "main") < 0) {
         wl_hevc_close(codec); return NULL;
     }
     codec->encoder = api->encoder_open(p);
     if (!codec->encoder) { wl_hevc_close(codec); return NULL; }
-    codec->width = width; codec->height = height; codec->depth = depth; codec->codec_mode = 1;
+    codec->width = width; codec->height = height; codec->depth = depth;
+    codec->codec_mode = 1; codec->threads = eff_threads;
     return codec;
 }
 
 static WlHevcCodec *wl_video_open(unsigned mode, unsigned width, unsigned height, unsigned depth,
                                 unsigned fps_n, unsigned fps_d, bool lossless,
-                                const unsigned crop[4], unsigned keyframe_period)
+                                const unsigned crop[4], unsigned keyframe_period,
+                                unsigned threads_req)
 {
-    if (mode == 1) { return wl_hevc_open(width, height, depth, fps_n, fps_d, lossless, keyframe_period); }
+    if (mode == 1) { return wl_hevc_open(width, height, depth, fps_n, fps_d, lossless, keyframe_period, threads_req); }
     if (mode != 3 || !width || !height || (width | height) & 1 ||
         width > 8192 || height > 8192 || (depth != 8 && depth != 10) || !fps_n || !fps_d) {
         return NULL;
@@ -96,7 +126,9 @@ static WlHevcCodec *wl_video_open(unsigned mode, unsigned width, unsigned height
     p->crop_rect.i_right = crop[2]; p->crop_rect.i_bottom = crop[3];
     p->i_fps_num = fps_n; p->i_fps_den = fps_d;
     p->i_timebase_num = fps_d; p->i_timebase_den = fps_n;
-    p->i_threads = 1; p->i_lookahead_threads = 1;
+    unsigned eff_threads = wl_wave5_resolve_threads(threads_req);
+    p->i_threads = eff_threads; p->i_lookahead_threads = 1;
+    p->b_sliced_threads = eff_threads > 1 ? 1 : 0;
     p->i_bframe = 0; p->rc.i_lookahead = 0; p->b_vfr_input = 0;
     p->b_repeat_headers = 0; p->b_annexb = 1; p->b_aud = 1;
     p->i_log_level = X264_LOG_ERROR;
@@ -111,7 +143,7 @@ static WlHevcCodec *wl_video_open(unsigned mode, unsigned width, unsigned height
     }
     codec->avc_encoder = x264_encoder_open(p);
     if (!codec->avc_encoder) { wl_hevc_close(codec); return NULL; }
-    codec->width = width; codec->height = height; codec->depth = depth; codec->codec_mode = mode;
+    codec->width = width; codec->height = height; codec->depth = depth; codec->codec_mode = mode; codec->threads = eff_threads;
     return codec;
 }
 

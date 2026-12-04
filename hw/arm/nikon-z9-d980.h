@@ -92,6 +92,18 @@ static uint8_t *primary_d980_pack14(const NikonRawPixels *p,
     return pixels;
 }
 
+static void primary_d980_complete_inputs(NikonZ9State *s, bool continuous_dma)
+{
+    if (s->primary_d980_frame_completion_model) {
+        s->primary_d980_frame_completions++;
+        s->primary_d980_frame_completed_epoch = s->primary_d980_input_epoch;
+        s->engine150c_bit6_inputs++;
+        s->engine150c_bit6_pending |= 0x40;
+        engine150c_stop_irq_update(s);
+    }
+    (void)continuous_dma;
+}
+
 static bool primary_d980_receive(NikonZ9State *s, bool single_input)
 {
     if (video_raw_descriptor(s)) {
@@ -158,7 +170,7 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
 
 static void primary_d980_tick(NikonZ9State *s)
 {
-    if (!primary_d980_finite_input_owned(s)) { primary_d980_receive(s, false); }
+    if (!primary_d980_finite_input_owned(s)) { if (primary_d980_receive(s, false)) { primary_d980_complete_inputs(s, true); } }
 }
 
 /* Admission diagnostics describe real device ownership, never a completion.
@@ -190,8 +202,10 @@ static void primary_d980_single_cancel(NikonZ9State *s)
     s->primary_capture_deferred = false;
     s->primary_d980_prepare_cancelled += s->primary_d980_prepared;
     s->primary_d980_prepared = false;
+    s->z63_still_source200_seen = false;
     s->primary_d980_single_cancelled += s->primary_d980_single_armed;
     s->primary_d980_single_armed = false;
+    s->primary_d980_single_source200_latched = false;
     if (s->primary_d980_single_timer) { timer_del(s->primary_d980_single_timer); }
 }
 
@@ -210,9 +224,13 @@ static void primary_d980_single_tick(void *opaque)
      * input pacing are hypotheses, not physical exposure/readout timing.
      * A later mode0 may release preparation; only actual stop/reset cancels
      * this separate input. Never fabricate a front/status result. */
-    if ((s->event_control_1508[3] & 0x201) == 0x201 &&
+    bool source_ready = (s->event_control_1508[3] & 0x201) == 0x201 ||
+        (s->z63_still && s->primary_d980_single_source200_latched &&
+         (s->event_control_1508[3] & 1));
+    if (source_ready &&
         primary_d980_receive(s, true)) {
         s->primary_d980_single_armed = false;
+        s->primary_d980_single_source200_latched = false;
         s->primary_d980_single_epoch = s->primary_d980_input_epoch;
         s->primary_d980_single_frames++;
         if (s->z63_still) {
@@ -223,6 +241,8 @@ static void primary_d980_single_tick(void *opaque)
             s->engine_150c_primary[0x14 / 4] |= 1;
             s->z63_still_ends++;
             engine150c_stop_irq_update(s);
+        } else {
+            primary_d980_complete_inputs(s, false);
         }
         primary_d980_input_trace(s, "dma", 0, 0);
         if (s->primary_d980_source_notify_model) {
@@ -280,6 +300,11 @@ static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,
             !s->primary_d980_prepared && !s->primary_d980_single_armed) {
             s->primary_d980_prepared = true;
             s->primary_d980_prepare_requests++;
+        }
+        if (s->z63_still && s->primary_d980_prepared &&
+            (s->event_control_1508[3] & 0x201) == 0x201 &&
+            !s->z63_still_window_consumed) {
+            s->z63_still_source200_seen = true;
         }
         return;
     }

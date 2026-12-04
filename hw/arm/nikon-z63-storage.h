@@ -145,6 +145,12 @@
 #ifndef HW_ARM_NIKON_Z63_STORAGE_H
 #define HW_ARM_NIKON_Z63_STORAGE_H
 
+#include "hw/sd/sd.h"
+#include "hw/sd/sdhci.h"
+#include "hw/sysbus.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
+
 /* The board's refusal helpers, defined further down the same translation
  * unit in nikon-z63.c (around lines 791 and 801). They are forward-declared
  * here so that this file can be included ABOVE `typedef struct
@@ -160,8 +166,10 @@ static void z63_stop_write(const char *block, hwaddr addr, unsigned size,
  * UHS2L highest referenced offset 0x0FC (0x4029B8CC)  -> 0x200
  * SDH40 highest referenced offset 0x118 (0x4029CAB0)  -> 0x200
  *
- * Nothing beyond those spans is mapped, so an access past them stops with
- * its PC through the board's unmapped trap rather than being absorbed. */
+ * The standard SDIO host occupies SDIO_BASE .. SDIO_BASE+0x0ff; the
+ * custom SDIO vendor window begins at +0x100. Nothing beyond the listed
+ * spans is mapped, so an access past them stops with its PC through the
+ * board's unmapped trap rather than being absorbed. */
 #define Z63_SDIO_BASE       0x17820000ULL
 #define Z63_SDIO_SIZE       0x300
 #define Z63_UHS2L_BASE      0x17828000ULL
@@ -237,6 +245,12 @@ static void z63_stop_write(const char *block, hwaddr addr, unsigned size,
 #define Z63_SD_PRESENT_EMPTY                                           \
     (Z63_SD_PS_CARD_STABLE | Z63_SD_PS_WP_PIN_LEVEL |                  \
      Z63_SD_PS_DAT_LEVEL   | Z63_SD_PS_CMD_LEVEL)
+
+/* Same vector with a card present: CARD_INSERTED + CD_PIN_LEVEL set,
+ * matching the generic SDHCI window. */
+#define Z63_SD_PRESENT_INSERTED                                        \
+    (Z63_SD_PRESENT_EMPTY | Z63_SD_PS_CARD_INSERTED |                  \
+     Z63_SD_PS_CD_PIN_LEVEL)
 
 /* Clock Control, the low halfword of +0x2C. */
 #define Z63_SD_CLK_INT_EN        (1u << 0)
@@ -372,6 +386,15 @@ struct Z63StorageState {
      * read and says so, instead of being handed a declared value it never
      * asked for. */
     bool caps_stub;
+    /* Slot detect line snapshot, so Present State does not claim an
+     * empty slot when -drive if=sd has a card. */
+    bool card_present;
+    MemoryRegion dma_mr;
+    MemoryRegion dma_ram_alias;
+    MemoryRegion dma_ext_alias[4];
+    bool has_ext_aliases;
+    uint64_t ext_base;
+    uint64_t ext_size;
 };
 
 /* ------------------------------------------------------------------ */
@@ -532,7 +555,10 @@ static Z63SdClass z63_sdh40_class(hwaddr off)
 static Z63SdClass z63_sd_class(const Z63SdFile *f, hwaddr off)
 {
     switch (f->kind) {
-    case Z63_SD_FILE_SDIO:  return z63_sdio_class(off);
+    /* The standard 0x100-byte SDIO window is owned by QEMU's SDHCI.
+     * This MemoryRegion starts at SDIO_BASE + 0x100, so classify its
+     * offsets in the original vendor window coordinate system. */
+    case Z63_SD_FILE_SDIO:  return z63_sdio_class(off + 0x100);
     case Z63_SD_FILE_UHS2L: return z63_uhs2l_class(off);
     case Z63_SD_FILE_SDH40: return z63_sdh40_class(off);
     default:                return Z63_SD_STOP;
@@ -560,8 +586,9 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
         return stored;
 
     case Z63_SD_PRESENT:
-        /* The declared empty-slot vector. See Z63_SD_PRESENT_EMPTY. */
-        return Z63_SD_PRESENT_EMPTY;
+        /* Follow the slot detect line (UHS2_DETECT/LANE_SYNC stay 0). */
+        return s->card_present ? Z63_SD_PRESENT_INSERTED
+                               : Z63_SD_PRESENT_EMPTY;
 
     case Z63_SD_CLOCK:
         /* DECLARED CHOICE: Internal Clock Stable reads back 1 once, and
@@ -791,8 +818,94 @@ static void z63_storage_reset(Z63StorageState *s)
     }
 }
 
+/* Route the RTOS SDIO standard register window through QEMU's controller
+ * and attach the standard SD memory-card device to its bus.  The card image
+ * is selected with the normal IF_SD drive slot; no filesystem is interpreted
+ * here.  Wired to EXS_UHS2_1_F_SDH30_ALL (Z63_GIC_SPI(100), INTID 132).
+ */
+static void z63_storage_sync_ext_window(Z63StorageState *s, unsigned idx,
+                                        uint64_t pa)
+{
+    if (!s->has_ext_aliases || idx >= 4) {
+        return;
+    }
+    if (pa >= s->ext_base &&
+        pa + 0x20000000ULL <= s->ext_base + s->ext_size) {
+        memory_region_set_alias_offset(&s->dma_ext_alias[idx],
+                                       pa - s->ext_base);
+    }
+}
+
+static void z63_sd_host_init(Z63StorageState *s, Object *owner,
+                             MemoryRegion *dram, MemoryRegion *buffer_ext,
+                             uint64_t ext_base, qemu_irq irq)
+{
+    DeviceState *host = qdev_new(TYPE_SYSBUS_SDHCI);
+    DriveInfo *dinfo;
+    BlockBackend *blk;
+    DeviceState *card;
+
+    /* Expose Z63 work RAM at SDIO bus-window base 0x40000000 (1 GiB,
+     * group 12 slots 0..5) and four 512 MiB dynamic BUFFER_EXT RAM aliases at
+     * 0x80000000..0xe0000000 (group 12 slots 6..13, dynamically retargeted by
+     * FUN_402e81f0 -> FUN_40cb8098). Using genuine RAM aliases preserves
+     * memory_region_is_ram() required by sdhci.c ADMA2 attrs.memory=true. */
+    if (dram) {
+        memory_region_init(&s->dma_mr, owner, "z63-sdhci-dma",
+                           UINT64_C(1) << 32);
+        memory_region_init_alias(&s->dma_ram_alias, owner,
+                                 "z63-sdhci-dram-win", dram, 0,
+                                 memory_region_size(dram));
+        memory_region_add_subregion(&s->dma_mr, 0x40000000ULL,
+                                    &s->dma_ram_alias);
+        if (buffer_ext && memory_region_size(buffer_ext) >= 0x80000000ULL) {
+            s->ext_base = ext_base;
+            s->ext_size = memory_region_size(buffer_ext);
+            for (unsigned i = 0; i < 4; i++) {
+                char name[32];
+                snprintf(name, sizeof(name), "z63-sdhci-ext-win%u", i);
+                memory_region_init_alias(&s->dma_ext_alias[i], owner, name,
+                                         buffer_ext, (hwaddr)i * 0x20000000ULL,
+                                         0x20000000ULL);
+                memory_region_add_subregion(&s->dma_mr,
+                                            0x80000000ULL +
+                                            (hwaddr)i * 0x20000000ULL,
+                                            &s->dma_ext_alias[i]);
+            }
+            s->has_ext_aliases = true;
+        }
+        object_property_set_link(OBJECT(host), "dma", OBJECT(&s->dma_mr),
+                                 &error_fatal);
+    }
+
+    /* Report Host Controller Version 0x01010000 (spec 2.00, vendor 1):
+     * the firmware DMA gate 0x4028FF18 selects ADMA2 only when the Vendor
+     * Version byte of 0x178200FC equals 1. */
+    qdev_prop_set_uint8(host, "sd-spec-version", 2);
+    qdev_prop_set_uint8(host, "hcver-vendor", 1);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(host), 0, Z63_SDIO_BASE);
+    if (irq) { sysbus_connect_irq(SYS_BUS_DEVICE(host), 0, irq); }
+
+    dinfo = drive_get(IF_SD, 0, 0);
+    blk = dinfo ? blk_by_legacy_dinfo(dinfo) : NULL;
+    if (!blk) {
+        /* No -drive if=sd: no card on the bus. Present State then reports
+         * an empty slot, which is the same answer the board's EXS detect
+         * line gives (nikon-z63-usb.h, Z63_EXS_SD_DETECT). A card device
+         * with no image behind it would only make the two disagree. */
+        return;
+    }
+    card = qdev_new(TYPE_SD_CARD);
+    qdev_prop_set_drive_err(card, "drive", blk, &error_fatal);
+    qdev_realize_and_unref(card, qdev_get_child_bus(host, "sd-bus"),
+                           &error_fatal);
+}
+
 static void z63_create_storage(Z63StorageState *s, Object *owner,
-                               MemoryRegion *sysmem)
+                               MemoryRegion *sysmem, MemoryRegion *dram,
+                               MemoryRegion *buffer_ext, uint64_t ext_base,
+                               qemu_irq sdhci_irq)
 {
     static const struct {
         const char *name;
@@ -801,8 +914,8 @@ static void z63_create_storage(Z63StorageState *s, Object *owner,
         uint32_t size;
         Z63SdFileKind kind;
     } files[Z63_SD_FILES] = {
-        { "SDIO",  "z63-sdio",       Z63_SDIO_BASE,  Z63_SDIO_SIZE,
-          Z63_SD_FILE_SDIO },
+        { "SDIO vendor", "z63-sdio-vendor", Z63_SDIO_BASE + 0x100,
+          Z63_SDIO_SIZE - 0x100, Z63_SD_FILE_SDIO },
         { "UHS2L", "z63-uhs2-lower", Z63_UHS2L_BASE, Z63_UHS2L_SIZE,
           Z63_SD_FILE_UHS2L },
         { "SDH40", "z63-uhs2-sdh40", Z63_SDH40_BASE, Z63_SDH40_SIZE,
@@ -810,6 +923,8 @@ static void z63_create_storage(Z63StorageState *s, Object *owner,
     };
 
     z63_storage_reset(s);
+    s->card_present = drive_get(IF_SD, 0, 0) != NULL;
+    z63_sd_host_init(s, owner, dram, buffer_ext, ext_base, sdhci_irq);
 
     for (unsigned i = 0; i < Z63_SD_FILES; i++) {
         Z63SdFile *f = &s->file[i];

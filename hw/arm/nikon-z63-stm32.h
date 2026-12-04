@@ -69,7 +69,7 @@
 #define Z63_STM32_CCM_SIZE      (64 * KiB)
 #define Z63_STM32_BKPSRAM_BASE  0x40024000ULL
 #define Z63_STM32_BKPSRAM_SIZE  (4 * KiB)
-#define Z63_STM32_SYSCLK_HZ     180000000ULL
+#define Z63_STM32_SYSCLK_HZ     50000000ULL
 #define Z63_STM32_NUM_IRQ       128             /* F4: up to 97 vectors past the core's */
 
 #define Z63_STM32_RCC_BASE      0x40023800ULL
@@ -136,6 +136,10 @@ struct Z63Stm32 {
     ARMv7MState armv7m;
     Clock *sysclk, *refclk;
     QEMUTimer *dbg_timer;           /* TEMPORARY PROBE (remove) */
+    MemoryRegion aircr_mr;          /* 4-byte window on SCB->AIRCR */
+    MemoryRegion *scb_mr;           /* the region behind it */
+    hwaddr scb_off;
+    QEMUBH *mcu_reset_bh;           /* SYSRESETREQ -> MCU-only */
     bool dbg_pins;                  /* TEMPORARY PROBE (remove) */
 
     /* Whatever the board wired to a DMA stream: called when one is armed,
@@ -168,6 +172,15 @@ struct Z63Stm32 {
         int64_t driven_ns;              /* drive since the last step */
         uint64_t steps;
         unsigned named;
+        uint8_t curtain_state;          /* 0=COCKED 1=FRONT 2=EXPOSING 3=REAR 4=RESET */
+        uint64_t actuations;
+        int64_t front_curtain_ns;
+        int64_t rear_curtain_ns;
+        int64_t last_exposure_ns;
+        uint32_t last_ccr1;
+        uint32_t last_ccr3;
+        void (*on_actuate)(void *opaque);
+        void *on_actuate_opaque;
     } shutter;
     MemoryRegion syscfg_mr;
     uint32_t syscfg[0x30 / 4];          /* MEMRMP PMC EXTICR1-4 .. CMPCR, +0x24.. */
@@ -254,7 +267,7 @@ static const hwaddr z63_stm32_tim_base[4] = {
     0x40000000, 0x40000400, 0x40000800, 0x40000c00,
 };
 static const int z63_stm32_tim_irq[4] = { 28, 29, 30, 50 };
-#define Z63_STM32_TIM_HZ 90000000
+#define Z63_STM32_TIM_HZ 50000000
 
 /* The other timers, QEMU's general-purpose model for each (the advanced
  * TIM1/TIM8 extras -- RCR, BDTR, complementary outputs -- are not
@@ -271,16 +284,16 @@ static const struct {
     uint64_t hz;
     int cc;
 } z63_stm32_tim_more[10] = {
-    { "tim1",  0x40010000, -1, 180000000, 27 },
-    { "tim8",  0x40010400, -2, 180000000, 46 },
-    { "tim9",  0x40014000, 24, 180000000 },
-    { "tim10", 0x40014400, -1, 180000000 },
-    { "tim11", 0x40014800, 26, 180000000 },
-    { "tim12", 0x40001800, 43, 90000000 },
-    { "tim13", 0x40001c00, -2, 90000000 },
-    { "tim14", 0x40002000, 45, 90000000 },
-    { "tim6",  0x40001000, 54, 90000000 },
-    { "tim7",  0x40001400, 55, 90000000 },
+    { "tim1",  0x40010000, -1, 50000000, 27 },
+    { "tim8",  0x40010400, -2, 50000000, 46 },
+    { "tim9",  0x40014000, 24, 50000000 },
+    { "tim10", 0x40014400, -1, 50000000 },
+    { "tim11", 0x40014800, 26, 50000000 },
+    { "tim12", 0x40001800, 43, 50000000 },
+    { "tim13", 0x40001c00, -2, 50000000 },
+    { "tim14", 0x40002000, 45, 50000000 },
+    { "tim6",  0x40001000, 54, 50000000 },
+    { "tim7",  0x40001400, 55, 50000000 },
 };
 
 /* DMA requests from a peripheral whose data register is at `par`: give it
@@ -2525,6 +2538,258 @@ static uint32_t z63_stm32_reg_read(AddressSpace *as, hwaddr addr)
     return v;
 }
 
+
+/* ---- SCB->AIRCR: SYSRESETREQ resets this MCU, not the machine ----------
+ * QEMU's NVIC turns AIRCR.SYSRESETREQ into qemu_system_reset_request(), i.e. a
+ * machine-wide reset: the four A53s are reset too. On the part the request
+ * resets the MCU alone. The M4 firmware's abnormal-restart path ends with
+ * exactly that write (0x08051a54, SCB->AIRCR = 0x05fa0004), and resetting the
+ * A53s underneath itself is what turns it into F-12/F-13: the A53 then runs
+ * from a half-initialised state and dereferences a device window whose base is
+ * still 0 (0x000010000/0x00001000c/0x000010010/0x000010014), which stops the
+ * run. Verified via card-boot reset diagnostics.
+ *
+ * The window is four bytes wide, forwards everything else untouched, and the
+ * reset itself runs from a bottom half so no CPU state is changed from inside
+ * an MMIO handler. */
+#define Z63_SCB_AIRCR_ADDR     0xe000ed0cULL
+#define Z63_AIRCR_SYSRESETREQ  0x4u
+
+static MemTxResult z63_stm32_aircr_read(void *opaque, hwaddr off,
+                                        uint64_t *data, unsigned size,
+                                        MemTxAttrs attrs)
+{
+    Z63Stm32 *m = opaque;
+
+    return memory_region_dispatch_read(m->scb_mr, m->scb_off + off, data,
+                                       size_memop(size) | MO_LE, attrs);
+}
+
+/* ---- 0063: read-only fault probe (Z63_KEYPROBE=1) ----------------------
+ * Every access below is a read: no core register, no memory word, no NVIC
+ * bit and no timer is written. The probe exists to answer "what fault made
+ * the M4 ask for a reset, and what was the core doing" without guessing.
+ * The record lives in the MCU's own SRAM, which is a separate AddressSpace
+ * from the A53's, so address_space_read() on the CPU's AS is the only way
+ * to see it. */
+#define Z63_KEYPROBE_FAULT_ADDR  0x2003aa6cULL
+#define Z63_KEYPROBE_FAULT_WORDS 18             /* 0x00..0x47 */
+
+static bool z63_keyprobe_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("Z63_KEYPROBE");
+
+        on = (e && *e && strcmp(e, "0") != 0);
+    }
+    return on;
+}
+
+static void z63_keyprobe_core(const char *when, Z63Stm32 *m)
+{
+    CPUARMState *env = &m->armv7m.cpu->env;
+
+    error_report("Z63_KEYPROBE %-11s pc=%08x lr=%08x sp=%08x xpsr=%08x "
+                 "vtor=%08x exc=%d thumb=%d",
+                 when, env->regs[15], env->regs[14], env->regs[13],
+                 xpsr_read(env), env->v7m.vecbase[M_REG_NS],
+                 env->v7m.exception, env->thumb);
+}
+
+static void z63_keyprobe_fault(const char *when, Z63Stm32 *m)
+{
+    AddressSpace *as = cpu_get_address_space(CPU(m->armv7m.cpu), 0);
+    uint32_t w[Z63_KEYPROBE_FAULT_WORDS];
+    unsigned i;
+
+    memset(w, 0, sizeof(w));
+    address_space_read(as, Z63_KEYPROBE_FAULT_ADDR, MEMTXATTRS_UNSPECIFIED,
+                       w, sizeof(w));
+    error_report("Z63_KEYPROBE %-11s record @%08x (read-only)", when,
+                 (unsigned)Z63_KEYPROBE_FAULT_ADDR);
+    for (i = 0; i < Z63_KEYPROBE_FAULT_WORDS; i += 4) {
+        error_report("Z63_KEYPROBE   +%02x: %08x %08x %08x %08x",
+                     i * 4, w[i], w[i + 1], w[i + 2], w[i + 3]);
+    }
+    /* +0x10..+0x2c is the stacked exception frame in the firmware's own
+     * order: r0,r1,r2,r3,r12,lr,pc,xpsr. +0x40/+0x44 are MMFAR/MMARVALID
+     * per the 2026-11-19 reading; the probe prints them, it does not
+     * assume the layout is right. */
+    error_report("Z63_KEYPROBE   frame r0=%08x r1=%08x r2=%08x r3=%08x "
+                 "r12=%08x lr=%08x pc=%08x xpsr=%08x",
+                 w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
+    error_report("Z63_KEYPROBE   +30=%08x +34=%08x +38=%08x +3c=%08x "
+                 "mmfar(+40)=%08x mmarvalid(+44)=%08x",
+                 w[12], w[13], w[14], w[15], w[16], w[17]);
+}
+
+/* ---- 0064: read-only IoExp probe (Z63_IOEXPPROBE=1) --------------------
+ * Question this answers (MCU key recovery diagnostics): after an M4
+ * SYSRESETREQ reboot, why does the IoExp module stop polling the button
+ * expanders?  The three candidate explanations all produce the same "no
+ * expander log lines" observation, so they have to be separated by reading the
+ * module's own control block:
+ *
+ *   H-A  the module's start routine never ran again -> ctrl+0x10 stays 0
+ *   H-B  start ran but the event source was never re-armed -> ctrl+0x10 == 1
+ *        while the poll routine is never entered
+ *   H-C  the poll routine ran but the read never reached the I2C part ->
+ *        the expander log stays 0 while the poll counter moves
+ *
+ * The block lives in the MCU's own SRAM (a different AddressSpace from the
+ * A53's), so address_space_read() on the CPU's AS is the only way to see it.
+ * Every access below is a read.  Nothing is written, no state is cached from
+ * the guest, and the firmware cannot observe the difference.
+ *
+ * Offsets are the ones disassembled in MCU input dispatch disassembly
+ * out/u2_and_dispatcher.md §2.5; the probe prints the raw words as well, so a
+ * wrong assumption about the layout shows up as odd data instead of a wrong
+ * conclusion. */
+#define Z63_IOEXPPROBE_CTRL  0x20019c70ULL
+#define Z63_IOEXPPROBE_EV    0x20019c90ULL
+#define Z63_IOEXPPROBE_SKIP  0x20019c70ULL + 0x1c4
+#define Z63_IOEXPPROBE_PERIOD_NS 2000000000LL   /* 2 s of virtual time */
+#define Z63_IOEXPPROBE_TAG   "Z63_IOEXPPROBE"
+
+static QEMUTimer *z63_ioexpprobe_timer;
+static unsigned z63_ioexpprobe_n;
+
+static bool z63_ioexpprobe_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("Z63_IOEXPPROBE");
+
+        on = (e && *e && strcmp(e, "0") != 0);
+    }
+    return on;
+}
+
+static void z63_ioexpprobe_dump(const char *when, Z63Stm32 *m)
+{
+    AddressSpace *as;
+    uint32_t c[8] = { 0 };          /* +0x00 .. +0x1c */
+    uint32_t skip[2] = { 0 };       /* +0x1c4, +0x1c8 */
+    uint32_t ev[16] = { 0 };        /* 0x20019c90 .. +0x3f */
+    unsigned i;
+
+    if (!z63_ioexpprobe_on()) {
+        return;
+    }
+    as = cpu_get_address_space(CPU(m->armv7m.cpu), 0);
+    address_space_read(as, Z63_IOEXPPROBE_CTRL, MEMTXATTRS_UNSPECIFIED,
+                       c, sizeof(c));
+    address_space_read(as, Z63_IOEXPPROBE_SKIP, MEMTXATTRS_UNSPECIFIED,
+                       skip, sizeof(skip));
+    address_space_read(as, Z63_IOEXPPROBE_EV, MEMTXATTRS_UNSPECIFIED,
+                       ev, sizeof(ev));
+
+    z63_ioexpprobe_n++;
+    error_report("%s %-11s #%u t=%.3f pc=%08x ctrl @%08x (read-only)",
+                 Z63_IOEXPPROBE_TAG, when, z63_ioexpprobe_n,
+                 (double)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
+                 (unsigned)m->armv7m.cpu->env.regs[15],
+                 (unsigned)Z63_IOEXPPROBE_CTRL);
+    /* +0x00 is a byte (current expander index); the rest are words.  +0x0c is
+     * the busy/skip flag, +0x10 the module enable gate (the H-A bit), +0x08
+     * the completion callback and +0x18 the key-report callback. */
+    error_report("%s   +00 idx=%02x  +04=%08x  +08 cb=%08x  +0c busy=%u  "
+                 "+10 EN=%u  +14=%08x  +18 rpt=%08x  +1c=%08x",
+                 Z63_IOEXPPROBE_TAG, (unsigned)(c[0] & 0xff), c[1], c[2],
+                 (unsigned)(c[3] & 0xff), (unsigned)(c[4] & 0xff),
+                 c[5], c[6], c[7]);
+    error_report("%s   skip +1c4=%08x +1c8=%08x   ev+00=%08x +04=%08x "
+                 "+08=%08x +0c=%08x +10=%08x +14=%08x +18=%08x +1c=%08x",
+                 Z63_IOEXPPROBE_TAG, skip[0], skip[1], ev[0], ev[1], ev[2], ev[3],
+                 ev[4], ev[5], ev[6], ev[7]);
+    for (i = 8; i < 16; i += 4) {
+        error_report("%s   ev+%02x=%08x +%02x=%08x +%02x=%08x +%02x=%08x",
+                     Z63_IOEXPPROBE_TAG, i * 4, ev[i], (i + 1) * 4, ev[i + 1],
+                     (i + 2) * 4, ev[i + 2], (i + 3) * 4, ev[i + 3]);
+    }
+}
+
+static void z63_ioexpprobe_tick(void *opaque)
+{
+    Z63Stm32 *m = opaque;
+
+    z63_ioexpprobe_dump("tick", m);
+    if (z63_ioexpprobe_timer) {
+        timer_mod(z63_ioexpprobe_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  Z63_IOEXPPROBE_PERIOD_NS);
+    }
+}
+
+
+static void z63_stm32_mcu_reset_bh(void *opaque)
+{
+    Z63Stm32 *m = opaque;
+
+    if (z63_keyprobe_on()) {
+        z63_keyprobe_core("pre-reset", m);
+        z63_keyprobe_fault("pre-reset", m);
+    }
+    z63_ioexpprobe_dump("pre-reset", m);
+    z63_stm32_reset(m);
+    /* 0063: a real M4 SYSRESETREQ resets the core and its system control
+     * block, not just the peripherals.
+     *
+     * device_cold_reset(DEVICE(&m->armv7m)) -- what stood here -- walks qdev
+     * *bus* children only (hw/core/qdev.c:259 -> hw/core/bus.c:96). The CPU,
+     * the NVIC and the SysTick are QOM children of the container with no bus
+     * under it, and armv7m has no reset handler of its own, so that call was
+     * a no-op for all three: the core kept executing the b . at 0x08051a6a
+     * after every reset request. Reset exactly the three pieces the reset
+     * request clears, core last so nothing clobbers its reset SP/PC.
+     *
+     * Deliberate deviation: the SPI/TIM/USART models are left running. 0062
+     * made this reset MCU-local precisely so the A53 side keeps its state;
+     * zeroing the SPI model would desynchronise it from the A53 end of the
+     * link. Revisit only if the reboot misbehaves. */
+    device_cold_reset(DEVICE(&m->armv7m.nvic));
+    device_cold_reset(DEVICE(&m->armv7m.systick[M_REG_NS]));
+    cpu_reset(CPU(m->armv7m.cpu));
+    if (z63_keyprobe_on()) {
+        z63_keyprobe_core("post-reset", m);
+    }
+    z63_ioexpprobe_dump("post-reset", m);
+}
+
+static MemTxResult z63_stm32_aircr_write(void *opaque, hwaddr off,
+                                         uint64_t value, unsigned size,
+                                         MemTxAttrs attrs)
+{
+    Z63Stm32 *m = opaque;
+
+    if ((value & Z63_AIRCR_SYSRESETREQ) && size == 4 && m->mcu_reset_bh) {
+        error_report("Z63_STM32: SYSRESETREQ at pc=0x%08x -> MCU-local reset "
+                     "(not a machine reset)", z63_stm32_pc());
+        if (z63_keyprobe_on()) {
+            z63_keyprobe_core("aircr-write", m);
+        }
+        z63_ioexpprobe_dump("aircr-write", m);
+        value &= ~(uint64_t)Z63_AIRCR_SYSRESETREQ;
+        memory_region_dispatch_write(m->scb_mr, m->scb_off + off, value,
+                                     size_memop(size) | MO_LE, attrs);
+        qemu_bh_schedule(m->mcu_reset_bh);
+        return MEMTX_OK;
+    }
+    return memory_region_dispatch_write(m->scb_mr, m->scb_off + off, value,
+                                        size_memop(size) | MO_LE, attrs);
+}
+
+static const MemoryRegionOps z63_stm32_aircr_ops = {
+    .read_with_attrs = z63_stm32_aircr_read,
+    .write_with_attrs = z63_stm32_aircr_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void z63_stm32_debug(void *opaque)
 {
     Z63Stm32 *m = opaque;
@@ -2769,6 +3034,7 @@ static void z63_stm32_debug(void *opaque)
  * bounce or the brake. A body would replace both numbers.
  */
 #define Z63_SHUTTER_TICK_NS     (500 * SCALE_US)
+#define Z63_SHUTTER_IDLE_NS     (10 * SCALE_MS)
 #define Z63_SHUTTER_STEP_NS     (10 * SCALE_MS)
 #define Z63_SHUTTER_START       2
 #define Z63_SHUTTER_NAMED       24
@@ -2816,12 +3082,37 @@ static void z63_stm32_shutter_tick(void *opaque)
                          pwm->tim_ccr1, pwm->tim_ccr3);
         }
     }
-    if (dir) {
+    if (dir && (m->tim[1].tim_dier & 0x06)) {
         m->shutter.driven_ns += Z63_SHUTTER_TICK_NS;
         if (m->shutter.driven_ns >= Z63_SHUTTER_STEP_NS) {
             m->shutter.driven_ns = 0;
             m->shutter.pos = (m->shutter.pos + dir) & 3;
             m->shutter.steps++;
+            m->shutter.last_ccr1 = pwm->tim_ccr1;
+            m->shutter.last_ccr3 = pwm->tim_ccr3;
+            {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                if (dir > 0 && m->shutter.pos == 3) {
+                    m->shutter.curtain_state = 1; /* FRONT_TRAVEL */
+                    m->shutter.front_curtain_ns = now;
+                } else if (dir > 0 && m->shutter.pos == 0) {
+                    m->shutter.curtain_state = 2; /* EXPOSING */
+                    m->shutter.actuations++;
+                    if (m->shutter.on_actuate) {
+                        m->shutter.on_actuate(m->shutter.on_actuate_opaque);
+                    }
+                } else if (dir < 0 && m->shutter.pos == 3) {
+                    m->shutter.curtain_state = 3; /* REAR_TRAVEL */
+                    m->shutter.rear_curtain_ns = now;
+                    if (m->shutter.front_curtain_ns > 0 &&
+                        now >= m->shutter.front_curtain_ns) {
+                        m->shutter.last_exposure_ns =
+                            now - m->shutter.front_curtain_ns;
+                    }
+                } else if (m->shutter.pos == 2) {
+                    m->shutter.curtain_state = 0; /* COCKED */
+                }
+            }
             z63_stm32_shutter_pins(m, true);
             if (m->shutter.named < Z63_SHUTTER_NAMED) {
                 m->shutter.named++;
@@ -2832,9 +3123,12 @@ static void z63_stm32_shutter_tick(void *opaque)
                              m->shutter.steps);
             }
         }
+    } else {
+        m->shutter.driven_ns = 0;
     }
     timer_mod(m->shutter.timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + Z63_SHUTTER_TICK_NS);
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (run ? Z63_SHUTTER_TICK_NS : Z63_SHUTTER_IDLE_NS));
 }
 
 static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
@@ -2889,8 +3183,16 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
                     name, Z63_STM32_GPIO_BASE + 0x400 * i, 0x400);
     }
 
+    uint64_t sysclk_hz = Z63_STM32_SYSCLK_HZ;
+    const char *sysclk_env = getenv("Z63_MCU_SYSCLK_HZ");
+    if (sysclk_env && *sysclk_env) {
+        unsigned long long v = strtoull(sysclk_env, NULL, 0);
+        if (v >= 1000000ULL && v <= 400000000ULL) {
+            sysclk_hz = (uint64_t)v;
+        }
+    }
     m->sysclk = clock_new(owner, "z63-mcu-sysclk");
-    clock_set_hz(m->sysclk, Z63_STM32_SYSCLK_HZ);
+    clock_set_hz(m->sysclk, sysclk_hz);
     m->refclk = clock_new(owner, "z63-mcu-refclk");
     clock_set_mul_div(m->refclk, 8, 1);             /* HCLK / 8 */
     clock_set_source(m->refclk, m->sysclk);
@@ -2923,7 +3225,8 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
          * service's first snapshot is a TIM10 match beyond ARR. */
         qdev_prop_set_bit(DEVICE(&m->tim[i]), "ccr-wraps", true);
         qdev_prop_set_uint64(DEVICE(&m->tim[i]), "clock-frequency",
-                             Z63_STM32_TIM_HZ);
+                             sysclk_env && *sysclk_env ? sysclk_hz
+                                                       : Z63_STM32_TIM_HZ);
         sbd = SYS_BUS_DEVICE(&m->tim[i]);
         if (!sysbus_realize(sbd, errp)) {
             return;
@@ -2984,7 +3287,8 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
          * service's first snapshot is a TIM10 match beyond ARR. */
         qdev_prop_set_bit(DEVICE(&m->tim_more[i]), "ccr-wraps", true);
         qdev_prop_set_uint64(DEVICE(&m->tim_more[i]), "clock-frequency",
-                             z63_stm32_tim_more[i].hz);
+                             sysclk_env && *sysclk_env
+                             ? sysclk_hz : z63_stm32_tim_more[i].hz);
         sbd = SYS_BUS_DEVICE(&m->tim_more[i]);
         if (!sysbus_realize(sbd, errp)) {
             return;
@@ -3098,10 +3402,51 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
         m->dbg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_stm32_debug, m);
         z63_stm32_debug(m);
     }
+    if (z63_ioexpprobe_on()) {
+        z63_ioexpprobe_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            z63_ioexpprobe_tick, m);
+        z63_ioexpprobe_dump("boot", m);
+        timer_mod(z63_ioexpprobe_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  Z63_IOEXPPROBE_PERIOD_NS);
+    }
+    /* The SCB lives in the CPU cluster's container, not in the MCU's own
+     * region, so find the real region behind 0xE000ED0C and put a four-byte
+     * window in front of it (see z63_stm32_aircr_write). */
+    {
+        MemoryRegion *parent = m->mem.container;
+        MemoryRegionSection sec;
+
+        if (!parent) {
+            error_report("Z63_STM32: MCU memory has no container; the AIRCR "
+                         "window is not installed");
+        } else {
+            sec = memory_region_find(parent, Z63_SCB_AIRCR_ADDR, 4);
+            if (!sec.mr || sec.size < 4) {
+                error_report("Z63_STM32: no SCB region at 0x%08" HWADDR_PRIx
+                             "; the AIRCR window is not installed",
+                             Z63_SCB_AIRCR_ADDR);
+            } else {
+                m->scb_mr = sec.mr;
+                m->scb_off = sec.offset_within_region;
+                m->mcu_reset_bh = qemu_bh_new(z63_stm32_mcu_reset_bh, m);
+                memory_region_init_io(&m->aircr_mr, owner,
+                                      &z63_stm32_aircr_ops, m,
+                                      "z63-mcu-aircr", 4);
+                memory_region_add_subregion_overlap(parent, Z63_SCB_AIRCR_ADDR,
+                                                    &m->aircr_mr, 10);
+                error_report("Z63_STM32: SYSRESETREQ is MCU-local: 4-byte "
+                             "window at 0x%08" HWADDR_PRIx " over %s",
+                             Z63_SCB_AIRCR_ADDR,
+                             memory_region_name(sec.mr));
+            }
+        }
+    }
     armv7m_load_kernel(m->armv7m.cpu, image, Z63_STM32_FLASH_BASE,
                        Z63_STM32_FLASH_SIZE);
-    error_report("Z63_STM32: STM32F469-class MCU running '%s' (fixed 180 MHz, "
-                 "ready bits follow enables; see nikon-z63-stm32.h)", image);
+    error_report("Z63_STM32: STM32F469-class MCU running '%s' (fixed %llu MHz, "
+                 "ready bits follow enables; see nikon-z63-stm32.h)", image,
+                 (unsigned long long)(sysclk_hz / 1000000ULL));
 }
 
 #endif /* HW_ARM_NIKON_Z63_STM32_H */

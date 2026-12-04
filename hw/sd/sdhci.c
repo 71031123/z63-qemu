@@ -1411,7 +1411,7 @@ static void sdhci_init_readonly_registers(SDHCIState *s, Error **errp)
         error_setg(errp, "Only Spec v2/v3 are supported");
         return;
     }
-    s->version = (SDHC_HCVER_VENDOR << 8) | (s->sd_spec_version - 1);
+    s->version = (s->hcver_vendor << 8) | (s->sd_spec_version - 1);
 
     sdhci_check_capareg(s, errp);
     if (*errp) {

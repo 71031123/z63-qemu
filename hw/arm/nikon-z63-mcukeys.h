@@ -70,12 +70,21 @@ static const Z63McuKey z63_mcu_key_map[] = {
     { "zoom-out",     0x23, 0, 16 },        /* THUMBNAIL */
     { "zoom-in",      0x23, 0, 17 },        /* ZOOM */
     { "delete",       0x23, 0, 18 },
-    /* expander 0x22 (word 0x200141c0 at power-on). These names are the
-     * power-on path's; the run-time table at 0x80578be sends bits 9..13 to
-     * key bytes 63, 36, 35, 9, 45, which have not been followed to the
-     * EXPEED's names yet. */
+    /* expander 0x22 (word 0x200141c0 at power-on). The run-time table at
+     * 0x80578be maps each bit to a key byte; the EXPEED switch name of that
+     * byte was followed through the ID_SW0/1/2 packer (0x41011850) and the
+     * name tables at 0x42b8b27c/0x42b8b77c/0x42b8bc7c and measured on the
+     * model (press each bit, read the ID_SW bitmap at 0xa0406e590):
+     *   bit2 -> ID_SW0_ILLUMINATE        bit9  -> ID_SW1_FUNCTION_VPOS
+     *   bit3 -> ID_SW1_MOVIE (record)    bit10 -> ID_SW2_FN2
+     *   bit11 -> ID_SW0_FUNCTION          bit12 -> ID_SW0_EXP_CORRECT
+     *   bit13 -> key byte 45 (ID_SW2_SS_UP by the packer; not named here).
+     * `rec` and `movie-rec` are accepted names for the record button (bit3,
+     * ID_SW1_MOVIE), resolved to `movie` in z63_mcukey_find. Pressing it only
+     * sets ID_SW1_MOVIE; it does NOT reach StartMovie (0x40387d90) -- that
+     * dispatch is downstream (object table 0x45222270) and not key-driven. */
     { "illuminate",   0x22, 0, 2 },
-    { "movie",        0x22, 0, 3 },         /* movie-record button */
+    { "movie",        0x22, 0, 3 },         /* record button -> ID_SW1_MOVIE */
     { "fn-v",         0x22, 0, 9 },         /* FUNCTION_VPOS */
     { "fn2",          0x22, 0, 10 },
     { "fn",           0x22, 0, 11 },
@@ -103,6 +112,24 @@ static const Z63McuKey *z63_mcukey_find(const char *name)
     for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
         if (!strcmp(z63_mcu_key_map[i].name, name)) {
             return &z63_mcu_key_map[i];
+        }
+    }
+    /* `rec` / `movie-rec` name the record button (0x22 bit3, ID_SW1_MOVIE).
+     * Resolve them to the existing `movie` entry rather than adding duplicate
+     * table rows: two rows for one bit would drive it press-then-release in
+     * z63_mcukeys_set and leave the switch unpressed. */
+    if (!strcmp(name, "fn1")) {
+        for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+            if (!strcmp(z63_mcu_key_map[i].name, "fn")) {
+                return &z63_mcu_key_map[i];
+            }
+        }
+    }
+    if (!strcmp(name, "rec") || !strcmp(name, "movie-rec")) {
+        for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+            if (!strcmp(z63_mcu_key_map[i].name, "movie")) {
+                return &z63_mcu_key_map[i];
+            }
         }
     }
     return NULL;

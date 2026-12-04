@@ -43,6 +43,7 @@
 #include "hw/intc/arm_gicv3.h"
 #include "hw/qdev-properties.h"
 #include "hw/irq.h"
+#include "exec/cpu-common.h"
 #include "qobject/qlist.h"
 #include "chardev/char-fe.h"
 #include "system/system.h"
@@ -573,6 +574,7 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 #include "hw/arm/nikon-z63-spi.h"
 #include "hw/arm/nikon-z63-regwindow.h"
 #include "hw/arm/nikon-z63-z9lab.h"
+#include "hw/arm/nikon-z63-ipu.h"
 #include "hw/arm/nikon-z63-stm32.h"
 #include "hw/arm/nikon-z63-storage.h"
 #include "hw/arm/nikon-z63-display.h"
@@ -596,7 +598,43 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 #include "hw/arm/nikon-z63-noc.h"
 #include "hw/arm/nikon-z63-xdmac.h"
 #include "hw/arm/nikon-z63-nand.h"
+#include "qemu/module.h"
 #include "hw/arm/nikon-z63-gfx.h"
+#include "hw/arm/nikon-z63-mov-menu.h"
+#include "hw/arm/nikon-z63-wifi-step1.h"
+
+/* ------------------------------------------------------------------ *
+ * S6 wire-up: Wi-Fi step-1 contract model (hw/arm/nikon-z63-wifi-step1.h)
+ * exposed as a real QOM child object of the machine ("/machine/wifi-step1",
+ * type nikon-z63-wifi-step1) -- NOT a guest MMIO device. The header is
+ * transport-neutral; this object backs it with a synthetic loopback profile
+ * and host-side command/status ports. device_model=synthetic: this is NOT a
+ * CYW43455/chip-identity or ABI claim.
+ * ------------------------------------------------------------------ */
+
+/* Synthetic register/transfer fixture backing the contract model. */
+typedef struct Z63WifiFixture {
+    uint8_t  reg;    /* byte register behind CMD52 function 0, addr 8 */
+    unsigned calls;  /* CMD53 transfer counter */
+    bool     valid;  /* firmware_validate() verdict for the staging test */
+} Z63WifiFixture;
+
+#define TYPE_NIKON_Z63_WIFI_STEP1 "nikon-z63-wifi-step1"
+OBJECT_DECLARE_SIMPLE_TYPE(NikonZ63WifiStep1State, NIKON_Z63_WIFI_STEP1)
+
+struct NikonZ63WifiStep1State {
+    Object parent_obj;
+    Z63WifiStep1 wifi;            /* the header's contract model */
+    Z63WifiFixture fx;            /* synthetic profile backing */
+    char *cmd;                    /* last wifi-step1-cmd value */
+    uint8_t fw[256];              /* bounded firmware staging buffer */
+    unsigned selftest_pass;       /* last contract self-check pass count */
+    unsigned selftest_fail;       /* last contract self-check fail count */
+    bool last_ok;                 /* last wifi-step1-cmd accepted */
+    int last_result;              /* last Z63WifiResult */
+    uint32_t last_response;       /* last SDIO command response */
+    uint64_t cmd_count;           /* total wifi-step1-cmd invocations */
+};
 #include "hw/arm/nikon-z63-exs1784.h"
 #include "hw/arm/nikon-z63-blk15d8.h"
 #include "hw/arm/nikon-z63-dsp1c80.h"
@@ -604,18 +642,25 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
 #include "hw/arm/nikon-z63-dsp1b80.h"
 #include "hw/arm/nikon-z63-spibus.h"
 static uint64_t z63_current_pc(void);
+static unsigned z63_current_cpu_index(void);
 #include "hw/arm/nikon-z63-extint.h"
 #include "hw/arm/nikon-z63-hdmac.h"
 #include "hw/arm/nikon-z63-i2c.h"
 #include "hw/arm/nikon-z63-imu.h"
 #include "hw/arm/nikon-z63-touch.h"
+#include "hw/arm/nikon-z63-evf.h"
+#include "hw/arm/nikon-z63-hotshoe.h"
 #include "hw/arm/nikon-z63-sio.h"
+#include "hw/arm/nikon-z63-ibis.h"
 #include "hw/arm/nikon-z63-audio.h"
+#include "hw/arm/nikon-z63-per-audio.h"
 #include "hw/arm/nikon-z63-mcu.h"
 #include "hw/arm/nikon-z63-stm32.h"    /* the MCU itself, as the board's peer */
 #include "hw/arm/nikon-z63-mcukeys.h"   /* its buttons */
 #include "hw/arm/nikon-z63-lens.h"      /* a synthetic lens on the mount */
 #include "hw/arm/nikon-z63-wlsd.h"
+#include "hw/arm/nikon-z63-ipcu.h"
+#include "hw/arm/nikon-z63-linet.h"
 #include "hw/arm/nikon-z63-stream154c.h"
 #include "hw/arm/nikon-z63-dev199.h"
 #include "hw/arm/nikon-z63-tenc.h"
@@ -654,6 +699,49 @@ typedef struct Z63McuWire {
 
 #define Z63_MCU_WIRES_MAX 16
 
+/* S5_C2_pwr_wake: the board's power domain (see z63_power_hold_dropped).
+ * The EXPEED's standby drives its power-hold line (GPIO port 3 bit 11) low;
+ * the body MCU keeps only the DRAM rail up and cuts the rest, and on a key
+ * restores them and raises the resume flag (PD10 -> EXPEED port 3 bit 6)
+ * before releasing the EXPEED reset (PC4). This struct holds the modelled
+ * rails and the two flag levels so the stand/wake sequence is observable
+ * state. A standby is the guest's own power-down (WFI, DRAM retained); a
+ * wake is a power-on reset of the EXPEED with DRAM retained -- never a VM
+ * pause, and never -action shutdown=pause. */
+#define Z63_RAIL_DRAM   (1u << 0)   /* PE11: kept up for standby */
+#define Z63_RAIL_CORE   (1u << 1)   /* EXPEED core/array rail */
+#define Z63_RAIL_SENSOR (1u << 2)   /* image sensor rail */
+#define Z63_RAIL_IO     (1u << 3)   /* I/O rail */
+#define Z63_RAIL_ALL    (Z63_RAIL_DRAM | Z63_RAIL_CORE | Z63_RAIL_SENSOR | \
+                         Z63_RAIL_IO)
+
+#define Z63_PWR_PG12_PORT 6         /* PG12 <- EXPEED port 3 bit 11 (power-hold) */
+#define Z63_PWR_PG12_PIN  12
+#define Z63_PWR_PD10_PORT 3         /* PD10 -> EXPEED port 3 bit 6 (resume) */
+#define Z63_PWR_PD10_PIN  10
+#define Z63_PWR_PE11_PORT 4         /* PE11 -> DRAM rail enable */
+#define Z63_PWR_PE11_PIN  11
+#define Z63_PWR_PC4_PORT  2         /* PC4  -> EXPEED reset */
+#define Z63_PWR_PC4_PIN   4
+
+typedef struct Z63Pwr {
+    uint32_t rails;             /* Z63_RAIL_* currently powered */
+    bool     resume;            /* the resume flag level on PD10 -> port3 bit6 */
+    bool     standby;           /* EXPEED held powered-down; DRAM retained */
+    unsigned cycles;            /* completed standby->wake cycles */
+    bool     standby_pending;   /* a power-down deferred until the boot settles */
+    bool     boot_settled;      /* the post-wake resume boot has settled */
+    QEMUTimer *settle_timer;    /* EXPEED resume-boot settle debounce */
+} Z63Pwr;
+
+/* S6_C2_hot_resume: how long after a wake the model treats the EXPEED's resume
+ * boot as still in flight. The body MCU's power manager does not cut the
+ * EXPEED rails during start-up; honouring a power-down inside this window is
+ * exactly what power-cycled the core mid-boot and left PKGB1 (CPU1) reading an
+ * un-rebuilt device-registry entry 0xA2DC41A8[0]. Deferring it removes the
+ * data abort; the device registry itself stays valid in DRAM throughout. */
+#define Z63_PWR_SETTLE_MS 8000
+
 
 typedef struct NikonZ63State {
     MachineState parent;
@@ -690,6 +778,12 @@ typedef struct NikonZ63State {
     bool li_ready;
     uint64_t li_kernel_addr;
     uint64_t li_dtb_addr;
+    uint8_t *li_kernel_buf;
+    size_t li_kernel_len;
+    uint8_t *li_initrd_buf;
+    size_t li_initrd_len;
+    uint8_t *li_dtb_buf;
+    size_t li_dtb_len;
     /* Set by -machine cpu3-entry=0xADDR to hand CPU3 to the LI payload at
      * reset instead of leaving it for the RTOS's release controller. See
      * the comment in z63_init. */
@@ -700,6 +794,19 @@ typedef struct NikonZ63State {
     qemu_irq dma_irq[Z63_DMA_CHANNELS];
     bool dma_irq_unwired_reported;
     qemu_irq seq_irq;       /* SPI 192 PMU: clock-sequencer completion */
+
+    /* S9_STAB2: eg ADC block 0x0e002000..0x0e002047 (board-passive
+     * before this model; see z63_adc_read/write). */
+    MemoryRegion adc_region;
+    uint32_t adc_control, adc_timing, adc_config, adc_status;
+    uint32_t adc_samples[4];
+    uint32_t adc_input[4];      /* synthetic 10-bit temp/ADC inputs */
+    bool adc_input_set;
+    uint32_t battery_level;     /* 0..100% synthetic battery level */
+    bool usb_pd;                /* USB-PD power delivery active */
+    char *sensor_image;         /* real image / sequence spec */
+    uint32_t adc_threshold[2];
+    qemu_irq adc_irq;
     uint32_t dma_regs[Z63_DMA_CHANNELS][0x48 / 4];
 
     MemoryRegion int_latch;
@@ -746,14 +853,24 @@ typedef struct NikonZ63State {
 
     Z63Sio sio;                /* serial-bus controllers, nikon-z63-sio.h */
     Z63Audio audio;            /* codec on serial instance 10, -audio.h */
+    Z63PerAudio per_audio;     /* peripheral-audio LE32->LPCM seam, -per-audio.h */
+    char *per_audio_cmd;       /* last per-audio-cmd value */
+    char *audio_in_wav;        /* host WAV or sine:<hz> for HDMAC audio RX */
+    char *audio_out_wav;       /* host WAV path for HDMAC audio TX export */
     Z63ExtInt extint;          /* EXT_INT edge detector, nikon-z63-extint.h */
     Z63Mcu mcu;                /* synthetic MCU peer, nikon-z63-mcu.h */
     Z63RegWindow wlsd_vendor;  /* Linux's SDIO host, nikon-z63-wlsd.h */
+    Z63Ipcu ipcu;              /* HW IPCU 0x0c851000, nikon-z63-ipcu.h */
+    Z63LiNet linet;            /* opt-in li2010 virtual NIC, nikon-z63-linet.h */
+    bool li_net;
+    char *li_hostfwd;
     Z63RegWindow top_sel;      /* TOP +0x500 */
     Z63RegWindow stream154c;   /* nikon-z63-stream154c.h */
     Z63RegWindow dev199;       /* nikon-z63-dev199.h */
-    Z63RegWindow tenc, tenc2;  /* nikon-z63-tenc.h */
-    Z63RegWindow tdec, tdec2;  /* nikon-z63-tdec.h */
+    Z63MovTenc mov_tenc;       /* Z63-MOV-TENC draft */
+    Z63MovTdec mov_tdec;       /* Z63-MOV-TDEC draft */
+    bool mov_tenc_completion_model; /* MOV-TENC: declare a completion for a start */
+    bool mov_tdec_completion_model; /* MOV-TDEC: declare a completion for a start */
     Z63RegWindow yuvcomp, codecdec; /* nikon-z63-yuvcomp.h */
     Z63RegWindow ispfam[17];   /* nikon-z63-ispfam.h */
 
@@ -764,6 +881,8 @@ typedef struct NikonZ63State {
     Z63Noc noc;                /* the NoC windows inside vpipe[] */
     Z63RegWindow exs1784;
     Z63RegWindow blk15d8;
+    Z63Ipu ipu;
+    char *ipu_ai_spec;
     Z63RegWindow dsp1c80[ARRAY_SIZE(z63_dsp1c80)];
     Z63RegWindow dsp1b80;
     Z63RegWindow blkfam;
@@ -774,6 +893,7 @@ typedef struct NikonZ63State {
     Z63RegWindow dev1cc[ARRAY_SIZE(z63_dev1cc)];
     Z63RegWindow dev184;         /* nikon-z63-dev184.h */
     Z63RegWindow rszhist;        /* 0x15c00000, see its creation */
+    MemoryRegion rszhist1;       /* 0x15c10000, 64 KiB SRAM bank (LVREG3 memcpy) */
     Z63XdmacCtrl xdmac[Z63_XDMAC_CTRLS];
 
     Z63Win emio[3];
@@ -781,7 +901,15 @@ typedef struct NikonZ63State {
     Z63I2c i2c;                /* 0x0e005000, over EMIO-E0's last page */
     Z63Imu imu;                /* the posture sensor on I2C bank 3 */
     Z63Touch touch;            /* the touch panel on I2C bank 0 */
-    bool i2c_to_touch[Z63_I2C_BANKS]; /* the bank's addressed device */
+    Z63EvfEye evf;             /* RPR-0521RS eye sensor on I2C bank 3 addr 0x38 */
+    uint8_t i2c_target[Z63_I2C_BANKS]; /* 0=imu, 1=touch, 2=evf */
+    bool evf_eye;              /* QMP evf-eye=true|false */
+    char *evf_dump;            /* dedicated EVF PPM dump path */
+    Z63Ibis ibis;              /* 5-axis BVRPRO on SIO 7 */
+    bool ibis_enable;          /* -machine ibis=on|off */
+    char *ibis_cmd;
+    Z63Hotshoe hotshoe;        /* top hotshoe i-TTL flash */
+    char *hotshoe_cmd;
     uint32_t emio_e0_words[Z63_EMIO_E0_SIZE / 4];
     uint32_t emio_e1_words[Z63_EMIO_E1_SIZE / 4];
     uint32_t emio_e2_words[Z63_EMIO_E2_SIZE / 4];
@@ -812,6 +940,10 @@ typedef struct NikonZ63State {
     uint8_t *snor_data;
     Z63Nor nor;                  /* NOR controller, nikon-z63-nor.h */
     char *snor_user_file;        /* display complex, 0x1548C000 */
+    char *snor_user_save;        /* -machine snor-user-save= */
+    int snor_save_fd;            /* the file above, -1 when unused */
+    uint64_t snor_save_ranges;   /* completed write-backs */
+    Notifier snor_save;          /* fsync + report at exit */
     char *loader_file;           /* 0x40000000-0x40160000, the loader */
     char *nand_file;             /* the NAND chip; erased without it */
     bool image_in_dram;          /* place the image where the loader would */
@@ -826,6 +958,11 @@ typedef struct NikonZ63State {
     unsigned n_wires;
     bool wires_parsed;
     struct Z63McuSpiLink *mcu_spi_link;   /* the bridges, when mcu-spi-peer= */
+    uint32_t mcu_f1r3_keepalive_s;  /* mcu-f1r3-keepalive=, 0 = off */
+    QEMUTimer *mcu_f1r3_timer;      /* the deadline for the synthetic 0x0A */
+    uint64_t mcu_f1r3_due_ns;       /* when a keepalive frame is next due */
+    uint64_t mcu_f1r3_frames;       /* frames fed so far */
+    uint64_t mcu_f1r3_skip;         /* attempts refused since the last feed */
     Z63Stm32 real_mcu;           /* the MCU itself, when mcu_image is set */
     bool real_mcu_built;
     bool storage_caps_stub;      /* SD capability words, declared values */
@@ -833,6 +970,7 @@ typedef struct NikonZ63State {
     char *scanout_dump;          /* host-side PPM of the scanout */
     char *scanout_live;          /* host-side live frame file, ditto */
     char *toplcd_live;           /* the top LCD's, nikon-z63-toplcd.h */
+    uint64_t toplcd_ready_ns;    /* DECLARED panel-ready delay */
     Z63TopLcd toplcd;            /* on the real MCU's SPI2 */
     char *sio_sink;              /* write-only serial sinks, nikon-z63-sio.h */
     bool audio_codec;            /* nikon-z63-audio.h */
@@ -845,19 +983,35 @@ typedef struct NikonZ63State {
     char *touch_points;          /* fingers on the panel, nikon-z63-touch.h */
     char *mcu_rtc;               /* the MCU's calendar at power-on */
     char *power_off;             /* power-hold dropped: shutdown|continue */
+    bool pwr_wake;               /* -machine pwr-wake=on: model power domain */
+    bool pwr_debounce;           /* honour MCU power-down debounce during boot */
+    bool pwr_resume_force;       /* force the port3:6 resume flag (default on) */
+    Z63Pwr pwr;                  /* the rail/resume state, see Z63Pwr */
     QEMUTimer *li_wait_timer;
+    bool hdmi_experimental_irq; /* DECLARED SPI71 / HPD STAT0 bit0 */
     Z63Hdmi hdmi;              /* HDMI transmitter, 0x15496000 */
     Z63Usb usb;                /* DWC3 USB device, 0x17880000 */
     Z63UsbHost *usbhost;       /* the host on its port, nikon-z63-usbhost.h */
     char *usbip;               /* -machine usbip=, the host's USB/IP server */
     bool usb_cable, usb_cable_set; /* -machine usb-cable=, the VBUS pin */
     bool lens_on;                /* -machine lens=, nikon-z63-lens.h */
+    bool lens_mount_present;     /* synthetic mount-present= without MCU */
     char *lens_replies;          /* -machine lens-replies= */
+    char *lens_profile;          /* -machine lens-profile= */
+    bool sensor_focus_link;      /* -machine sensor-focus-link= */
     Z63Lens lens;
+
+    struct Z63MovMenu mov_menu;   /* ProRes/MOV menu service, nikon-z63-mov-menu.h */
+    char *mov_menu_cmd;           /* last mov-menu-cmd value */
+    NikonZ63WifiStep1State wifi_step1; /* /machine/wifi-step1 QOM node */
 
     uint8_t soc_revision; /* virtual; exposed as a machine property */
     uint8_t soc_chip_id;  /* virtual; exposed as a machine property */
 } NikonZ63State;
+
+static void z63_pwr_enter_standby(NikonZ63State *s, const char *why);
+static void z63_pwr_wake(NikonZ63State *s);
+static void z63_pwr_settle_done(void *opaque);
 
 /* ------------------------------------------------------------------ */
 /* Boot ROM preparation.                                              */
@@ -970,7 +1124,7 @@ static bool z63_dma_reg(unsigned offset, unsigned size, unsigned *channel,
 static void z63_dma_start(NikonZ63State *s, unsigned channel, unsigned bank)
 {
     uint32_t *r = s->dma_regs[channel];
-    bool fill = r[0x14 / 4] == 0x21;
+    bool fill = (r[0x14 / 4] & 1) != 0;
     uint32_t row_bytes = r[0x24 / 4] ? r[0x24 / 4] : 0x8000;
     uint32_t rows = r[0x28 / 4] ? r[0x28 / 4] : 0x4000;
     uint32_t src_pitch = r[0x1c / 4];
@@ -981,7 +1135,7 @@ static void z63_dma_start(NikonZ63State *s, unsigned channel, unsigned bank)
     uint64_t span;
     int row;
 
-    if ((!fill && r[0x14 / 4] != 0x20) ||
+    if ((r[0x14 / 4] & ~0x31u) != 0 ||
         (fill && r[0x18 / 4] > 0xff) ||
         (!fill && r[0x18 / 4] != 0) ||
         !dst_pitch || dst_pitch < row_bytes ||
@@ -993,6 +1147,15 @@ static void z63_dma_start(NikonZ63State *s, unsigned channel, unsigned bank)
 
     span = (uint64_t)(rows - 1) * dst_pitch + row_bytes;
     {
+        g_autofree uint8_t *main_source = NULL;
+        uint64_t src_span = (uint64_t)(rows - 1) * src_pitch + row_bytes;
+        if (!fill && z63_z9lab && src_span <= 64 * MiB) {
+            int mr = z63_z9lab_video_main_dma_snapshot(z63_z9lab, src, src_span, &main_source);
+            if (mr < 0) {
+                z63_dma_fail(bank, 0x30, "video-main snapshot rejected", src);
+                return;
+            }
+        }
         g_autofree uint8_t *buf = g_malloc(row_bytes);
 
         for (row = 0; row < rows; row++) {
@@ -1001,6 +1164,8 @@ static void z63_dma_start(NikonZ63State *s, unsigned channel, unsigned bank)
 
             if (fill) {
                 memset(buf, pattern, row_bytes);
+            } else if (main_source) {
+                memcpy(buf, main_source + (uint64_t)row * src_pitch, row_bytes);
             } else {
                 cpu_physical_memory_read(src_row, buf, row_bytes);
             }
@@ -1114,7 +1279,7 @@ static void z63_dma_write(void *opaque, hwaddr offset, uint64_t value,
         allowed = false; /* meaning unresolved: never guess */
         break;
     case 0x14:
-        allowed &= value == 0x20 || value == 0x21;
+        allowed &= (value & ~0x31ULL) == 0;
         break;
     case 0x18:
         allowed &= value <= 0xff;
@@ -1713,6 +1878,13 @@ static uint64_t z63_current_pc(void)
     return cs ? ARM_CPU(cs)->env.pc : 0;
 }
 
+/* Which vCPU is executing. Used where a pc alone is ambiguous: the SIO
+ * report is reached from the RTOS and from Linux's linear map alike. */
+static unsigned z63_current_cpu_index(void)
+{
+    return current_cpu ? current_cpu->cpu_index : ~0u;
+}
+
 static void z63_uart_write(void *opaque, hwaddr addr, uint64_t value,
                            unsigned size)
 {
@@ -2119,6 +2291,14 @@ static void z63_release_contacts(NikonZ63State *s)
 #define Z63_USB_VBUS_WORD       0x038   /* port 14 */
 #define Z63_USB_VBUS_BIT        10
 
+static void z63_on_shutter_actuate(void *opaque)
+{
+    NikonZ63State *s = opaque;
+    if (s->hotshoe.attached && s->hotshoe.ready_pin) {
+        z63_hotshoe_fire(&s->hotshoe);
+    }
+}
+
 static uint16_t z63_gpio_board_inputs(NikonZ63State *s, hwaddr addr,
                                       uint16_t value)
 {
@@ -2128,6 +2308,9 @@ static uint16_t z63_gpio_board_inputs(NikonZ63State *s, hwaddr addr,
     }
     if (addr == Z63_LENS_RDY_WORD) {
         value = z63_lens_rdy_word(&s->lens, value);     /* pin 41 */
+    }
+    if (addr == Z63_EYE_GPIO_WORD) {
+        value = z63_evf_gpio_word(&s->evf, value);      /* pin 0x2c (P3.13) */
     }
     return value;
 }
@@ -2160,15 +2343,17 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
      * 4 * p in the first bank. With the real MCU the same wires come from
      * mcu-wires=, which overlays only the bits that are wired. */
     if (s->mcu_peer && (addr == 0x00c || addr == 0x010)) {
-        return z63_mcu_gpio(&s->mcu, addr / 4,
-                            s->gpio_config[0][addr / 4]);
+        return z63_gpio_board_inputs(s, addr,
+            z63_mcu_gpio(&s->mcu, addr / 4, s->gpio_config[0][addr / 4]));
     }
     if (!s->wires_parsed) {
         z63_wires_parse(s);
     }
-    if (s->real_mcu_built && addr < 0x100 && !(addr % 4)) {
-        return z63_gpio_board_inputs(s, addr,
-            z63_wires_mcu_levels(s, addr / 4, s->gpio_config[0][addr / 4]));
+    if (addr < 0x100 && !(addr % 4)) {
+        uint16_t v = s->real_mcu_built
+            ? z63_wires_mcu_levels(s, addr / 4, s->gpio_config[0][addr / 4])
+            : s->gpio_config[0][addr / 4];
+        return z63_gpio_board_inputs(s, addr, v);
     }
 
     /*
@@ -2218,8 +2403,64 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
 #define Z63_POWER_HOLD_WORD     0x00c   /* port 3 */
 #define Z63_POWER_HOLD_BIT      (1u << 11)
 
+
+/*
+ * S8_STAB1: forensic heap snapshot at the F-18 emergency power-off.
+ *
+ * The eg capture service trips its binned-heap allocator's consistency assert
+ * (hlt #0x10 at 0x4016acfc, task CAPSVC); the fault handler then drives the
+ * emergency power-off (this drop, pc=0x40c15bf4). By now the allocator
+ * metadata is already corrupt, so dump the global heap control block that
+ * FUN_40177970 allocates from (the state at 0xa04ed6758), so a bad bin/link can
+ * be identified offline. Read-only: nothing is written to guest memory.
+ */
+static void z63_f18_dump(void)
+{
+    static const uint64_t heap_sym = 0xa04ed6758ULL;
+    CPUState *cs = current_cpu;
+    uint8_t buf[0x100];
+    uint64_t cb = 0;
+    char row[80];
+    int i, j;
+
+    if (!cs) {
+        return;
+    }
+    error_report("Z63_F18: emergency power-off cpu#%u pc=0x%" PRIx64,
+                 cs->cpu_index, ARM_CPU(cs)->env.pc);
+    for (j = 0; j < 2; j++) {
+        uint64_t at = (j == 0) ? heap_sym : cb;
+        if (j == 1 && (cb < 0xa00000000ULL || cb >= 0xa07800000ULL)) {
+            break;
+        }
+        cpu_physical_memory_read(at, buf, sizeof(buf));
+        if (j == 0) {
+            memcpy(&cb, buf, sizeof(cb));
+            error_report("Z63_F18: heap control ptr [0x%09" PRIx64
+                         "] = 0x%09" PRIx64, heap_sym, cb);
+        }
+        for (i = 0; i < (int)sizeof(buf); i += 16) {
+            snprintf(row, sizeof(row),
+                     "%02x %02x %02x %02x %02x %02x %02x %02x "
+                     "%02x %02x %02x %02x %02x %02x %02x %02x",
+                     buf[i], buf[i+1], buf[i+2], buf[i+3],
+                     buf[i+4], buf[i+5], buf[i+6], buf[i+7],
+                     buf[i+8], buf[i+9], buf[i+10], buf[i+11],
+                     buf[i+12], buf[i+13], buf[i+14], buf[i+15]);
+            error_report("Z63_F18 heap[0x%09" PRIx64 " +0x%02x]: %s", at, i, row);
+        }
+    }
+}
+
 static void z63_power_hold_dropped(NikonZ63State *s)
 {
+    if (s->pwr_wake) {
+        /* Standby/wake model (S5_C2_pwr_wake): the EXPEED asked to be
+         * powered down. Keep the DRAM rail, cut the rest, no VM pause
+         * and no guest shutdown -- see z63_pwr_enter_standby. */
+        z63_pwr_enter_standby(s, "EXPEED dropped power-hold (port3 bit11 low)");
+        return;
+    }
     bool shutdown = !s->power_off || !strcmp(s->power_off, "shutdown");
 
     error_report("Z63_POWER: the EXPEED dropped its power-hold line (GPIO "
@@ -2227,6 +2468,9 @@ static void z63_power_hold_dropped(NikonZ63State *s)
                  shutdown ? "the camera switched itself off; shutting down "
                             "(power-off=shutdown)"
                           : "power-off=continue, the EXPEED idles");
+    if (z63_current_pc() == 0x40c15bf4 && current_cpu) {
+        z63_f18_dump();
+    }
     if (shutdown) {
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
     }
@@ -2240,11 +2484,15 @@ static bool z63_bus_start(void *opaque, unsigned bank, uint16_t address,
 {
     NikonZ63State *s = opaque;
 
-    s->i2c_to_touch[bank] = bank == Z63_TOUCH_BANK &&
-                            address == Z63_TOUCH_ADDRESS;
-    if (s->i2c_to_touch[bank]) {
+    if (bank == Z63_TOUCH_BANK && address == Z63_TOUCH_ADDRESS) {
+        s->i2c_target[bank] = 1;
         return z63_touch_start(&s->touch, receive);
     }
+    if (bank == Z63_EYE_I2C_BANK && address == Z63_EYE_I2C_ADDR) {
+        s->i2c_target[bank] = 2;
+        return z63_evf_i2c_start(&s->evf, receive);
+    }
+    s->i2c_target[bank] = 0;
     return z63_imu_start(&s->imu, bank, address, receive, repeated);
 }
 
@@ -2252,24 +2500,36 @@ static bool z63_bus_write(void *opaque, unsigned bank, uint8_t byte)
 {
     NikonZ63State *s = opaque;
 
-    return s->i2c_to_touch[bank] ? z63_touch_write(&s->touch, byte)
-                                 : z63_imu_write(&s->imu, bank, byte);
+    if (s->i2c_target[bank] == 1) {
+        return z63_touch_write(&s->touch, byte);
+    }
+    if (s->i2c_target[bank] == 2) {
+        return z63_evf_i2c_write(&s->evf, byte);
+    }
+    return z63_imu_write(&s->imu, bank, byte);
 }
 
 static bool z63_bus_read(void *opaque, unsigned bank, uint8_t *byte)
 {
     NikonZ63State *s = opaque;
 
-    return s->i2c_to_touch[bank] ? z63_touch_read(&s->touch, byte)
-                                 : z63_imu_read(&s->imu, bank, byte);
+    if (s->i2c_target[bank] == 1) {
+        return z63_touch_read(&s->touch, byte);
+    }
+    if (s->i2c_target[bank] == 2) {
+        return z63_evf_i2c_read(&s->evf, byte);
+    }
+    return z63_imu_read(&s->imu, bank, byte);
 }
 
 static void z63_bus_stop(void *opaque, unsigned bank)
 {
     NikonZ63State *s = opaque;
 
-    if (s->i2c_to_touch[bank]) {
+    if (s->i2c_target[bank] == 1) {
         s->touch.selected = false;
+    } else if (s->i2c_target[bank] == 2) {
+        z63_evf_i2c_stop(&s->evf);
     } else {
         z63_imu_stop(&s->imu, bank);
     }
@@ -2764,6 +3024,120 @@ static void z63_snor_user_write(void *opaque, hwaddr addr, uint64_t value,
                    Z63_SNOR_USER_BASE + addr, size, value);
 }
 
+/* ------------------------------------------------------------------ */
+/* SNOR_USER write-back (-machine snor-user-save=)                     */
+/*                                                                     */
+/* The region is RAM to the firmware: snor-user= loads a body, the      */
+/* controller's erase and page-program paths mutate it in place, and    */
+/* nothing ever leaves the process. That runs the menus but cannot      */
+/* answer "does a setting survive a power cycle", because a second boot */
+/* is handed the same file again.                                      */
+/*                                                                     */
+/* With snor-user-save= the board keeps a file in step with the image   */
+/* instead: it writes the file out in full once, from whatever the run  */
+/* started with, and every completed erase or page program then writes  */
+/* back exactly the bytes it changed -- pwrite, the way nikon-z63-nand  */
+/* writes its chip back. Unset, nothing is opened and nothing is        */
+/* written; the model behaves exactly as before.                        */
+/* ------------------------------------------------------------------ */
+
+static bool z63_snor_user_pwrite(int fd, const uint8_t *buf, uint32_t length,
+                                 off_t off)
+{
+    uint32_t done = 0;
+
+    while (done < length) {
+        ssize_t n = pwrite(fd, buf + done, length - done, off + done);
+
+        if (n <= 0) {
+            return false;
+        }
+        done += n;
+    }
+    return true;
+}
+
+static void z63_snor_user_save_range(void *opaque, uint32_t offset,
+                                     uint32_t length)
+{
+    NikonZ63State *s = opaque;
+
+    if (!s->snor_data || offset + (uint64_t)length > Z63_SNOR_USER_SIZE) {
+        return;
+    }
+    if (!z63_snor_user_pwrite(s->snor_save_fd, s->snor_data + offset, length,
+                              offset)) {
+        error_report("Z63_SNOR_SAVE: write-back of +0x%x (%u bytes) failed: %s",
+                     offset, length, strerror(errno));
+        return;
+    }
+    s->snor_save_ranges++;
+}
+
+/* Flush and say what happened; a run that wrote nothing says that too. */
+static void z63_snor_user_save_exit(Notifier *notifier, void *unused)
+{
+    NikonZ63State *s = container_of(notifier, NikonZ63State, snor_save);
+
+    if (s->snor_save_fd < 0) {
+        return;
+    }
+    if (fsync(s->snor_save_fd) < 0) {
+        error_report("Z63_SNOR_SAVE: fsync of '%s' failed: %s",
+                     s->snor_user_save, strerror(errno));
+    }
+    close(s->snor_save_fd);
+    s->snor_save_fd = -1;
+    error_report("Z63_SNOR_SAVE: '%s': 0x%x bytes, %" PRIu64 " range(s) "
+                 "written back (controller erases %" PRIu64 ", programs "
+                 "%" PRIu64 ")", s->snor_user_save, Z63_SNOR_USER_SIZE,
+                 s->snor_save_ranges, s->nor.erases, s->nor.programs);
+}
+
+/* Materialise the file from the image this run starts with, so it is a
+ * complete SNOR_USER body whether or not the firmware ever writes. */
+static void z63_snor_user_save_open(NikonZ63State *s)
+{
+    static const uint8_t zeros[4096] = { 0 };
+    int fd = qemu_open_old(s->snor_user_save, O_RDWR | O_CREAT | O_BINARY,
+                           0644);
+
+    if (fd < 0) {
+        error_report("Z63_SNOR_SAVE: cannot open '%s': %s",
+                     s->snor_user_save, strerror(errno));
+        exit(1);
+    }
+    if (ftruncate(fd, Z63_SNOR_USER_SIZE) < 0) {
+        error_report("Z63_SNOR_SAVE: cannot size '%s' to 0x%x: %s",
+                     s->snor_user_save, Z63_SNOR_USER_SIZE, strerror(errno));
+        exit(1);
+    }
+    if (s->snor_data) {
+        if (!z63_snor_user_pwrite(fd, s->snor_data, Z63_SNOR_USER_SIZE, 0)) {
+            error_report("Z63_SNOR_SAVE: cannot initialise '%s': %s",
+                         s->snor_user_save, strerror(errno));
+            exit(1);
+        }
+    } else {
+        for (uint32_t off = 0; off < Z63_SNOR_USER_SIZE; off += sizeof(zeros)) {
+            uint32_t chunk = MIN(sizeof(zeros),
+                                 (uint32_t)Z63_SNOR_USER_SIZE - off);
+
+            if (!z63_snor_user_pwrite(fd, zeros, chunk, off)) {
+                error_report("Z63_SNOR_SAVE: cannot initialise '%s': %s",
+                             s->snor_user_save, strerror(errno));
+                exit(1);
+            }
+        }
+    }
+    s->snor_save_fd = fd;
+    s->snor_save.notify = z63_snor_user_save_exit;
+    qemu_add_exit_notifier(&s->snor_save);
+    error_report("Z63_SNOR_SAVE: '%s' written out (0x%x bytes) and kept in "
+                 "step with the erase/page-program path", s->snor_user_save,
+                 Z63_SNOR_USER_SIZE);
+}
+
 static const MemoryRegionOps z63_snor_user_ops = {
     .read = z63_snor_user_read,
     .write = z63_snor_user_write,
@@ -2939,6 +3313,93 @@ static void z63_win_write(void *opaque, hwaddr addr, uint64_t value,
     w->words[addr / 4] = value;
 }
 
+/* ------------------------------------------------------------------ */
+/* S9_STAB2: eg ADC block at 0x0e002000                                */
+/*                                                                    */
+/* Passive on this board before this model. The firmware driver        */
+/* FUN_40c14040 registers an ISR at INTID 222 (SPI 190, handler        */
+/* 0x40c1407c); FUN_40c140d8 enables (ctrl[9]=0x200), FUN_40c141d8     */
+/* starts a scan (ctrl[8]=0x100 with the channel mask in ctrl[3:0]);   */
+/* FUN_40c1422c reads the four 10-bit results at 0x0e002010..1c.       */
+/* Nothing in this image reads the status word, so a start that         */
+/* satisfies the model's gates latches the samples and raises the       */
+/* completion IRQ; TEMPSRV's server handler FUN_40ca594c then returns   */
+/* (otherwise it hangs in FUN_40ca5bc4 on event 0xa03050b80 and the      */
+/* 500 ms client poll times out -> 1007 fallback + buffer leak).        */
+/* ------------------------------------------------------------------ */
+static void z63_adc_irq_update(NikonZ63State *s)
+{
+    qemu_set_irq(s->adc_irq, !!(s->adc_status & (s->adc_config >> 9) & 0xe));
+}
+
+static uint64_t z63_adc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    NikonZ63State *s = opaque;
+
+    if (size != 4 || (addr & 3) || addr >= 0x48) {
+        return 0;
+    }
+    switch (addr) {
+    case 0x00: return s->adc_control;
+    case 0x04: return s->adc_timing;
+    case 0x08: return s->adc_config;
+    case 0x0c: return s->adc_status;
+    case 0x10: case 0x14: case 0x18: case 0x1c:
+        return s->adc_samples[(addr - 0x10) / 4];
+    case 0x40: case 0x44:
+        return s->adc_threshold[(addr - 0x40) / 4];
+    default: return 0;
+    }
+}
+
+static void z63_adc_write(void *opaque, hwaddr addr, uint64_t value,
+                          unsigned size)
+{
+    NikonZ63State *s = opaque;
+
+    if (size != 4 || (addr & 3) || addr >= 0x48) {
+        return;
+    }
+    switch (addr) {
+    case 0x00: {                    /* control: enable bit9, start bit8 */
+        unsigned selected = value & 15;
+
+        if ((value & 0x100) && (value & 0x200) && selected &&
+            !(value & 0x4000) && !(s->adc_config & 0x300)) {
+            for (unsigned ch = 0; ch < 4; ch++) {
+                if (selected & (1u << ch)) {
+                    s->adc_samples[ch] = s->adc_input[ch];
+                }
+            }
+            s->adc_control = value & ~0x100u;
+            s->adc_status = (s->adc_status & 0xe) | (selected << 4) | 8;
+            z63_adc_irq_update(s);
+        } else {
+            s->adc_control = value;
+        }
+        return;
+    }
+    case 0x04: s->adc_timing = value; return;
+    case 0x08: s->adc_config = value; z63_adc_irq_update(s); return;
+    case 0x0c:                    /* status W0C */
+        s->adc_status &= value | ~0xeu;
+        z63_adc_irq_update(s);
+        return;
+    case 0x40: case 0x44:
+        s->adc_threshold[(addr - 0x40) / 4] = value & 0x3ff;
+        return;
+    default: return;
+    }
+}
+
+static const MemoryRegionOps z63_adc_ops = {
+    .read = z63_adc_read,
+    .write = z63_adc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static const MemoryRegionOps z63_win_ops = {
     .read = z63_win_read,
     .write = z63_win_write,
@@ -2995,6 +3456,20 @@ static void z63_vpipe_write(void *opaque, hwaddr addr, uint64_t value,
         return;
     }
     s->vpipe[addr / 4] = value;
+    /* Track dynamic NoC Group 12 (SDIO, 0x1409c040) BUFFER_EXT retargets
+     * written by FUN_402e81f0 -> FUN_40cb8098 on even slots 8,10,12,14
+     * (wid 144..147) and odd slots 9,11,13,15 (wid 152..155). */
+    if (addr >= 0x9c040 && addr < 0x9c240) {
+        unsigned slot = (addr - 0x9c040) / 0x20;
+        unsigned off = (addr - 0x9c040) % 0x20;
+        if (slot >= 8 && slot < 16 && (slot & 1) == 0 &&
+            (off == 0x10 || off == 0x14)) {
+            uint32_t *w = &s->vpipe[(0x9c040 + slot * 0x20) / 4];
+            uint64_t target_reg = (uint64_t)w[4] | ((uint64_t)w[5] << 32);
+            uint64_t pa = 0x800000000ULL + (target_reg & 0xfffffffc0ULL);
+            z63_storage_sync_ext_window(&s->storage, (slot - 8) / 2, pa);
+        }
+    }
 }
 
 static const MemoryRegionOps z63_vpipe_ops = {
@@ -3248,6 +3723,139 @@ static void z63_start_secondary(CPUState *cs, run_on_cpu_data data)
     cpu->power_state = PSCI_ON;
     cs->halted = false;
     error_report("Z63: released CPU%d at pc=0x%08" PRIx64, cs->cpu_index, entry);
+}
+
+/* S5_C2_pwr_wake: one MCU pin the board power manager drives (output). */
+static void z63_pwr_mcu_pin(Z63Stm32 *mcu, unsigned port, unsigned pin,
+                            bool level)
+{
+    Z63Stm32Gpio *g = &mcu->gpio[port];
+
+    g->moder = (g->moder & ~(3u << (2 * pin))) | (1u << (2 * pin)); /* output */
+    if (level) {
+        g->odr |= (1u << pin);
+    } else {
+        g->odr &= ~(1u << pin);
+    }
+    z63_stm32_gpio_drive(g, pin, level);
+}
+
+/* Runs in the vCPU's own context: power the EXPEED down (hold in reset). */
+static void z63_pwr_hold_cpu(CPUState *cs, run_on_cpu_data data)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+
+    (void)data;
+    cpu_reset(cs);
+    cpu->power_state = PSCI_OFF;
+    cs->halted = true;
+}
+
+/* Runs in the vCPU's own context: power the EXPEED back on at its reset
+ * entry, DRAM (QEMU RAM) untouched -- a real power-on reset, not an unpause. */
+static void z63_pwr_release_cpu(CPUState *cs, run_on_cpu_data data)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    uint64_t entry = data.host_ulong;
+
+    cpu_reset(cs);
+    cpu->env.pc = entry;
+    cpu->power_state = PSCI_ON;
+    cs->halted = false;
+}
+
+static void z63_pwr_enter_standby(NikonZ63State *s, const char *why)
+{
+    if (!s->pwr_wake || s->pwr.standby) {
+        return;
+    }
+    if (s->pwr.cycles > 0 && !s->pwr.boot_settled) {
+        /* S6_C2_hot_resume: the body MCU's power manager will not cut the
+         * EXPEED rails while its resume boot is still in flight -- it
+         * debounces the power-down input during start-up. Defer the power
+         * down instead of resetting the core mid-boot: a reset inside the
+         * boot window is what left PKGB1 dereferencing a device-registry
+         * entry (0xA2DC41A8[0]) the interrupted boot had not re-published. */
+        s->pwr.standby_pending = true;
+        error_report("Z63_PWR: standby deferred: EXPEED resume boot still "
+                     "settling (no mid-boot reset); power-down when it "
+                     "completes");
+        return;
+    }
+    s->pwr.standby = true;
+    s->pwr.resume = false;
+    s->pwr.rails = Z63_RAIL_DRAM;         /* only DRAM stays powered */
+    if (s->real_mcu_built) {
+        /* The MCU's power manager: resume low, DRAM rail on, EXPEED reset
+         * asserted, core/sensor/IO rails off. */
+        z63_pwr_mcu_pin(&s->real_mcu, Z63_PWR_PD10_PORT, Z63_PWR_PD10_PIN, false);
+        z63_pwr_mcu_pin(&s->real_mcu, Z63_PWR_PE11_PORT, Z63_PWR_PE11_PIN, true);
+        z63_pwr_mcu_pin(&s->real_mcu, Z63_PWR_PC4_PORT,  Z63_PWR_PC4_PIN,  false);
+    }
+    for (unsigned i = 0; i < Z63_NUM_CPU; i++) {
+        async_run_on_cpu(CPU(s->cpu[i]), z63_pwr_hold_cpu,
+                         RUN_ON_CPU_HOST_ULONG(0));
+    }
+    error_report("Z63_PWR: standby: %s -- rails=DRAM only (PE11=1), "
+                 "EXPEED reset asserted (PC4=0), resume low (PD10=0); "
+                 "DRAM retained (no VM pause, no shutdown)", why);
+}
+
+static void z63_pwr_wake(NikonZ63State *s)
+{
+    if (!s->pwr_wake) {
+        return;
+    }
+    if (!s->pwr.standby) {
+        error_report("Z63_PWR: wake requested but not in standby -- ignored");
+        return;
+    }
+    s->pwr.resume = s->pwr_resume_force;
+    s->pwr.rails = Z63_RAIL_ALL;
+    if (s->real_mcu_built) {
+        z63_pwr_mcu_pin(&s->real_mcu, Z63_PWR_PD10_PORT, Z63_PWR_PD10_PIN,
+                        s->pwr.resume);
+        z63_pwr_mcu_pin(&s->real_mcu, Z63_PWR_PE11_PORT, Z63_PWR_PE11_PIN, true);
+        z63_pwr_mcu_pin(&s->real_mcu, Z63_PWR_PC4_PORT,  Z63_PWR_PC4_PIN,  true);
+    }
+    s->pwr.standby = false;
+    s->pwr.standby_pending = false;
+    s->pwr.cycles++;
+    if (s->pwr_debounce && s->pwr.settle_timer) {
+        s->pwr.boot_settled = false;
+        timer_mod(s->pwr.settle_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + Z63_PWR_SETTLE_MS);
+    } else {
+        s->pwr.boot_settled = true;
+    }
+    for (unsigned i = 0; i < Z63_NUM_CPU; i++) {
+        if (i == 0) {
+            /* EXPEED powers back on and runs from its reset entry; the
+             * DRAM init reads port3 bit6 (raised above) as the resume flag. */
+            async_run_on_cpu(CPU(s->cpu[i]), z63_pwr_release_cpu,
+                             RUN_ON_CPU_HOST_ULONG(Z63_IMAGE_ENTRY));
+        } else {
+            async_run_on_cpu(CPU(s->cpu[i]), z63_pwr_hold_cpu,
+                             RUN_ON_CPU_HOST_ULONG(0));
+        }
+    }
+    error_report("Z63_PWR: wake #%u: resume=%d (PD10 -> port3 bit6), "
+                 "rails restored (all), EXPEED reset released (PC4=1), "
+                 "power-on reset from entry 0x%08" PRIx64 " with DRAM retained",
+                 s->pwr.cycles, (int)s->pwr.resume, (uint64_t)Z63_IMAGE_ENTRY);
+}
+
+static void z63_pwr_settle_done(void *opaque)
+{
+    NikonZ63State *s = opaque;
+
+    s->pwr.boot_settled = true;
+    error_report("Z63_PWR: EXPEED resume boot settled (%d ms): power-down "
+                 "allowed again", Z63_PWR_SETTLE_MS);
+    if (s->pwr.standby_pending) {
+        s->pwr.standby_pending = false;
+        z63_pwr_enter_standby(s, "deferred standby after resume boot settled");
+    }
 }
 
 static uint64_t z63_release_read(void *opaque, hwaddr offset, unsigned size)
@@ -3740,6 +4348,12 @@ static void z63_load_li(NikonZ63State *s)
                            Z63_LI_INITRD_ADDR);
         rom_add_blob_fixed("z63-li-dtb", buf, fdt_totalsize(buf),
                            Z63_LI_DTB_ADDR);
+        s->li_kernel_buf = g_memdup2(kernel, kernel_len);
+        s->li_kernel_len = kernel_len;
+        s->li_initrd_buf = g_memdup2(initrd, initrd_len);
+        s->li_initrd_len = initrd_len;
+        s->li_dtb_len = fdt_totalsize(buf);
+        s->li_dtb_buf = g_memdup2(buf, s->li_dtb_len);
 
         s->li_kernel_addr = Z63_LI_KERNEL_ADDR;
         s->li_dtb_addr = Z63_LI_DTB_ADDR;
@@ -3827,6 +4441,11 @@ static void z63_load_li(NikonZ63State *s)
 
 #define Z63_GICR_SGI_IGROUPR0  0x0080
 #define Z63_GICR_SGI_IGRPMODR0 0x0D00
+#define Z63_GICR_SGI_NSACR     0x0E00
+#define Z63_GICD_IGROUPR1      0x0084
+#define Z63_GICD_IGRPMODR1     0x0D04
+#define Z63_IPCU_LINUX_SPI_MASK 0x007F8000U /* SPI 15..22 (INTID 47..54) */
+#define Z63_LI_BOOT_READY_FLAG 0x0A1BFB5B00ULL
 
 static void z63_gic_release_ppis_to_nonsecure(unsigned cpu)
 {
@@ -3852,10 +4471,40 @@ static void z63_gic_release_ppis_to_nonsecure(unsigned cpu)
                      "secure hand-over (MemTxResult %d)", cpu, r);
         return;
     }
-    error_report("Z63_LI_BOOT: CPU%u's 32 SGIs/PPIs moved to Group 1 "
-                 "Non-secure from the secure side -- a labelled stand-in for "
-                 "the part of mask ROM service 0x082013e0 that hands the "
-                 "non-secure core its own interrupts", cpu);
+    /* Allow Non-secure CPU3 (Linux oscom_inthelper.ko) to raise SGI #7 on
+     * Secure RTOS cores CPU0..2 (GICR_NSACR bits [15:14] = 0b10 for INTID 7). */
+    for (unsigned target = 0; target < 3; target++) {
+        const hwaddr tsgi = Z63_GIC_REDIST_BASE + (hwaddr)target * 0x20000 +
+                            0x10000;
+        uint32_t nsacr = 0;
+        address_space_read(&address_space_memory, tsgi + Z63_GICR_SGI_NSACR,
+                           secure, &nsacr, sizeof(nsacr));
+        nsacr |= (2U << (7 * 2));
+        address_space_write(&address_space_memory, tsgi + Z63_GICR_SGI_NSACR,
+                            secure, &nsacr, sizeof(nsacr));
+    }
+    /* Release Linux's hardware IPCU RX SPIs 15..22 (INTID 47..54) to
+     * Group 1 Non-secure so /dev/nikon_ipcu receives mailbox IRQs on CPU3. */
+    {
+        uint32_t igrp = 0, imod = 0;
+        address_space_read(&address_space_memory,
+                           Z63_GIC_DIST_BASE + Z63_GICD_IGROUPR1,
+                           secure, &igrp, sizeof(igrp));
+        address_space_read(&address_space_memory,
+                           Z63_GIC_DIST_BASE + Z63_GICD_IGRPMODR1,
+                           secure, &imod, sizeof(imod));
+        igrp |= Z63_IPCU_LINUX_SPI_MASK;
+        imod &= ~Z63_IPCU_LINUX_SPI_MASK;
+        address_space_write(&address_space_memory,
+                            Z63_GIC_DIST_BASE + Z63_GICD_IGROUPR1,
+                            secure, &igrp, sizeof(igrp));
+        address_space_write(&address_space_memory,
+                            Z63_GIC_DIST_BASE + Z63_GICD_IGRPMODR1,
+                            secure, &imod, sizeof(imod));
+    }
+    error_report("Z63_LI_BOOT: CPU%u's 32 SGIs/PPIs + IPCU SPIs 15..22 moved "
+                 "to Group 1 Non-secure + CPU0..2 GICR_NSACR SGI#7 unlocked",
+                 cpu);
 }
 
 /*
@@ -3877,6 +4526,27 @@ static void z63_cpu3_handoff_on_cpu(CPUState *cs, run_on_cpu_data data)
                  "for the boot ROM's RTOS->Linux hand-off",
                  s->cpu3_entry, s->li_dtb_addr);
 
+    /* Re-stage kernel, initrd and patched DTB into the Linux DRAM window
+     * right before hand-off: during boot the RTOS copies its own li2010
+     * bytes into 0x0a07800000+ and overwrites the reset-time DTB at
+     * 0x0a08000000 before share_mem is published. */
+    if (s->li_kernel_buf && s->li_kernel_len) {
+        cpu_physical_memory_write(Z63_LI_KERNEL_ADDR, s->li_kernel_buf,
+                                  s->li_kernel_len);
+    }
+    if (s->li_initrd_buf && s->li_initrd_len) {
+        cpu_physical_memory_write(Z63_LI_INITRD_ADDR, s->li_initrd_buf,
+                                  s->li_initrd_len);
+    }
+    if (s->li_dtb_buf && s->li_dtb_len) {
+        cpu_physical_memory_write(Z63_LI_DTB_ADDR, s->li_dtb_buf,
+                                  s->li_dtb_len);
+    }
+
+    /* Ensure CPU3 starts from a clean architectural reset (MMU off, TLB
+     * clean) before entering EL1h for arm64 Linux. */
+    cpu_reset(cs);
+
     /* arm64 Linux boot protocol: x0 = DTB physical address, x1..x3 = 0. */
     cpu->env.xregs[0] = s->li_dtb_addr;
     cpu->env.xregs[1] = 0;
@@ -3891,6 +4561,14 @@ static void z63_cpu3_handoff_on_cpu(CPUState *cs, run_on_cpu_data data)
 
     /* The same ROM service also hands the non-secure core its interrupts. */
     z63_gic_release_ppis_to_nonsecure(3);
+
+    /* Clear RTOS LinuxMaE's boot-wait byte (polled via 0x41668588 ->
+     * 0x0a02bda0c0 -> ldrb [0x0a1bfb5b00]) so LinuxMaE proceeds to send
+     * RPC 0x00 over OS_COM Ch16 to LaMainApp. */
+    {
+        uint8_t zero = 0;
+        cpu_physical_memory_write(Z63_LI_BOOT_READY_FLAG, &zero, 1);
+    }
 
     cpu->env.pc = s->cpu3_entry;
     cpu->power_state = PSCI_ON;
@@ -3946,12 +4624,34 @@ static void z63_li_wait_tick(void *opaque)
     MachineState *machine = MACHINE(s);
     uint8_t hdr[8] = { 0 };
 
+    int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
     cpu_physical_memory_read(Z63_SHARE_MEM_BASE + 8, hdr, sizeof(hdr));
     if (memcmp(hdr, "MASTER", 7) != 0) {
-        timer_mod(s->li_wait_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  Z63_SHARE_MEM_POLL_NS);
+        timer_mod(s->li_wait_timer, now_ns + Z63_SHARE_MEM_POLL_NS);
         return;
+    }
+    /* Wait until RTOS STSQNAND finishes copying li2010 pages out of NAND
+     * AND LinuxMaE writes the Linux kernel entry into 0x0a1bfb5b18 (or 2 s
+     * after NAND settles as fallback). */
+    if (s->nand.read_count > 0) {
+        uint64_t mae_entry = 0;
+        uint8_t mae_flag = 0;
+        int64_t quiet_ns = now_ns - s->nand.last_read_ns;
+        cpu_physical_memory_read(Z63_LI_BOOT_READY_FLAG + 0x18, &mae_entry, 8);
+        cpu_physical_memory_read(Z63_LI_BOOT_READY_FLAG, &mae_flag, 1);
+        mae_entry = le64_to_cpu(mae_entry);
+        if (quiet_ns < 500 * 1000 * 1000LL ||
+            (mae_entry != s->cpu3_entry && quiet_ns < 2500 * 1000 * 1000LL)) {
+            timer_mod(s->li_wait_timer, now_ns + Z63_SHARE_MEM_POLL_NS);
+            return;
+        }
+        error_report("Z63_LI_BOOT: NAND settled (reads=%" PRIu64 ", last_pa=0x%"
+                     HWADDR_PRIx ", quiet_ms=%" PRId64 ", mae_entry=0x%" PRIx64
+                     ", mae_flag=%u)",
+                     s->nand.read_count, s->nand.last_read_pa,
+                     (int64_t)(quiet_ns / 1000000), mae_entry,
+                     (unsigned)mae_flag);
     }
     error_report("Z63_LI_BOOT: the RTOS has published share_mem's directory "
                  "at 0x%09" PRIx64 " (\"MASTER\" header present) -- handing "
@@ -3965,6 +4665,20 @@ static void z63_li_wait_tick(void *opaque)
 static void z63_machine_reset(MachineState *machine, ResetType type)
 {
     NikonZ63State *s = NIKON_Z63(machine);
+    if (s->hdmi.initialized) {
+        z63_hdmi_reset(&s->hdmi);
+    }
+    z63_audio_reset(&s->audio);
+    z63_per_audio_reset(&s->per_audio);
+    z63_hdmac_reset(&s->hdmac);
+    z63_evf_reset(&s->evf);
+    z63_ibis_reset(&s->ibis);
+    z63_hotshoe_reset(&s->hotshoe);
+    z63_ipcu_reset(&s->ipcu);
+    z63_linet_reset(&s->linet);
+    if (s->wifi_step1.wifi.enabled) {
+        z63_wifi_reset(&s->wifi_step1.wifi);
+    }
 
     qemu_devices_reset(type);
     if (!(s->li_ready && s->cpu3_entry != 0 && machine->smp.cpus > 3)) {
@@ -3992,6 +4706,17 @@ static void z63_machine_reset(MachineState *machine, ResetType type)
 /* Machine init                                                        */
 /* ------------------------------------------------------------------ */
 
+static bool z63_lens_mounted(NikonZ63State *s);
+static void z63_lens_sio4_stream_cb(void *opaque, bool on)
+{
+    NikonZ63State *s = opaque;
+    z63_hdmac_set_lens_sio4_stream(&s->hdmac, on);
+}
+
+static double z63_lens_focus_change_cb(void *opaque, int32_t pos, int32_t max,
+                                       uint32_t *frame_idx,
+                                       uint32_t *frame_count);
+
 /* The display window's keyboard, as camera buttons (nikon-z63-mcu.h). */
 static void z63_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
 {
@@ -4002,6 +4727,13 @@ static void z63_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
         return;
     }
     key = evt->u.key.data;
+    /* A is AF-ON in both native keyboard maps. Always allow release. */
+    if (key->down &&
+        qemu_input_key_value_to_qcode(key->key) == Q_KEY_CODE_A &&
+        !z63_lens_mounted(s)) {
+        error_report("Z63_LENS: native AF-ON rejected: no lens mounted (ENODEV)");
+        return;
+    }
     if (s->real_mcu_built) {
         z63_mcukeys_kbd(&s->real_mcu, qemu_input_key_value_to_qcode(key->key),
                         key->down);
@@ -4053,6 +4785,7 @@ typedef struct Z63McuSpiLink {
     uint8_t frame[2][256];
     unsigned at;                    /* words of the current frame so far */
     GHashTable *kinds;              /* (dir, family, route, kind) -> count */
+    bool f1r3_seen;                 /* the real 0x0A frame has been seen */
 } Z63McuSpiLink;
 
 /* One exchange's two words. `tx` is what the MCU puts on the wire and `rx`
@@ -4061,6 +4794,9 @@ typedef struct Z63McuSpiLink {
 typedef struct Z63McuSpiXfer {
     uint16_t tx, rx;
 } Z63McuSpiXfer;
+
+/* mcu-f1r3-keepalive=: DECLARED, synthetic (see z63_mcu_f1r3_try). */
+static void z63_mcu_f1r3_try(NikonZ63State *s);
 
 static uint16_t z63_mcu_spi_shift(void *opaque, unsigned inst, uint16_t out)
 {
@@ -4087,6 +4823,13 @@ static void z63_mcu_link_frame(Z63McuSpiLink *l, unsigned dir)
 
     if (!f[0]) {
         return;
+    }
+    /* Remember the firmware's own family 1 route 3 kind 0x0A frame: the
+     * declared keepalive below starts only after it, because a synthetic
+     * frame that lands first takes the MCU's only RX window away from the
+     * boot exchange (measured: out/smoke60e never got past it). */
+    if (dir == 0 && f[0] == 0x01 && f[1] == 0x03 && f[8] == 0x0a) {
+        l->f1r3_seen = true;
     }
     for (unsigned i = 0; i < 0xff; i++) {
         sum += f[i];
@@ -4195,6 +4938,9 @@ static void z63_mcu_link_pump(Z63McuSpiLink *l)
         uint32_t v = 0;
 
         unsigned items = z63_stm32_dma_item_bytes(l->mcu, par, true);
+        if (l->spi_inst == 3 && l->at == 0 && !items) {
+            break;
+        }
 
         /* The EXPEED's instance is the side whose queued words clock the
          * wire (z63_sio_clock moves nothing without one), so ask it first.
@@ -4257,6 +5003,9 @@ static void z63_mcu_links_pump(void *opaque)
             z63_mcu_link_pump(&s->mcu_spi_link[i]);
         }
     }
+    /* The MCU arms its SPI1 only around a transfer, so this is the moment a
+     * keepalive frame can go out; the timer only marks the deadline. */
+    z63_mcu_f1r3_try(s);
 }
 
 /* "1:0+4:1" -> SPI1 on serial 0, SPI4 on serial 1. Pairs are separated by
@@ -4292,11 +5041,584 @@ static void z63_mcu_spi_peer_setup(NikonZ63State *s, const char *spec)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/*
+ * mcu-f1r3-keepalive=<seconds>: DECLARED, synthetic. Feed the body MCU one
+ * family 1 route 3 kind 0x0A link frame every <seconds> while the SPI1
+ * bridge is up and the EXPEED has nothing of its own waiting to go out.
+ *
+ * Why: the A53 firmware builds and sends this frame from exactly one site
+ * (0x40CE0F5C -> send API 0x40C8FF78) and only once per boot. The MCU
+ * arms an eight-second (0x0A tick) countdown when that exchange completes
+ * and resets the SoC through AIRCR.SYSRESETREQ when the countdown expires,
+ * which is the guest-reset this project has been chasing. This option puts
+ * the same frame on the same wire periodically, from the model side, so
+ * the countdown is re-armed; nothing on the A53 side is modified.
+ *
+ * The frame is the one the A53's own link layer builds (frame buffer
+ * 0x0A02FB1050: 8-byte header copied from the message descriptor, body
+ * from +8, [0xfc] count, [0xfd] index, [0xff] = ~sum of [0..0xfe]). Its
+ * bytes are the ones the frame log shows for the real frame ("family 1
+ * route 3 kind 10 len 8 ... 0a 00 00 00 01 0a 0a 01"); the header bytes
+ * [4..7] never appear in that log and are declared zero.
+ *
+ * When matters as much as what: the MCU enables its own SPI1 only around a
+ * transfer, and its RX DMA stream is only armed while it is waiting for a
+ * frame. A tick on a fixed phase therefore usually lands on a switched-off
+ * part (measured: 60 s with keepalive=5 produced no frame at all). So the
+ * timer only moves a deadline, and the attempt happens on the link's own
+ * kick path, where the MCU has just armed a *fresh* RX window. Feeding also
+ * waits until the firmware's own 0x0A has gone out: a synthetic frame that
+ * lands first takes the MCU's only RX window away from the boot exchange and
+ * the guest never reaches the UI (measured, out/smoke60e). Every fed frame
+ * prints one [SYNTH] line, and synthetic frames never enter the
+ * Z63_MCU_FRAME accounting.
+ */
+#define Z63_F1R3_FRAME_BYTES 256
+#define Z63_F1R3_FRAME_WORDS 128
+
+static void z63_mcu_f1r3_build(uint8_t *f)
+{
+    static const uint8_t body[8] = { 0x0a, 0x00, 0x00, 0x00,
+                                     0x01, 0x0a, 0x0a, 0x01 };
+    unsigned sum = 0;
+
+    memset(f, 0, Z63_F1R3_FRAME_BYTES);
+    f[0] = 0x01;                        /* family 1 */
+    f[1] = 0x03;                        /* route 3 */
+    f[2] = sizeof(body);                /* body length, little endian */
+    memcpy(f + 8, body, sizeof(body));  /* the body starts at +8 */
+    f[0xfc] = 1;                        /* count */
+    f[0xfd] = 1;                        /* index */
+    for (unsigned i = 0; i < 0xff; i++) {
+        sum += f[i];
+    }
+    f[0xff] = (uint8_t)~sum;
+}
+
+/* Put one frame into the MCU's SPI1 receive stream. The board's own bridge
+ * delivers received words the same way (z63_mcu_link_pump -> dma_rx), so
+ * this is the model's existing reception path, not a new one: 256 bytes,
+ * 8-bit items, low byte first (SPI1 is LSBFIRST and its DMA stream is sized
+ * for 256 byte-items). The serial instance is deliberately not used: the
+ * firmware switches it off once its boot exchange is done (measured: serial
+ * active=0 for every attempt after ~20 s while SPI1 sat armed for a frame),
+ * so going through it would never move a word. Returns how many words the
+ * MCU took.
+ */
+static unsigned z63_mcu_f1r3_feed(Z63McuSpiLink *l, const uint8_t *f)
+{
+    uint32_t par = z63_stm32_spi_base[l->spi_inst] + 0x0c;      /* DR */
+    unsigned taken = 0;
+
+    for (unsigned i = 0; i < Z63_F1R3_FRAME_WORDS; i++) {
+        uint16_t w = f[2 * i] | f[2 * i + 1] << 8;
+        unsigned items = z63_stm32_dma_item_bytes(l->mcu, par, false);
+
+        if (!items) {
+            break;
+        }
+        if (items == 1) {
+            z63_stm32_dma_rx(l->mcu, par, w & 0xff);
+            z63_stm32_dma_rx(l->mcu, par, w >> 8);
+        } else {
+            z63_stm32_dma_rx(l->mcu, par, w);
+        }
+        taken++;
+    }
+    return taken;
+}
+
+static void z63_mcu_f1r3_skip(NikonZ63State *s, Z63McuSpiLink *l, unsigned why)
+{
+    uint32_t par = z63_stm32_spi_base[l->spi_inst] + 0x0c;
+
+    s->mcu_f1r3_skip++;
+    if (s->mcu_f1r3_skip % 6) {
+        return;
+    }
+    error_report("[SYNTH] mcu-f1r3-keepalive: %" PRIu64 " attempts without a "
+                 "feed (last why=%u: 3=EXPEED busy, 4=no fresh MCU RX "
+                 "window); SPI1 SPE=%d, serial active=%d, EXPEED queued=%u, "
+                 "MCU RX item width=%u, items left=%u",
+                 s->mcu_f1r3_skip, why,
+                 !!(l->mcu->spi[l->spi_inst].r[0] & 0x40),
+                 l->sio->pio[l->sio_inst].active,
+                 l->sio->pio[l->sio_inst].tx_queued,
+                 z63_stm32_dma_item_bytes(l->mcu, par, false),
+                 z63_stm32_dma_left(l->mcu, par, false));
+}
+
+/* One attempt. The deadline (mcu_f1r3_due_ns) only moves when a frame is
+ * actually fed, so a refused attempt is retried by the next kick instead of
+ * waiting out another whole interval. */
+static void z63_mcu_f1r3_try(NikonZ63State *s)
+{
+    Z63McuSpiLink *l = s->mcu_spi_link ? &s->mcu_spi_link[0] : NULL;
+    uint32_t par, left;
+    unsigned width;
+
+    if (!s->mcu_f1r3_keepalive_s || !l || !l->sio || l->pumping) {
+        return;
+    }
+    if (!l->f1r3_seen) {
+        return;                     /* the firmware's own exchange comes first */
+    }
+    if (!s->mcu_f1r3_due_ns) {
+        s->mcu_f1r3_due_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                             (uint64_t)s->mcu_f1r3_keepalive_s *
+                             (NANOSECONDS_PER_SECOND / 2);
+        return;
+    }
+    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->mcu_f1r3_due_ns) {
+        return;
+    }
+    par = z63_stm32_spi_base[l->spi_inst] + 0x0c;
+    width = z63_stm32_dma_item_bytes(l->mcu, par, false);
+    left = z63_stm32_dma_left(l->mcu, par, false);
+    if (l->sio->pio[l->sio_inst].tx_queued) {
+        z63_mcu_f1r3_skip(s, l, 3);
+        return;
+    }
+    if (!width || left != Z63_F1R3_FRAME_BYTES / width) {
+        z63_mcu_f1r3_skip(s, l, 4);
+        return;
+    }
+    {
+        uint8_t f[Z63_F1R3_FRAME_BYTES];
+        unsigned taken;
+
+        z63_mcu_f1r3_build(f);
+        taken = z63_mcu_f1r3_feed(l, f);
+        s->mcu_f1r3_frames++;
+        s->mcu_f1r3_skip = 0;
+        s->mcu_f1r3_due_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                             (uint64_t)s->mcu_f1r3_keepalive_s *
+                             (NANOSECONDS_PER_SECOND / 2);
+        error_report("[SYNTH] mcu-f1r3-keepalive #%" PRIu64 ": fed family 1 "
+                     "route 3 kind 0x0A frame, %u/%u words taken (SPI1 SPE=%d, "
+                     "t=%.3f s, every %u s); DECLARED, device_model=synthetic",
+                     s->mcu_f1r3_frames, taken, Z63_F1R3_FRAME_WORDS,
+                     !!(l->mcu->spi[l->spi_inst].r[0] & 0x40),
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
+                     s->mcu_f1r3_keepalive_s);
+    }
+}
+
+/* The timer is only the deadline keeper: it never moves the deadline itself,
+ * it just makes sure a due frame is attempted even if the link is quiet. */
+static void z63_mcu_f1r3_keepalive_tick(void *opaque)
+{
+    NikonZ63State *s = opaque;
+
+    if (!s->mcu_f1r3_keepalive_s) {
+        return;
+    }
+    z63_mcu_f1r3_try(s);
+    timer_mod(s->mcu_f1r3_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (NANOSECONDS_PER_SECOND / 4));
+}
+
+static bool z63_wifi_io52(void *opaque, bool wr, unsigned fn,
+                          uint32_t addr, uint8_t *b)
+{
+    Z63WifiFixture *f = opaque;
+
+    if (fn != 0 || addr != 8) {
+        return false;
+    }
+    if (wr) {
+        f->reg = *b & 3;
+    }
+    *b = f->reg;
+    return true;
+}
+
+static bool z63_wifi_io53(void *opaque, const Z63WifiTransfer *t, uint8_t *b)
+{
+    Z63WifiFixture *f = opaque;
+
+    f->calls++;
+    if (!t->write) {
+        memset(b, 0x5a, t->length);
+    }
+    return true;
+}
+
+static bool z63_wifi_validate(void *opaque, const uint8_t *b, size_t n)
+{
+    Z63WifiFixture *f = opaque;
+
+    return f->valid && n == 4 && b[0] == 1 && b[3] == 4;
+}
+
+static void z63_wifi_model_init(NikonZ63WifiStep1State *ws)
+{
+    Z63WifiProfile p = {
+        .ocr = 0x100000,
+        .rca = 1,
+        .block_size = { 0, 64, 512 },
+        .functions = 2,
+        .opaque = &ws->fx,
+        .io52 = z63_wifi_io52,
+        .io53 = z63_wifi_io53,
+        .firmware_validate = z63_wifi_validate,
+    };
+    Z63WifiResult r = z63_wifi_init(&ws->wifi, true, &p, ws->fw, sizeof(ws->fw));
+
+    if (r != Z63_WIFI_OK) {
+        error_report("Z63_WIFI: /machine/wifi-step1 model init failed r=%d",
+                     (int)r);
+    } else {
+        error_report("Z63_WIFI: step1 QOM node /machine/wifi-step1 enabled "
+                     "(synthetic profile; not a CYW43455/ABI claim)");
+    }
+}
+
+/*
+ * Contract self-check: replays the standalone tests/unit/test-z63-wifi-step1.c
+ * battery against a PRIVATE copy of the model, so the wired QOM node proves the
+ * same contract at run time. Never touches ws->wifi.
+ */
+static void z63_wifi_contract_selftest(NikonZ63WifiStep1State *ws)
+{
+    Z63WifiStep1 s;
+    Z63WifiFixture f = { 0 };
+    uint8_t fw[32], bytes[512] = { 1, 2, 3, 4 };
+    uint32_t response, w[9] = { 0x1234 }, rx[9];
+    Z63WifiTransfer t;
+    Z63WifiProfile p = { .ocr = 0x100000, .rca = 1, .functions = 2,
+        .block_size = { 0, 64, 512 }, .opaque = &f,
+        .io52 = z63_wifi_io52, .io53 = z63_wifi_io53,
+        .firmware_validate = z63_wifi_validate };
+    unsigned pass = 0, fail = 0;
+
+#define WCHK(x) do { \
+    if (x) { pass++; } else { fail++; \
+        error_report("Z63_WIFI_SELFTEST: FAIL line %d: %s", __LINE__, #x); } \
+} while (0)
+
+    WCHK(z63_wifi_init(&s, false, NULL, NULL, 0) == Z63_WIFI_DISABLED);
+    WCHK(z63_wifi_command(&s, 5, 0, &response) == Z63_WIFI_DISABLED);
+    WCHK(z63_wifi_init(&s, true, NULL, fw, sizeof(fw)) == Z63_WIFI_PROFILE_REQUIRED);
+    WCHK(z63_wifi_init(&s, true, &p, fw, sizeof(fw)) == Z63_WIFI_OK);
+    WCHK(z63_wifi_claim(&s, 8, 1) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_claim(&s, 0, 3) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_claim(&s, 0, 1) == Z63_WIFI_OK);
+    WCHK(z63_wifi_claim(&s, 0, 2) == Z63_WIFI_BUSY);
+    WCHK(z63_wifi_send(&s, 0, 2, 4, w) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_send(&s, 0, 1, 4, w) == Z63_WIFI_OK);
+    WCHK(s.mailbox[0].pending && !s.mailbox[0].ack && !s.mailbox[0].reply);
+    WCHK(z63_wifi_send(&s, 0, 1, 4, w) == Z63_WIFI_BUSY);
+    WCHK(z63_wifi_release(&s, 0, 1) == Z63_WIFI_BUSY);
+    WCHK(z63_wifi_reply(&s, 0, w) == Z63_WIFI_EMPTY);
+    WCHK(z63_wifi_consume(&s, 0, rx) == Z63_WIFI_OK && rx[0] == w[0]);
+    WCHK(s.mailbox[0].ack && !s.mailbox[0].reply);
+    WCHK(z63_wifi_clear(&s, 0, true, false) == Z63_WIFI_OK);
+    WCHK(z63_wifi_reply(&s, 0, w) == Z63_WIFI_OK);
+    WCHK(z63_wifi_reply(&s, 0, w) == Z63_WIFI_BUSY);
+    WCHK(z63_wifi_clear(&s, 0, true, false) == Z63_WIFI_OK && s.mailbox[0].reply);
+    WCHK(z63_wifi_release(&s, 0, 1) == Z63_WIFI_BUSY);
+    WCHK(z63_wifi_clear(&s, 0, false, true) == Z63_WIFI_OK);
+    WCHK(z63_wifi_release(&s, 0, 1) == Z63_WIFI_OK);
+    WCHK(z63_wifi_command(&s, 3, 0, &response) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_command(&s, 5, 0, &response) == Z63_WIFI_OK);
+    WCHK(!(response & (1u << 31)) && !s.chip_ready);
+    WCHK(z63_wifi_command(&s, 5, p.ocr, &response) == Z63_WIFI_OK);
+    WCHK((response & (1u << 31)) && !s.chip_ready);
+    WCHK(z63_wifi_command(&s, 5, 0, &response) == Z63_WIFI_OK && (response & (1u<<31)));
+    WCHK(z63_wifi_command(&s, 3, 0, &response) == Z63_WIFI_OK && response == 0x10000);
+    WCHK(z63_wifi_command(&s, 7, 0x20000, &response) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_command(&s, 7, 0x10000, &response) == Z63_WIFI_OK);
+    WCHK(z63_wifi_command(&s, 52, (1u<<31) | (1u<<27) | (8u<<9) | 7, &response) == Z63_WIFI_OK && response == 3);
+    WCHK(z63_wifi_command(&s, 52, (1u<<31) | (8u<<9) | 7, &response) == Z63_WIFI_OK && response == 7);
+    WCHK(z63_wifi_command(&s, 52, 9u<<9, &response) == Z63_WIFI_UNSUPPORTED);
+    WCHK(z63_wifi_command(&s, 8, 0, &response) == Z63_WIFI_UNSUPPORTED);
+    WCHK(z63_wifi_cmd53(&s, 1u<<28, &t) == Z63_WIFI_OK && t.length == 512);
+    WCHK(z63_wifi_cmd53(&s, (1u<<28)|(1u<<27)|2, &t) == Z63_WIFI_OK && t.length == 128);
+    WCHK(z63_wifi_cmd53(&s, (1u<<28)|(1u<<27), &t) == Z63_WIFI_UNSUPPORTED);
+    WCHK(z63_wifi_cmd53(&s, (1u<<28)|(1u<<26)|(0x1ffffu<<9)|2, &t) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_cmd53(&s, (1u<<28)|(0x1ffffu<<9)|2, &t) == Z63_WIFI_OK && !t.increment);
+    WCHK(z63_wifi_cmd53(&s, (2u<<28)|(1u<<27)|511, &t) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_transfer(&s, (1u<<28)|4, bytes, 3) == Z63_WIFI_BAD_ARG && f.calls == 0);
+    WCHK(z63_wifi_transfer(&s, (1u<<28)|4, bytes, 4) == Z63_WIFI_OK && bytes[0] == 0x5a);
+    WCHK(z63_wifi_fw_begin(&s, sizeof(fw)+1) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_fw_begin(&s, 4) == Z63_WIFI_OK);
+    WCHK(z63_wifi_fw_write(&s, 1, bytes, 1) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_fw_write(&s, 0, bytes, 5) == Z63_WIFI_BAD_ARG);
+    bytes[0]=1; bytes[1]=2; bytes[2]=3; bytes[3]=4;
+    WCHK(z63_wifi_fw_write(&s, 0, bytes, 2) == Z63_WIFI_OK);
+    WCHK(z63_wifi_fw_seal(&s) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_fw_write(&s, 0, bytes, 2) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_fw_write(&s, 2, bytes+2, 2) == Z63_WIFI_OK);
+    WCHK(z63_wifi_fw_seal(&s) == Z63_WIFI_UNSUPPORTED && !s.fw_loaded);
+    f.valid = true;
+    WCHK(z63_wifi_fw_seal(&s) == Z63_WIFI_OK && s.fw_loaded && !s.chip_ready);
+    WCHK(z63_wifi_fw_write(&s, 4, bytes, 1) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_command(&s, 7, 0, &response) == Z63_WIFI_OK && !s.selected);
+    WCHK(z63_wifi_cmd53(&s, 1, &t) == Z63_WIFI_BAD_ARG);
+    WCHK(z63_wifi_command(&s, 0, 0, &response) == Z63_WIFI_OK);
+    WCHK(!s.fw_loaded && !s.chip_ready && !s.received && !s.enumerated && !fw[0]);
+
+#undef WCHK
+
+    ws->selftest_pass = pass;
+    ws->selftest_fail = fail;
+    error_report("Z63_WIFI_SELFTEST: pass=%u fail=%u "
+                 "(synthetic fixtures; no guest execution)", pass, fail);
+}
+
+static char *z63_wifi_status_str(NikonZ63WifiStep1State *ws)
+{
+    Z63WifiStep1 *w = &ws->wifi;
+    unsigned pending = 0, ack = 0, reply = 0, i;
+
+    for (i = 0; i < Z63_WIFI_MBOXES; i++) {
+        pending += w->mailbox[i].pending ? 1u : 0u;
+        ack     += w->mailbox[i].ack ? 1u : 0u;
+        reply   += w->mailbox[i].reply ? 1u : 0u;
+    }
+    return g_strdup_printf(
+        "enabled=%d;selected=%d;enumerated=%d;fw_loaded=%d;chip_ready=%d;"
+        "functions=%u;capacity=%zu;fw_expected=%zu;fw_received=%zu;"
+        "mbox_pending=%u;mbox_ack=%u;mbox_reply=%u;"
+        "selftest_pass=%u;selftest_fail=%u;"
+        "last_ok=%d;last_result=%d;last_response=0x%08x;cmd_count=%" PRIu64,
+        w->enabled ? 1 : 0, w->selected ? 1 : 0, w->enumerated ? 1 : 0,
+        w->fw_loaded ? 1 : 0, w->chip_ready ? 1 : 0, w->profile.functions,
+        w->capacity, w->expected, w->received, pending, ack, reply,
+        ws->selftest_pass, ws->selftest_fail,
+        ws->last_ok ? 1 : 0, ws->last_result, ws->last_response, ws->cmd_count);
+}
+
+/*
+ * Host-side command port for the Wi-Fi step-1 contract model. Commands:
+ *   init | reset | selftest | claim:<k>:<owner> | send:<k>:<owner>:<dest>:<w0>
+ *   | consume:<k> | reply:<k> | clear:<k>:<ack>:<reply> | release:<k>:<owner>
+ *   | cmd:<cmd>:<arg> (SDIO incl CMD52 byte register) | cmd53:<arg>
+ *   | transfer:<arg>:<len> | fwbegin:<len> | fwwrite:<off>:<len>
+ *   | fwvalid:<0|1> | fwseal
+ * Nothing in the board firmware calls the helper; qom-set drives it.
+ */
+static void z63_wifi_cmd_apply(NikonZ63WifiStep1State *ws, const char *value)
+{
+    Z63WifiStep1 *w = &ws->wifi;
+    g_auto(GStrv) parts = NULL;
+    const char *op;
+    bool ok = true;
+
+    if (!value || !*value) {
+        return;
+    }
+    parts = g_strsplit(value, ":", 0);
+    op = parts[0];
+
+    if (!strcmp(op, "reset")) {
+        z63_wifi_reset(w);
+    } else if (!strcmp(op, "init")) {
+        z63_wifi_model_init(ws);
+    } else if (!strcmp(op, "selftest")) {
+        z63_wifi_contract_selftest(ws);
+    } else if (!strcmp(op, "claim")) {
+        ok = z63_wifi_claim(w,
+                parts[1] ? (unsigned)g_ascii_strtoull(parts[1], NULL, 0) : 0,
+                parts[2] ? (uint32_t)g_ascii_strtoull(parts[2], NULL, 0) : 0)
+             == Z63_WIFI_OK;
+    } else if (!strcmp(op, "send")) {
+        uint32_t words[Z63_WIFI_WORDS] = { 0 };
+
+        if (parts[1] && parts[2] && parts[3]) {
+            words[0] = parts[4] ?
+                (uint32_t)g_ascii_strtoull(parts[4], NULL, 0) : 0;
+            ok = z63_wifi_send(w,
+                    (unsigned)g_ascii_strtoull(parts[1], NULL, 0),
+                    (uint32_t)g_ascii_strtoull(parts[2], NULL, 0),
+                    (uint32_t)g_ascii_strtoull(parts[3], NULL, 0), words)
+                 == Z63_WIFI_OK;
+        } else {
+            ok = false;
+        }
+    } else if (!strcmp(op, "consume")) {
+        uint32_t words[Z63_WIFI_WORDS];
+
+        ok = z63_wifi_consume(w,
+                parts[1] ? (unsigned)g_ascii_strtoull(parts[1], NULL, 0) : 0,
+                words) == Z63_WIFI_OK;
+    } else if (!strcmp(op, "reply")) {
+        uint32_t words[Z63_WIFI_WORDS] = { 0 };
+
+        ok = z63_wifi_reply(w,
+                parts[1] ? (unsigned)g_ascii_strtoull(parts[1], NULL, 0) : 0,
+                words) == Z63_WIFI_OK;
+    } else if (!strcmp(op, "clear")) {
+        ok = z63_wifi_clear(w,
+                parts[1] ? (unsigned)g_ascii_strtoull(parts[1], NULL, 0) : 0,
+                parts[2] && g_ascii_strtoull(parts[2], NULL, 0),
+                parts[3] && g_ascii_strtoull(parts[3], NULL, 0)) == Z63_WIFI_OK;
+    } else if (!strcmp(op, "release")) {
+        ok = z63_wifi_release(w,
+                parts[1] ? (unsigned)g_ascii_strtoull(parts[1], NULL, 0) : 0,
+                parts[2] ? (uint32_t)g_ascii_strtoull(parts[2], NULL, 0) : 0)
+             == Z63_WIFI_OK;
+    } else if (!strcmp(op, "cmd")) {
+        uint32_t arg = parts[2] ?
+            (uint32_t)g_ascii_strtoull(parts[2], NULL, 0) : 0;
+        uint32_t response = 0;
+        Z63WifiResult r = z63_wifi_command(w,
+            parts[1] ? (unsigned)g_ascii_strtoull(parts[1], NULL, 0) : 0,
+            arg, &response);
+
+        ok = (r == Z63_WIFI_OK);
+        ws->last_result = (int)r;
+        ws->last_response = response;
+        error_report("Z63_WIFI: cmd=%s arg=0x%x -> r=%d response=0x%x",
+                     parts[1] ? parts[1] : "0", arg, (int)r, response);
+    } else if (!strcmp(op, "cmd53")) {
+        uint32_t arg = parts[1] ?
+            (uint32_t)g_ascii_strtoull(parts[1], NULL, 0) : 0;
+        Z63WifiTransfer t = { 0 };
+        Z63WifiResult r = z63_wifi_cmd53(w, arg, &t);
+
+        ok = (r == Z63_WIFI_OK);
+        error_report("Z63_WIFI: cmd53 arg=0x%x -> r=%d fn=%u addr=0x%x "
+                     "len=%zu wr=%d inc=%d", arg, (int)r, t.function,
+                     t.address, t.length, t.write ? 1 : 0, t.increment ? 1 : 0);
+    } else if (!strcmp(op, "transfer")) {
+        uint32_t arg = parts[1] ?
+            (uint32_t)g_ascii_strtoull(parts[1], NULL, 0) : 0;
+        size_t len = parts[2] ?
+            (size_t)g_ascii_strtoull(parts[2], NULL, 0) : 0;
+        uint8_t *buf;
+
+        if (len > Z63_WIFI_MAX_XFER) {
+            len = Z63_WIFI_MAX_XFER;
+        }
+        buf = g_malloc0(len ? len : 1);
+        ok = z63_wifi_transfer(w, arg, buf, len) == Z63_WIFI_OK;
+        g_free(buf);
+    } else if (!strcmp(op, "fwbegin")) {
+        ok = z63_wifi_fw_begin(w, parts[1] ?
+                (size_t)g_ascii_strtoull(parts[1], NULL, 0) : 0) == Z63_WIFI_OK;
+    } else if (!strcmp(op, "fwwrite")) {
+        uint8_t payload[8];
+        size_t off = parts[1] ?
+            (size_t)g_ascii_strtoull(parts[1], NULL, 0) : 0;
+        size_t len = parts[2] ?
+            (size_t)g_ascii_strtoull(parts[2], NULL, 0) : 0;
+
+        if (len > sizeof(payload)) {
+            len = sizeof(payload);
+        }
+        memset(payload, 0, sizeof(payload));
+        if (len >= 4) {
+            payload[0] = 1;      /* seal-compatible body [1,0,0,4] */
+            payload[3] = 4;
+        }
+        ok = z63_wifi_fw_write(w, off, payload, len) == Z63_WIFI_OK;
+    } else if (!strcmp(op, "fwvalid")) {
+        ws->fx.valid = parts[1] ?
+            (g_ascii_strtoull(parts[1], NULL, 0) != 0) : true;
+    } else if (!strcmp(op, "fwseal")) {
+        ok = z63_wifi_fw_seal(w) == Z63_WIFI_OK;
+    } else {
+        ok = false;
+    }
+    ws->cmd_count++;
+    ws->last_ok = ok;
+    if (!ok) {
+        error_report("Z63_WIFI: command '%s' not accepted "
+                     "(enabled=%d selected=%d enumerated=%d fw_loaded=%d)",
+                     value, w->enabled ? 1 : 0, w->selected ? 1 : 0,
+                     w->enumerated ? 1 : 0, w->fw_loaded ? 1 : 0);
+        return;
+    }
+    error_report("Z63_WIFI: '%s' -> enabled=%d selected=%d enumerated=%d "
+                 "fw_loaded=%d chip_ready=%d", value, w->enabled ? 1 : 0,
+                 w->selected ? 1 : 0, w->enumerated ? 1 : 0,
+                 w->fw_loaded ? 1 : 0, w->chip_ready ? 1 : 0);
+}
+
+/* --- QOM class glue for the /machine/wifi-step1 child object --- */
+static char *z63_wifi_step1_get_cmd(Object *obj, Error **errp)
+{
+    NikonZ63WifiStep1State *ws = NIKON_Z63_WIFI_STEP1(obj);
+
+    return g_strdup(ws->cmd ? ws->cmd : "");
+}
+
+static void z63_wifi_step1_set_cmd(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63WifiStep1State *ws = NIKON_Z63_WIFI_STEP1(obj);
+
+    g_free(ws->cmd);
+    ws->cmd = g_strdup(value ? value : "");
+    z63_wifi_cmd_apply(ws, value);
+}
+
+static char *z63_wifi_step1_get_status(Object *obj, Error **errp)
+{
+    return z63_wifi_status_str(NIKON_Z63_WIFI_STEP1(obj));
+}
+
+static void z63_wifi_step1_set_status(Object *obj, const char *value,
+                                      Error **errp)
+{
+    (void)obj; (void)value; (void)errp;   /* read-only view */
+}
+
+static void z63_wifi_step1_instance_init(Object *obj)
+{
+    z63_wifi_model_init(NIKON_Z63_WIFI_STEP1(obj));
+}
+
+static void z63_wifi_step1_class_init(ObjectClass *oc, const void *data)
+{
+    object_class_property_add_str(oc, "wifi-step1-cmd",
+                                  z63_wifi_step1_get_cmd,
+                                  z63_wifi_step1_set_cmd);
+    object_class_property_set_description(oc, "wifi-step1-cmd",
+        "Host command port for the Wi-Fi step-1 contract model. Commands: "
+        "init|reset|selftest|claim:<k>:<owner>|send:<k>:<owner>:<dest>:<w0>|"
+        "consume:<k>|reply:<k>|clear:<k>:<ack>:<reply>|release:<k>:<owner>|"
+        "cmd:<cmd>:<arg> (SDIO incl CMD52 reg)|cmd53:<arg>|"
+        "transfer:<arg>:<len>|fwbegin:<len>|fwwrite:<off>:<len>|"
+        "fwvalid:<0|1>|fwseal. See nikon-z63-wifi-step1.h.");
+    object_class_property_add_str(oc, "wifi-step1-status",
+                                  z63_wifi_step1_get_status,
+                                  z63_wifi_step1_set_status);
+    object_class_property_set_description(oc, "wifi-step1-status",
+        "Read-only packed view of the Wi-Fi step-1 contract model: enabled/"
+        "selected/enumerated/fw_loaded/chip_ready, mailbox and firmware-staging "
+        "counters, last contract self-check pass/fail. Synthetic fixtures only.");
+}
+
+static const TypeInfo nikon_z63_wifi_step1_type = {
+    .name = TYPE_NIKON_Z63_WIFI_STEP1,
+    .parent = TYPE_OBJECT,
+    .instance_size = sizeof(NikonZ63WifiStep1State),
+    .instance_init = z63_wifi_step1_instance_init,
+    .class_init = z63_wifi_step1_class_init,
+};
+
+static void nikon_z63_wifi_step1_register_types(void)
+{
+    type_register_static(&nikon_z63_wifi_step1_type);
+}
+type_init(nikon_z63_wifi_step1_register_types)
+
+#include "nikon-z63-vmstate.h"
+
 static void z63_init(MachineState *machine)
 {
     NikonZ63State *s = (NikonZ63State *)machine;
     MemoryRegion *sysmem = get_system_memory();
     int num_cpu = machine->smp.cpus;
+
+    z63_mov_menu_init(&s->mov_menu);
+    object_initialize_child(OBJECT(machine), "wifi-step1",
+                            &s->wifi_step1,
+                            TYPE_NIKON_Z63_WIFI_STEP1);
 
     /* CPUs: Cortex-A53, TCG only. Only CPU0 executes from reset -- the RTOS
      * releases cores 1..3 through the mailbox/release handshake, which is
@@ -4439,9 +5761,9 @@ static void z63_init(MachineState *machine)
     /* The RTOS image window is RAM on the real camera (and the header
      * declares it 128 MiB). Model it as RAM: self-modifying code, the
      * runtime log area and the boot ROM's patched tables all live here. */
-    memory_region_init_rom_device(&s->rom, NULL, &z63_image_window_ops, s,
-                                  "z63-image-window", Z63_ROM_SIZE,
-                           &error_fatal);
+    memory_region_init_rom_device_nomigrate(&s->rom, NULL, &z63_image_window_ops, s,
+                                            "z63-image-window", Z63_ROM_SIZE,
+                                            &error_fatal);
     memory_region_add_subregion(sysmem, Z63_IMAGE_WINDOW_BASE, &s->rom);
 
     /* SNOR_USER on top of the image window: same zeros, but now the board
@@ -4463,7 +5785,7 @@ static void z63_init(MachineState *machine)
                          s->snor_user_file, len, Z63_SNOR_USER_SIZE);
             exit(1);
         }
-        s->snor_data = g_memdup2(buf, len);
+        s->snor_data = (uint8_t *)g_steal_pointer(&buf);
         /* The board cannot tell a real body dump from synthetic framing, so
          * it states the file and says nothing about which it is. The tool
          * that produced it records that, and docs/serial-nor-resources.md
@@ -4473,6 +5795,14 @@ static void z63_init(MachineState *machine)
                      "and how the file was produced.",
                      s->snor_user_file, Z63_SNOR_USER_SIZE);
     }
+    /* snor-user-save=: the output side of the region above. Written out
+     * from the image this run started with, then kept in step with the
+     * erase/program path (z63_snor_user_save_range). */
+    s->snor_save_fd = -1;
+    if (s->snor_user_save) {
+        z63_snor_user_save_open(s);
+    }
+
     memory_region_init_io(&s->snor_user, OBJECT(machine), &z63_snor_user_ops,
                           s, "z63-snor-user", Z63_SNOR_USER_SIZE);
     memory_region_add_subregion_overlap(sysmem, Z63_SNOR_USER_BASE,
@@ -4480,6 +5810,12 @@ static void z63_init(MachineState *machine)
     /* The controller that erases and programs it (nikon-z63-nor.h). */
     z63_nor_init(OBJECT(machine), sysmem, &s->nor, &s->snor_data,
                  Z63_SNOR_USER_BASE - Z63_NOR_FLASH_VA, Z63_SNOR_USER_SIZE);
+
+    /* The controller owns those bytes; give it the write-back, if any. */
+    if (s->snor_save_fd >= 0) {
+        s->nor.save = z63_snor_user_save_range;
+        s->nor.save_opaque = s;
+    }
 
     /* A small scratch page around the boot header in case the boot ROM
      * re-reads it from an SRAM alias; harmless if never touched. */
@@ -4644,10 +5980,10 @@ static void z63_init(MachineState *machine)
                            Z63_EXS1784_BASE, Z63_EXS1784_SIZE, offs,
                            n0 + n1);
     }
-    z63_regwindow_init(OBJECT(machine), sysmem, &s->blk15d8, "BLK-0x15D8",
-                       Z63_BLK15D8_BASE, Z63_BLK15D8_SIZE,
-                       z63_exs15d8_offsets,
-                       ARRAY_SIZE(z63_exs15d8_offsets));
+    z63_ipu_init(&s->ipu, OBJECT(machine), sysmem, s->gic);
+    if (s->ipu_ai_spec && *s->ipu_ai_spec) {
+        z63_ipu_load_bridge(&s->ipu, s->ipu_ai_spec, &error_fatal);
+    }
     memory_region_init_ram(&s->dspmem, NULL, "z63-dsp-mem",
                            Z63_DSPMEM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, Z63_DSPMEM_BASE, &s->dspmem);
@@ -4674,10 +6010,16 @@ static void z63_init(MachineState *machine)
     /* Their mailboxes, and a boot message from each (nikon-z63-dspipc.h). */
     QEMU_BUILD_BUG_ON(ARRAY_SIZE(z63_dspipc) != ARRAY_SIZE(s->dsp1c80));
     z63_dspipc_init(OBJECT(machine), sysmem, s->gic, s->dsp1c80);
+    z63_tl4_ipc_init(OBJECT(machine), sysmem, s->gic, &s->dsp1b80, &s->noc);
 
     s->storage.caps_stub = s->storage_caps_stub;
-    z63_create_storage(&s->storage, OBJECT(machine), sysmem);
+    z63_create_storage(&s->storage, OBJECT(machine), sysmem, &s->dram, &s->buffer_ext, Z63_BUFFER_EXT_BASE, qdev_get_gpio_in(s->gic, Z63_GIC_SPI(100)));
     z63_wlsd_init(OBJECT(machine), sysmem, s->gic, &s->wlsd_vendor);
+    z63_ipcu_init(OBJECT(machine), sysmem, s->gic, &s->ipcu);
+    if (s->li_net || (s->li_hostfwd && *s->li_hostfwd)) {
+        z63_linet_init(OBJECT(machine), sysmem, &s->linet,
+                       s->li_hostfwd, &error_fatal);
+    }
     z63_regwindow_init(OBJECT(machine), sysmem, &s->dev199,
                        "ISP-APB-DEV-0x199", Z63_DEV199_BASE, Z63_DEV199_SIZE,
                        z63_dev199_offsets, ARRAY_SIZE(z63_dev199_offsets));
@@ -4687,18 +6029,14 @@ static void z63_init(MachineState *machine)
                                "STREAM154C", Z63_STRM_BASE, Z63_STRM_SIZE,
                                Z63_STRM_STRIDE, z63_strm_offsets,
                                ARRAY_SIZE(z63_strm_offsets));
-    z63_regwindow_init(OBJECT(machine), sysmem, &s->tenc, "TENC",
-                       Z63_TENC_BASE, Z63_TENC_SIZE, z63_tenc_offsets,
-                       ARRAY_SIZE(z63_tenc_offsets));
-    z63_regwindow_init(OBJECT(machine), sysmem, &s->tenc2, "TENC-2",
-                       Z63_TENC2_BASE, Z63_TENC2_SIZE, z63_tenc2_offsets,
-                       ARRAY_SIZE(z63_tenc2_offsets));
-    z63_regwindow_init(OBJECT(machine), sysmem, &s->tdec, "TDEC",
-                       Z63_TDEC_BASE, Z63_TDEC_SIZE, z63_tdec_offsets,
-                       ARRAY_SIZE(z63_tdec_offsets));
-    z63_regwindow_init(OBJECT(machine), sysmem, &s->tdec2, "TDEC-2",
-                       Z63_TDEC2_BASE, Z63_TDEC2_SIZE, z63_tdec2_offsets,
-                       ARRAY_SIZE(z63_tdec2_offsets));
+    /* Z63-MOV-TENC/TDEC: command-aware windows with firmware W1C and
+     * per-block SPI ownership. No bytes or completion are synthesized. */
+    z63_mov_tenc_init(OBJECT(machine), sysmem, &s->mov_tenc,
+                      qdev_get_gpio_in(s->gic, Z63_GIC_SPI(Z63_SPI_TENC)));
+    z63_mov_tdec_init(OBJECT(machine), sysmem, &s->mov_tdec,
+                      qdev_get_gpio_in(s->gic, Z63_GIC_SPI(Z63_SPI_TDEC)));
+    s->mov_tenc.synth_complete = s->mov_tenc_completion_model;
+    s->mov_tdec.synth_complete = s->mov_tdec_completion_model;
     {
         /* One layout for both blocks; +0x58 is read as one 64-bit load
          * (0x40c74ef4), hence the 64-bit-capable ops. */
@@ -4719,11 +6057,20 @@ static void z63_init(MachineState *machine)
     z63_display_init(OBJECT(machine), sysmem, s->gic, &s->display);
     /* The consumer for that register file: see nikon-z63-scanout.h for the
      * register meanings and for what it refuses to do. */
+    if (s->evf_dump && *s->evf_dump) {
+        s->scanout.evf_dump = g_strdup(s->evf_dump);
+    }
     z63_scanout_init(&s->display, &s->scanout, s->scanout_dump,
                      s->scanout_live);
 
     /* HDMI transmitter: DDC/E-DDC master, packet slots, PHY page.
      * See docs/hdmi-registers.md. */
+    /* DECLARED optional route: source docs leave SPI70/71/72 unresolved.
+     * Never enable this experiment implicitly on existing recipes. */
+    if (s->hdmi_experimental_irq) {
+        s->hdmi.irq = qdev_get_gpio_in(s->gic, Z63_GIC_SPI(71));
+        warn_report("HDMI device_model=synthetic DECLARED IRQ SPI71, HPD bit0");
+    }
     z63_hdmi_init(OBJECT(machine), sysmem, &s->hdmi);
 
     /* DWC3 USB in device mode plus its EXS and PHY glue.
@@ -4751,6 +6098,11 @@ static void z63_init(MachineState *machine)
     }
     s->usb.cfexpress = s->cfexpress;
 
+    /* The SD slot's detect line follows the card that is
+     * really there: the IF_SD drive is what puts one on the
+     * standard host's bus (see z63_sd_host_init). */
+    s->usb.sd_card_present = drive_get(IF_SD, 0, 0) != NULL;
+
     /* The auxiliary pair, register set taken from the driver rather than
      * from the accesses that happened to have been seen. See
      * nikon-z63-aux.h, including why that set is wider than this block. */
@@ -4761,6 +6113,7 @@ static void z63_init(MachineState *machine)
      * is behaviour; see nikon-z63-extint.h. Then the MCU on top of it and
      * of the serial bus. */
     z63_extint_init(OBJECT(machine), sysmem, s->gic, &s->extint);
+    z63_extint_set(&s->extint, Z63_EYE_GPIO_BIT, !s->evf.eye_near);
     z63_touch_init(&s->touch, &s->extint);
     /* The peer on the other end of instances 0/1: either the synthetic one
      * that answers at the transport level (nikon-z63-mcu.h), or the MCU's
@@ -4798,17 +6151,54 @@ static void z63_init(MachineState *machine)
             s->mcu_spi_link = g_new0(struct Z63McuSpiLink, Z63_STM32_SPI_N);
             z63_mcu_spi_peer_setup(s, s->mcu_spi_peer);
         }
+        if (s->mcu_f1r3_keepalive_s && s->mcu_spi_link) {
+            s->mcu_f1r3_timer =
+                timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                             z63_mcu_f1r3_keepalive_tick, s);
+            s->mcu_f1r3_due_ns = 0;   /* set once the real 0x0A has gone out */
+            timer_mod(s->mcu_f1r3_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (uint64_t)s->mcu_f1r3_keepalive_s *
+                      NANOSECONDS_PER_SECOND);
+            error_report("Z63_MCU_F1R3: mcu-f1r3-keepalive=%u s (DECLARED, "
+                         "device_model=synthetic): the model feeds a family 1 "
+                         "route 3 kind 0x0A frame on SPI1 every %u s, at the "
+                         "first moment the MCU is waiting for one",
+                         s->mcu_f1r3_keepalive_s, s->mcu_f1r3_keepalive_s);
+        }
         /* The wires' other half: an MCU output pin changing level is an
          * edge into the EXPEED's EXT_INT block, which is what wakes that
          * side's tasks (z63_wires_pin_out). A wire that only moved the
          * readable bit would be a wire the firmware never notices. */
         s->real_mcu.pin_out = z63_wires_pin_out;
         s->real_mcu.pin_out_opaque = s;
+    s->real_mcu.shutter.on_actuate = z63_on_shutter_actuate;
+    s->real_mcu.shutter.on_actuate_opaque = s;
+        if (s->pwr_wake) {
+            /* Really wire the two lines to the MCU's GPIO: EXPEED port3
+             * bit11 -> MCU PG12 (power-hold in) and MCU PD10 -> EXPEED port3
+             * bit6 (resume out). The board side is PC4 = EXPEED reset and
+             * PE11 = DRAM rail, driven by the model. */
+            char *w = g_strdup_printf("%s+G12=a3:11+D10=a3:6", s->mcu_wires);
+            g_free(s->mcu_wires);
+            s->mcu_wires = w;
+            z63_pwr_mcu_pin(&s->real_mcu, Z63_PWR_PD10_PORT, Z63_PWR_PD10_PIN, false);
+            z63_pwr_mcu_pin(&s->real_mcu, Z63_PWR_PE11_PORT, Z63_PWR_PE11_PIN, true);
+            z63_pwr_mcu_pin(&s->real_mcu, Z63_PWR_PC4_PORT,  Z63_PWR_PC4_PIN,  true);
+            s->pwr.rails = Z63_RAIL_ALL;
+            s->pwr.resume = false;
+            s->pwr.settle_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                               z63_pwr_settle_done, s);
+            s->pwr.boot_settled = true;
+            error_report("Z63_PWR: pwr-wake model enabled: PG12<-a3:11 "
+                         "(power-hold), PD10->a3:6 (resume), PC4=EXPEED reset, "
+                         "PE11=DRAM rail; powered on (rails=all, PC4=1, PD10=0)");
+        }
         /* The top LCD: SPI2's data, and some of those pins
          * (nikon-z63-toplcd.h). */
         z63_toplcd_init(&s->toplcd, s->toplcd_live,
                         &s->real_mcu.gpio[Z63_TOPLCD_READY_PORT],
-                        Z63_TOPLCD_READY_PIN);
+                        Z63_TOPLCD_READY_PIN, s->toplcd_ready_ns);
         z63_stm32_spi_sink(&s->real_mcu, 1, z63_toplcd_byte, &s->toplcd);
     } else if (s->mcu_peer) {
         z63_mcu_init(&s->mcu, &s->sio, &s->extint);
@@ -4818,7 +6208,9 @@ static void z63_init(MachineState *machine)
             qemu_input_handler_register(NULL, &z63_kbd_handler));
     }
     z63_audio_init(&s->audio, &s->sio, s->audio_codec);
+    z63_hotshoe_init(&s->hotshoe);
     z63_sio_sinks(&s->sio, s->sio_sink);
+    z63_ibis_init(&s->ibis, &s->sio, s->ibis_enable);
     /* A synthetic lens on serial instance 3 and pins 41/58, powered and
      * detected through the real MCU when there is one (nikon-z63-lens.h). */
     if (s->lens_on) {
@@ -4828,9 +6220,19 @@ static void z63_init(MachineState *machine)
             exit(1);
         }
         z63_lens_init(&s->lens, &s->sio, &s->extint,
-                      s->real_mcu_built ? &s->real_mcu : NULL);
+                      s->real_mcu_built ? &s->real_mcu : NULL,
+                      s->lens_mount_present);
+        s->lens.on_focus_change = z63_lens_focus_change_cb;
+        s->lens.on_sio4_stream = z63_lens_sio4_stream_cb;
+        s->lens.focus_opaque = s;
+        if (s->lens_profile) {
+            z63_lens_set_profile(&s->lens, s->lens_profile, &error_fatal);
+        }
         if (s->lens_replies) {
             z63_lens_set_replies(&s->lens, s->lens_replies, &error_fatal);
+        }
+        if (s->sensor_focus_link && z63_z9lab) {
+            z63_z9lab_set_focus_link(z63_z9lab, true);
         }
     }
 
@@ -4942,15 +6344,26 @@ static void z63_init(MachineState *machine)
     z63_regwindow_init(OBJECT(machine), sysmem, &s->rszhist, "RSZ-HIST",
                        0x15c00000ULL, 0xc00, NULL, 0);
     s->rszhist.dense = true;
+    memory_region_init_ram(&s->rszhist1, NULL, "z63.rszhist1",
+                           0x10000, &error_fatal);
+    memory_region_add_subregion(sysmem, 0x15c10000ULL, &s->rszhist1);
 
     /* ../z9-qemu's capture models, asked before the windows above where
      * they cover the same addresses. Opt-in; see nikon-z63-z9lab.h. */
-    if (s->z9_capture &&
-        !z63_z9lab_init(OBJECT(machine), s->gic, Z63_DRAM_SIZE, &s->dram,
-                        &s->buffer_ext, s->cfexpress,
-                        s->z9_capture_props, s->z9_capture_raw,
-                        &error_fatal)) {
-        return;
+    if (s->z9_capture) {
+        const char *init_raw = (s->z9_capture_raw && *s->z9_capture_raw)
+                               ? s->z9_capture_raw : s->sensor_image;
+        if (!z63_z9lab_init(OBJECT(machine), s->gic, Z63_DRAM_SIZE, &s->dram,
+                            &s->buffer_ext, s->cfexpress,
+                            s->z9_capture_props, init_raw,
+                            &error_fatal)) {
+            return;
+        }
+        if (s->sensor_image && *s->sensor_image &&
+            init_raw != s->sensor_image) {
+            z63_z9lab_set_sensor_image(z63_z9lab, s->sensor_image,
+                                       &error_fatal);
+        }
     }
 
     /* Register windows in 0x0e000000..0x0e210000 (see z63_win_read). The
@@ -4976,9 +6389,31 @@ static void z63_init(MachineState *machine)
             memory_region_add_subregion(sysmem, w[i].base, &w[i].region);
         }
     }
+    /* S9_STAB2: eg ADC block at 0x0e002000. Model a real conversion so
+     * TEMPSRV's server handler can complete instead of hanging on the
+     * never-signalled completion event 0xa03050b80. Benign synthetic
+     * inputs; raw->degC map is board/firmware-calibrated (unknown). */
+    s->adc_irq = qdev_get_gpio_in(s->gic, Z63_GIC_SPI(0xde - 32));
+    if (!s->adc_input_set) {
+        for (int ai = 0; ai < 4; ai++) {
+            s->adc_input[ai] = 400;
+        }
+    }
+    memory_region_init_io(&s->adc_region, OBJECT(machine), &z63_adc_ops,
+                          s, "z63-adc", 0x48);
+    memory_region_add_subregion_overlap(sysmem, 0x0E002000,
+                                        &s->adc_region, 1);
     z63_hdmac_init(OBJECT(machine), sysmem, s->gic, &s->hdmac,
                    s->emio_e1_words, &s->noc);
+    if (s->audio_in_wav && *s->audio_in_wav) {
+        z63_hdmac_set_audio_in(&s->hdmac, s->audio_in_wav);
+    }
+    if (s->audio_out_wav && *s->audio_out_wav) {
+        z63_hdmac_set_audio_out(&s->hdmac, s->audio_out_wav);
+    }
     z63_imu_init(&s->imu);
+    z63_evf_init(&s->evf);
+    s->evf.eye_near = s->evf_eye;
     z63_i2c_init(OBJECT(machine), sysmem, s->gic, &s->i2c, &z63_bus_endpoint,
                  s);
     s->sio.hdmac = &s->hdmac;
@@ -5040,27 +6475,45 @@ static void z63_init(MachineState *machine)
      * header and the per-CPU redistributor table the boot ROM patches in
      * afterwards are not undone by the ROM loader's reset. */
     if (machine->firmware) {
-        gchar *buf = NULL;
         gsize len = 0;
-        GError *err = NULL;
         uint8_t *ram = memory_region_get_ram_ptr(&s->rom);
+        uint8_t *img_dst = ram + (Z63_IMAGE_LOAD_BASE - Z63_IMAGE_WINDOW_BASE);
+        int fw_fd = open(machine->firmware, O_RDONLY);
+        struct stat fw_st;
 
-        if (!g_file_get_contents(machine->firmware, &buf, &len, &err)) {
+        if (fw_fd < 0 || fstat(fw_fd, &fw_st) < 0) {
             error_report("Z63: cannot read RTOS image '%s': %s",
-                         machine->firmware, err->message);
+                         machine->firmware, strerror(errno));
             exit(1);
         }
+        len = (gsize)fw_st.st_size;
         if (len > Z63_ROM_SIZE - (Z63_IMAGE_LOAD_BASE - Z63_IMAGE_WINDOW_BASE)) {
             error_report("Z63: image '%s' (%zu bytes) does not fit the window",
                          machine->firmware, (size_t)len);
             exit(1);
         }
+        for (gsize off = 0; off < len; ) {
+            ssize_t r = read(fw_fd, img_dst + off, len - off);
+            if (r < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                error_report("Z63: cannot read RTOS image '%s': %s",
+                             machine->firmware, strerror(errno));
+                exit(1);
+            }
+            if (r == 0) {
+                error_report("Z63: short read on RTOS image '%s'",
+                             machine->firmware);
+                exit(1);
+            }
+            off += (gsize)r;
+        }
+        close(fw_fd);
         error_report("Z63: virtual SoC identity at 0x%08" PRIx64 ": "
                      "revision=%u chip-id=%u (declared board choice, "
                      "not measured -- override with -machine soc-revision=N)",
                      (uint64_t)Z63_TOP_BASE, s->soc_revision, s->soc_chip_id);
-
-        memcpy(ram + (Z63_IMAGE_LOAD_BASE - Z63_IMAGE_WINDOW_BASE), buf, len);
         error_report("Z63: loaded %zu bytes at 0x%08" PRIx64
                      ", entry rvbar=0x%08" PRIx64,
                      (size_t)len, (uint64_t)Z63_IMAGE_LOAD_BASE,
@@ -5143,14 +6596,14 @@ static void z63_init(MachineState *machine)
                                  "not placed", w->pa);
                     continue;
                 }
-                memcpy(dram + (w->pa - Z63_DRAM_BASE), buf + img_off, n);
+                memcpy(dram + (w->pa - Z63_DRAM_BASE), img_dst + img_off, n);
                 error_report("Z63: placed image VA 0x%08" PRIx64 "+0x%" PRIx64
                              " at PA 0x%09" PRIx64 " (the loader's job; the "
                              "firmware's initial page tables map it there)",
                              w->va, n, w->pa);
             }
         }
-        g_free(buf);
+        /* firmware loaded directly into img_dst */
         /* Written into the backing, not through the address space: the
          * window is a ROM device now, so an address-space write would be a
          * guest write to NOR and would stop the machine. It is also the
@@ -5168,12 +6621,14 @@ static void z63_init(MachineState *machine)
         error_report("Z63: -bios <eg2010_0200i1.bi> is required");
         exit(1);
     }
+    vmstate_register(NULL, 0, &vmstate_nikon_z63, s);
 }
 
 static void z63_machine_instance_init(Object *obj)
 {
     NikonZ63State *s = NIKON_Z63(obj);
 
+    s->hdmi.edid_extension = true; /* DECLARED 256B HDMI sink profile */
     s->soc_revision = Z63_SOC_REVISION_DEFAULT;
     s->image_in_dram = true;   /* what the loader does on the body */
     s->li_wait_ipc = true;     /* the RTOS boots first on the body */
@@ -5201,6 +6656,8 @@ static void z63_machine_instance_init(Object *obj)
     s->mcu_wires = g_strdup("B12=a3:2+E3=a3:3+D12=a4:3+G6=a4:7"
                             "+F4=a3:12+D7=a3:7");
     s->mcu_spi_peer = g_strdup("1:0+4:1");    /* see Z63McuSpiLink */
+    s->lens_mount_present = true;                /* mount-present= */
+    s->mcu_f1r3_keepalive_s = 0;                /* mcu-f1r3-keepalive= */
     /* The battery's data line idles high (a pulled-up single-wire bus).
      * The MCU's fuel-gauge task (sub_80266A0, event 0x2000 -> sub_80258E8)
      * polls PD13 (pin descriptor at 0x2001A878) every ~10 ms and talks to
@@ -5212,8 +6669,19 @@ static void z63_machine_instance_init(Object *obj)
      * (error 0x1EA7). Nothing answers on the line itself; what the battery
      * would say is a separate matter. Overridable with mcu-pins=. */
     s->mcu_pins = g_strdup("D13=1");
+    s->battery_level = 100;
     s->mcu_rtc = g_strdup("host");
     s->power_off = g_strdup("shutdown");
+    s->pwr_wake = false;
+    s->pwr_debounce = true;
+    s->pwr_resume_force = true;
+    s->pwr.rails = Z63_RAIL_ALL;
+    s->pwr.resume = false;
+    s->pwr.standby = false;
+    s->pwr.cycles = 0;
+    s->pwr.standby_pending = false;
+    s->pwr.boot_settled = true;
+    s->pwr.settle_timer = NULL;
     /* Write-only serial devices (nikon-z63-sio.h): 9 is the rear panel;
      * 8 is the image sensor's control port -- logical serial channel 6
      * (sub_4115B8FC: sub_40C0040C(6)), chip select on the GPIO behind
@@ -5355,6 +6823,22 @@ static void z63_prop_set_snor_user(Object *obj, const char *value,
     s->snor_user_file = g_strdup(value);
 }
 
+static char *z63_prop_get_snor_user_save(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->snor_user_save);
+}
+
+static void z63_prop_set_snor_user_save(Object *obj, const char *value,
+                                        Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->snor_user_save);
+    s->snor_user_save = g_strdup(value);
+}
+
 static bool z63_prop_get_noc_windows(Object *obj, Error **errp)
 {
     return NIKON_Z63(obj)->noc_windows;
@@ -5393,6 +6877,30 @@ static void z63_prop_set_scanout_live(Object *obj, const char *value,
     s->scanout_live = g_strdup(value);
 }
 
+static void z63_prop_get_toplcd_ready_ns(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    uint64_t value = NIKON_Z63(obj)->toplcd.ready_ns;
+    if (!value) value = NIKON_Z63(obj)->toplcd_ready_ns ?: Z63_TOPLCD_READY_NS_DEFAULT;
+    visit_type_uint64(v, name, &value, errp);
+}
+static void z63_prop_set_toplcd_ready_ns(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    uint64_t value;
+    if (!visit_type_uint64(v, name, &value, errp)) return;
+    if (value < 1 || value > 100 * SCALE_MS) {
+        error_setg(errp, "toplcd-ready-ns must be in 1..100000000"); return;
+    }
+    NIKON_Z63(obj)->toplcd_ready_ns = value;
+}
+static char *z63_prop_get_toplcd_content_sha256(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup(s->toplcd.content_sha256 ?: "unavailable:toplcd-live-not-published");
+}
 static char *z63_prop_get_toplcd_live(Object *obj, Error **errp)
 {
     return g_strdup(NIKON_Z63(obj)->toplcd_live);
@@ -5451,6 +6959,22 @@ static void z63_prop_set_cfexpress_card(Object *obj, bool value, Error **errp)
     NIKON_Z63(obj)->usb.cfexpress_card_out = !value;
 }
 
+/* The SD slot's detect line: taking the card out and putting it back is
+ * the one thing about this slot the camera watches for by itself, the same
+ * way cfexpress-card does it above. */
+static bool z63_prop_get_sd_card(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->usb.sd_card_present;
+}
+
+static void z63_prop_set_sd_card(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->usb.sd_card_present = value;
+    /* Keep the storage Present State in step with the EXS detect line
+     * (nikon-z63-usb.h declares the two observations must agree). */
+    NIKON_Z63(obj)->storage.card_present = value;
+}
+
 static bool z63_prop_get_z9_capture(Object *obj, Error **errp)
 {
     return NIKON_Z63(obj)->z9_capture;
@@ -5501,6 +7025,199 @@ static bool z63_prop_get_capsync(Object *obj, Error **errp)
 static void z63_prop_set_capsync(Object *obj, bool value, Error **errp)
 {
     NIKON_Z63(obj)->mcu.capsync = value;
+}
+
+static char *z63_prop_get_ipu_ai_spec(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup(s->ipu.ai_spec ? s->ipu.ai_spec : (s->ipu_ai_spec ? s->ipu_ai_spec : ""));
+}
+
+static void z63_prop_set_ipu_ai_spec(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    g_free(s->ipu_ai_spec);
+    s->ipu_ai_spec = g_strdup(value);
+    if (s->ipu.reply_timer) {
+        z63_ipu_load_bridge(&s->ipu, value, errp);
+    }
+}
+
+static char *z63_prop_get_ipu_state(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return z63_ipu_state_json(&s->ipu);
+}
+
+static char *z63_prop_get_sensor_image(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    if (z63_z9lab) {
+        return z63_z9lab_get_sensor_image(z63_z9lab);
+    }
+    return g_strdup(s->sensor_image ? s->sensor_image : "");
+}
+
+static void z63_prop_set_sensor_image(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    if (z63_z9lab) {
+        if (!z63_z9lab_set_sensor_image(z63_z9lab, value, errp)) {
+            return;
+        }
+    }
+    g_free(s->sensor_image);
+    s->sensor_image = g_strdup(value);
+}
+
+static char *z63_prop_get_sensor_feed_status(Object *obj, Error **errp)
+{
+    return z63_z9lab_get_sensor_status(z63_z9lab);
+}
+
+static char *z63_prop_get_touch_status(Object *obj, Error **errp)
+{
+    return z63_touch_status_json(&NIKON_Z63(obj)->touch);
+}
+
+static char *z63_prop_get_imu_orientation(Object *obj, Error **errp)
+{
+    Z63Imu *m = &NIKON_Z63(obj)->imu;
+    return g_strdup(m->orientation[0] ? m->orientation : "landscape");
+}
+
+static void z63_prop_set_imu_orientation(Object *obj, const char *value,
+                                         Error **errp)
+{
+    z63_imu_set_orientation(&NIKON_Z63(obj)->imu, value, errp);
+}
+
+static char *z63_prop_get_imu_status(Object *obj, Error **errp)
+{
+    return z63_imu_status_json(&NIKON_Z63(obj)->imu);
+}
+
+static char *z63_prop_get_temp_adc(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup_printf("%u:%u:%u:%u", s->adc_input[0], s->adc_input[1],
+                           s->adc_input[2], s->adc_input[3]);
+}
+
+static void z63_prop_set_temp_adc(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    g_auto(GStrv) parts = g_strsplit_set(value ? value : "", ":,", -1);
+    unsigned n = g_strv_length(parts);
+    uint32_t vals[4];
+    if (n != 1 && n != 4) {
+        error_setg(errp, "temp-adc wants v or c0:c1:c2:c3 (0..1023)");
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        unsigned long v;
+        if (qemu_strtoul(parts[i], NULL, 0, &v) || v > 1023) {
+            error_setg(errp, "temp-adc: '%s' not in 0..1023", parts[i]);
+            return;
+        }
+        vals[i] = (uint32_t)v;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        s->adc_input[i] = (n == 1) ? vals[0] : vals[i];
+    }
+    s->adc_input_set = true;
+}
+
+static void z63_prop_get_battery_level(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    uint32_t val = NIKON_Z63(obj)->battery_level;
+    visit_type_uint32(v, name, &val, errp);
+}
+
+static void z63_prop_set_battery_level(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    uint32_t val;
+    if (!visit_type_uint32(v, name, &val, errp)) {
+        return;
+    }
+    if (val > 100) {
+        error_setg(errp, "battery-level: %u is not in 0..100", val);
+        return;
+    }
+    s->battery_level = val;
+    if (s->real_mcu_built) {
+        /* Map 0..100% -> 12-bit ADC scale 1800..3600 on ADC1 ch0 (VBAT sense). */
+        s->real_mcu.adc.input[0][0] = 1800 + (val * 18);
+    }
+}
+
+static bool z63_prop_get_usb_pd(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->usb_pd;
+}
+
+static void z63_prop_set_usb_pd(Object *obj, bool value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    s->usb_pd = value;
+    if (value) {
+        s->usb_cable = true;
+        s->usb_cable_set = true;
+    }
+}
+
+static char *z63_prop_get_mcu_adc(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    if (!s->real_mcu_built) {
+        return g_strdup("");
+    }
+    return g_strdup_printf("1:0=%u,1:1=%u",
+                           s->real_mcu.adc.input[0][0],
+                           s->real_mcu.adc.input[0][1]);
+}
+
+static void z63_prop_set_mcu_adc(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    if (!s->real_mcu_built) {
+        error_setg(errp, "mcu-adc requires mcu-image=");
+        return;
+    }
+    g_auto(GStrv) items = g_strsplit_set(value ? value : "", ",;", -1);
+    for (char **it = items; *it; it++) {
+        unsigned adc = 1, ch = 0, val = 0;
+        if (!**it) { continue; }
+        if (sscanf(*it, "%u:%u=%u", &adc, &ch, &val) != 3 ||
+            adc < 1 || adc > 3 || ch >= 19 || val > 4095) {
+            error_setg(errp, "mcu-adc: '%s' wants <adc 1..3>:<ch 0..18>=<0..4095>", *it);
+            return;
+        }
+        s->real_mcu.adc.input[adc - 1][ch] = val;
+    }
+}
+
+static char *z63_prop_get_power_status(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    uint32_t mode_adc = s->real_mcu_built ? s->real_mcu.adc.input[0][1] : 0;
+    uint32_t vbat_adc = s->real_mcu_built ? s->real_mcu.adc.input[0][0] : 0;
+    return g_strdup_printf(
+        "{\"battery_level\":%u,\"usb_cable\":%s,\"usb_pd\":%s,"
+        "\"temp_adc\":[%u,%u,%u,%u],\"adc_samples\":[%u,%u,%u,%u],"
+        "\"mode_adc\":%u,\"vbat_adc\":%u}",
+        s->battery_level,
+        s->usb_cable ? "true" : "false",
+        s->usb_pd ? "true" : "false",
+        s->adc_input[0], s->adc_input[1], s->adc_input[2], s->adc_input[3],
+        s->adc_samples[0], s->adc_samples[1], s->adc_samples[2], s->adc_samples[3],
+        mode_adc, vbat_adc);
 }
 
 static char *z63_prop_get_imu_mg(Object *obj, Error **errp)
@@ -5584,6 +7301,46 @@ static char *z63_prop_get_mcu_keys(Object *obj, Error **errp)
     return g_strdup(NIKON_Z63(obj)->mcu_keys ? NIKON_Z63(obj)->mcu_keys : "");
 }
 
+static bool z63_lens_mounted(NikonZ63State *s)
+{
+    if (s->real_mcu_built) {
+        return !(z63_stm32_gpio_idr(&s->real_mcu.gpio[6]) & 1);  /* PG0 */
+    }
+    return s->lens_mount_present;
+}
+
+static bool z63_lens_af_on_requested(const char *keys)
+{
+    g_auto(GStrv) fields = g_strsplit_set(keys ? keys : "", ":,", -1);
+
+    for (char **it = fields; *it; it++) {
+        if (!strcmp(*it, "af-on")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool z63_prop_get_mount_present(Object *obj, Error **errp)
+{
+    return z63_lens_mounted(NIKON_Z63(obj));
+}
+
+static void z63_prop_set_mount_present(Object *obj, bool value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    if (s->real_mcu_built) {
+        error_setg(errp, "mount-present follows the real MCU PG0 input");
+        return;
+    }
+    s->lens_mount_present = value;
+    if (s->lens.sio) {
+        s->lens.mount_present = value;
+        z63_lens_power(&s->lens);
+    }
+}
+
 static bool z63_prop_get_lens(Object *obj, Error **errp)
 {
     return NIKON_Z63(obj)->lens_on;
@@ -5600,6 +7357,43 @@ static void z63_prop_set_lens(Object *obj, bool value, Error **errp)
     s->lens_on = value;
 }
 
+static void z63_prop_get_lens_focal_mm(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    uint32_t value = s->lens.optics_valid ? s->lens.focal_mm : 0;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void z63_prop_get_lens_aperture_av12(Object *obj, Visitor *v,
+                                            const char *name, void *opaque,
+                                            Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    uint32_t value = s->lens.optics_valid ? s->lens.aperture_av12 : 0;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static char *z63_prop_get_lens_focus_status(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    if (!z63_lens_mounted(s)) {
+        return g_strdup("no-lens");
+    }
+    if (s->lens.focus_moving) {
+        return g_strdup("searching");
+    }
+    if (s->lens.focus_locked) {
+        return g_strdup("locked");
+    }
+    return g_strdup(z63_lens_af_on_requested(s->mcu_keys) ?
+                    "af-on-requested" : "idle");
+}
+
 static char *z63_prop_get_lens_replies(Object *obj, Error **errp)
 {
     return g_strdup(NIKON_Z63(obj)->lens_replies ?: "");
@@ -5614,6 +7408,127 @@ static void z63_prop_set_lens_replies(Object *obj, const char *value,
     s->lens_replies = g_strdup(value);
     if (s->lens.sio) {                  /* qom-set at run time */
         z63_lens_set_replies(&s->lens, value, errp);
+    }
+}
+
+static double z63_lens_focus_change_cb(void *opaque, int32_t pos, int32_t max,
+                                       uint32_t *frame_idx,
+                                       uint32_t *frame_count)
+{
+    (void)opaque;
+    return z63_z9lab_update_focus(z63_z9lab, pos, max, frame_idx, frame_count);
+}
+
+static char *z63_prop_get_lens_profile(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    if (s->lens.profile_name[0]) {
+        return g_strdup(s->lens.profile_name);
+    }
+    return g_strdup(s->lens_profile ?: "default");
+}
+
+static void z63_prop_set_lens_profile(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    if (s->lens.sio) {
+        if (!z63_lens_set_profile(&s->lens, value, errp)) {
+            return;
+        }
+    }
+    g_free(s->lens_profile);
+    s->lens_profile = g_strdup(value);
+}
+
+static void z63_prop_get_lens_focus_pos(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    int32_t value = NIKON_Z63(obj)->lens.focus_pos;
+    visit_type_int32(v, name, &value, errp);
+}
+
+static void z63_prop_set_lens_focus_pos(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    int32_t value = 0;
+    if (!visit_type_int32(v, name, &value, errp)) {
+        return;
+    }
+    s->lens.focus_locked = false;
+    z63_lens_apply_focus(&s->lens, value, false);
+}
+
+static void z63_prop_get_lens_ring(Object *obj, Visitor *v,
+                                   const char *name, void *opaque,
+                                   Error **errp)
+{
+    int32_t value = (int32_t)NIKON_Z63(obj)->lens.ring_delta;
+    visit_type_int32(v, name, &value, errp);
+}
+
+static void z63_prop_set_lens_ring(Object *obj, Visitor *v,
+                                   const char *name, void *opaque,
+                                   Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    int32_t delta = 0;
+    if (!visit_type_int32(v, name, &delta, errp)) {
+        return;
+    }
+    z63_lens_turn_ring(&s->lens, delta);
+}
+
+static char *z63_prop_get_lens_vr(Object *obj, Error **errp)
+{
+    Z63Lens *l = &NIKON_Z63(obj)->lens;
+    return g_strdup(l->vr_mode == 2 ? "sport" : (l->vr_active ? "normal" : "off"));
+}
+
+static void z63_prop_set_lens_vr(Object *obj, const char *value, Error **errp)
+{
+    z63_lens_set_vr(&NIKON_Z63(obj)->lens, value, errp);
+}
+
+static bool z63_prop_get_lens_af_search(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->lens.focus_locked;
+}
+
+static void z63_prop_set_lens_af_search(Object *obj, bool value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    if (value) {
+        z63_lens_run_af_sweep(&s->lens, errp);
+    } else {
+        s->lens.focus_locked = false;
+    }
+}
+
+static char *z63_prop_get_lens_state(Object *obj, Error **errp)
+{
+    return z63_lens_state_json(&NIKON_Z63(obj)->lens);
+}
+
+static bool z63_prop_get_sensor_focus_link(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    if (z63_z9lab) {
+        return z63_z9lab_get_focus_link(z63_z9lab);
+    }
+    return s->sensor_focus_link;
+}
+
+static void z63_prop_set_sensor_focus_link(Object *obj, bool value,
+                                           Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    s->sensor_focus_link = value;
+    if (z63_z9lab) {
+        z63_z9lab_set_focus_link(z63_z9lab, value);
     }
 }
 
@@ -5647,6 +7562,22 @@ static void z63_prop_set_usbip(Object *obj, const char *value, Error **errp)
     s->usbip = g_strdup(value);
 }
 
+static char *z63_prop_get_usb_tether(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    Z63UsbHost *h = s->usbhost;
+
+    if (!h || !s->usb.ctl) {
+        return g_strdup("none");
+    }
+    return g_strdup_printf(
+        "on_bus=%d ready=%d enumerated=%d client=%d submits=%" PRIu64
+        " bytes_in=%" PRIu64 " bytes_out=%" PRIu64 " vid:pid=%04x:%04x",
+        s->usb.ctl->on_bus, h->ready, h->desc_valid, h->conn != NULL,
+        h->submits, h->bytes_in, h->bytes_out,
+        lduw_le_p(h->dev_desc + 8), lduw_le_p(h->dev_desc + 10));
+}
+
 static char *z63_prop_get_power_off(Object *obj, Error **errp)
 {
     return g_strdup(NIKON_Z63(obj)->power_off);
@@ -5664,6 +7595,59 @@ static void z63_prop_set_power_off(Object *obj, const char *value,
     }
     g_free(s->power_off);
     s->power_off = g_strdup(value);
+}
+
+static bool z63_prop_get_pwr_wake(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->pwr_wake;
+}
+static void z63_prop_set_pwr_wake(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->pwr_wake = value;
+}
+static bool z63_prop_get_pwr_key(Object *obj, Error **errp)
+{
+    return false;   /* write-only trigger */
+}
+static void z63_prop_set_pwr_key(Object *obj, bool value, Error **errp)
+{
+    if (value) {
+        z63_pwr_wake(NIKON_Z63(obj));
+    }
+}
+static bool z63_prop_get_pwr_standby(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->pwr.standby;
+}
+static void z63_prop_set_pwr_standby(Object *obj, bool value, Error **errp)
+{
+    if (value) {
+        z63_pwr_enter_standby(NIKON_Z63(obj), "forced by qom-set pwr-standby");
+    }
+}
+static bool z63_prop_get_pwr_ready(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->pwr.boot_settled;
+}
+static void z63_prop_set_pwr_ready(Object *obj, bool value, Error **errp)
+{
+    (void)obj; (void)value;   /* read-only */
+}
+static bool z63_prop_get_pwr_resume(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->pwr_resume_force;
+}
+static void z63_prop_set_pwr_resume(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->pwr_resume_force = value;
+}
+static bool z63_prop_get_pwr_debounce(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->pwr_debounce;
+}
+static void z63_prop_set_pwr_debounce(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->pwr_debounce = value;
 }
 
 static char *z63_prop_get_mcu_rtc(Object *obj, Error **errp)
@@ -5708,6 +7692,12 @@ static void z63_prop_set_mcu_keys(Object *obj, const char *value,
 {
     NikonZ63State *s = NIKON_Z63(obj);
 
+    /* Do not forward an AF-ON hold that has no lens to service it: return
+     * ENODEV to the caller instead of leaving the guest in its AF wait path. */
+    if (z63_lens_af_on_requested(value) && !z63_lens_mounted(s)) {
+        error_setg(errp, "mcu-keys: AF-ON rejected: no lens mounted (ENODEV)");
+        return;
+    }
     /* Before the machine is built this is the report sent after the boot
      * sequence; afterwards (qom-set) it is sent at once. With the real MCU
      * it is the buttons' levels, applied at once or at machine init. */
@@ -5726,6 +7716,184 @@ static void z63_prop_set_mcu_keys(Object *obj, const char *value,
     }
     g_free(s->mcu_keys);
     s->mcu_keys = g_strdup(value);
+}
+
+static char *z63_prop_get_mov_menu_cmd(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->mov_menu_cmd ? s->mov_menu_cmd : "");
+}
+
+static bool z63_prop_get_mov_tenc_completion(Object *obj, Error **errp)
+{ return NIKON_Z63(obj)->mov_tenc_completion_model; }
+static void z63_prop_set_mov_tenc_completion(Object *obj, bool value,
+                                             Error **errp)
+{ NIKON_Z63(obj)->mov_tenc_completion_model = value; }
+static bool z63_prop_get_mov_tdec_completion(Object *obj, Error **errp)
+{ return NIKON_Z63(obj)->mov_tdec_completion_model; }
+static void z63_prop_set_mov_tdec_completion(Object *obj, bool value,
+                                             Error **errp)
+{ NIKON_Z63(obj)->mov_tdec_completion_model = value; }
+static char *z63_prop_get_mov_tenc_state(Object *obj, Error **errp)
+{
+    Z63MovTenc *d = &NIKON_Z63(obj)->mov_tenc;
+    return g_strdup_printf("{\"synth\":%s,\"writes\":%"PRIu64",\"commands\":%"
+        PRIu64",\"completions\":%"PRIu64",\"synth_completions\":%"PRIu64
+        ",\"pending\":%u,\"command_active\":%s}",
+        d->synth_complete ? "true" : "false", d->writes, d->commands,
+        d->completions, d->synth_completions, d->pending,
+        d->command_active ? "true" : "false");
+}
+static char *z63_prop_get_mov_tdec_state(Object *obj, Error **errp)
+{
+    Z63MovTdec *d = &NIKON_Z63(obj)->mov_tdec;
+    return g_strdup_printf("{\"synth\":%s,\"writes\":%"PRIu64",\"commands\":%"
+        PRIu64",\"completions\":%"PRIu64",\"synth_completions\":%"PRIu64
+        ",\"pending\":%u,\"command_active\":%s}",
+        d->synth_complete ? "true" : "false", d->writes, d->commands,
+        d->completions, d->synth_completions, d->pending,
+        d->command_active ? "true" : "false");
+}
+static char *z63_prop_get_mov_menu_status(Object *obj, Error **errp)
+{
+    struct Z63MovMenu *m = &NIKON_Z63(obj)->mov_menu;
+
+    return g_strdup_printf(
+        "stage=%d;binding=0x%llx;selected=%u;desired=%u;flags=0x%x;"
+        "revision=%u;available=%d;applied=%d;awaiting=%d",
+        (int)m->stage, (unsigned long long)m->binding, m->selected,
+        m->desired, m->flags, m->revision, m->available ? 1 : 0,
+        m->last_select_applied ? 1 : 0, m->awaiting_select_status ? 1 : 0);
+}
+
+static void z63_prop_set_mov_menu_status(Object *obj, const char *value,
+                                         Error **errp)
+{
+    /* Read-only view; accept and ignore a write so qom-get is paired. */
+    (void)obj;
+    (void)value;
+    (void)errp;
+}
+
+static bool z63_mov_menu_reply_name(const char *name, enum Z63MovReply *out)
+{
+    if (!strcmp(name, "ok"))         { *out = Z63_MOV_REPLY_OK;         return true; }
+    if (!strcmp(name, "busy"))       { *out = Z63_MOV_REPLY_BUSY;       return true; }
+    if (!strcmp(name, "deferred"))   { *out = Z63_MOV_REPLY_DEFERRED;   return true; }
+    if (!strcmp(name, "capability")) { *out = Z63_MOV_REPLY_CAPABILITY; return true; }
+    if (!strcmp(name, "state"))      { *out = Z63_MOV_REPLY_STATE;      return true; }
+    return false;
+}
+
+/*
+ * Host-side command port for the ProRes/MOV menu-service state machine in
+ * nikon-z63-mov-menu.h. Nothing in this board's own firmware calls that
+ * helper, so the WIRE_UP here exposes it to QMP: qom-set mov-menu-cmd drives
+ * the reply sequence a real menu service would give, and mov-menu-status
+ * reads the resulting stage/binding/selected back. This is a machine-object
+ * property port, not a guest MMIO register.
+ * Commands: reset | reply:ok | reply:open:<hex binding> |
+ *           reply:status:<selected>:<flags>:<rev> |
+ *           reply:{busy,deferred,capability,state} | select:<grade>
+ */
+static void z63_prop_set_mov_menu_cmd(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    struct Z63MovMenu *m = &s->mov_menu;
+    g_auto(GStrv) parts = NULL;
+    const char *op;
+    bool ok = true;
+
+    g_free(s->mov_menu_cmd);
+    s->mov_menu_cmd = g_strdup(value ? value : "");
+    if (!value || !*value) {
+        return;
+    }
+    parts = g_strsplit(value, ":", 0);
+    op = parts[0];
+
+    if (!strcmp(op, "reset")) {
+        z63_mov_menu_init(m);
+    } else if (!strcmp(op, "select")) {
+        uint32_t grade = parts[1] ?
+            (uint32_t)g_ascii_strtoull(parts[1], NULL, 0) : 0;
+
+        ok = z63_mov_menu_select(m, grade);
+    } else if (!strcmp(op, "reply")) {
+        const char *kind = parts[1] ? parts[1] : "";
+        enum Z63MovReply reply;
+
+        if (!strcmp(kind, "open")) {
+            uint64_t binding = parts[2] ?
+                g_ascii_strtoull(parts[2], NULL, 0) : 0;
+
+            ok = z63_mov_menu_reply(m, Z63_MOV_REPLY_OK, binding, NULL);
+        } else if (!strcmp(kind, "status")) {
+            struct Z63MovStatus st = {
+                .abi = 1u,
+                .bytes = sizeof(st),
+                .grades = Z63_MOV_GRADE_COUNT,
+                .selected = parts[2] ?
+                    (uint32_t)g_ascii_strtoull(parts[2], NULL, 0) : 0,
+                .flags = parts[3] ?
+                    (uint32_t)g_ascii_strtoull(parts[3], NULL, 0) : 0,
+                .movies = 0,
+                .fault = 0,
+                .revision = parts[4] ?
+                    (uint32_t)g_ascii_strtoull(parts[4], NULL, 0) : 0,
+            };
+
+            ok = z63_mov_menu_reply(m, Z63_MOV_REPLY_OK, 0, &st);
+        } else if (z63_mov_menu_reply_name(kind, &reply)) {
+            ok = z63_mov_menu_reply(m, reply, 0, NULL);
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    if (!ok) {
+        error_report("Z63_MOVMENU: command '%s' not accepted "
+                     "(stage=%d selected=%u flags=0x%x available=%d)",
+                     value, (int)m->stage, m->selected, m->flags, m->available);
+        return;
+    }
+    error_report("Z63_MOVMENU: '%s' -> stage=%d binding=0x%llx selected=%u "
+                 "desired=%u flags=0x%x available=%d applied=%d",
+                 value, (int)m->stage, (unsigned long long)m->binding,
+                 m->selected, m->desired, m->flags, m->available ? 1 : 0,
+                 m->last_select_applied ? 1 : 0);
+}
+
+static char *z63_prop_get_wifi_cmd(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->wifi_step1.cmd ? s->wifi_step1.cmd : "");
+}
+
+static void z63_prop_set_wifi_cmd(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    g_free(s->wifi_step1.cmd);
+    s->wifi_step1.cmd = g_strdup(value ? value : "");
+    z63_wifi_cmd_apply(&s->wifi_step1, value);
+}
+
+static char *z63_prop_get_wifi_status(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return z63_wifi_status_str(&s->wifi_step1);
+}
+
+static void z63_prop_set_wifi_status(Object *obj, const char *value,
+                                     Error **errp)
+{
+    (void)obj; (void)value; (void)errp;   /* read-only view */
 }
 
 static char *z63_prop_get_sio_sink(Object *obj, Error **errp)
@@ -5750,6 +7918,366 @@ static bool z63_prop_get_audio_codec(Object *obj, Error **errp)
 static void z63_prop_set_audio_codec(Object *obj, bool value, Error **errp)
 {
     NIKON_Z63(obj)->audio_codec = value;
+}
+
+static char *z63_prop_get_audio_status(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    Z63Audio *a = &s->audio;
+    Z63PerAudio *pa = &s->per_audio;
+    Z63Hdmac *h = &s->hdmac;
+    unsigned lpcm_len = pa->lpcm ? pa->lpcm->len : 0;
+    unsigned tx_len = h->audio_tx_pcm ? h->audio_tx_pcm->len : 0;
+    const char *in_mode = h->audio_in_mode == Z63_AUDIO_IN_SINE ? "sine" :
+                          h->audio_in_mode == Z63_AUDIO_IN_WAV ? "wav" : "silence";
+
+    return g_strdup_printf(
+        "attached=%d;selected=%d;cs_edges=%" PRIu64 ";writes=%" PRIu64
+        ";reads=%" PRIu64 ";stray=%" PRIu64 ";last_reg=0x%04x;last_val=0x%04x"
+        ";reg000f=0x%04x;reg000e=0x%04x"
+        ";per_audio_configured=%d;per_audio_enabled=%d;per_audio_realized=%d"
+        ";per_audio_blocks=%" PRIu64 ";per_audio_frames=%" PRIu64
+        ";per_audio_bytes=%" PRIu64 ";per_audio_lpcm_bytes=%u"
+        ";per_audio_rejected=%" PRIu64
+        ";hdmac_rx_blocks=%" PRIu64 ";hdmac_rx_bytes=%" PRIu64
+        ";hdmac_tx_blocks=%" PRIu64 ";hdmac_tx_bytes=%" PRIu64
+        ";audio_in_mode=%s;audio_out_bytes=%u",
+        a->attached ? 1 : 0, a->selected ? 1 : 0, a->cs_edges, a->writes,
+        a->reads, a->stray, a->last_reg, a->last_val,
+        a->regs[0x000f], a->regs[0x000e],
+        pa->configured ? 1 : 0, pa->enabled ? 1 : 0, pa->realized ? 1 : 0,
+        pa->blocks, pa->frames, pa->bytes_read, lpcm_len, pa->rejected,
+        h->audio_blocks, h->audio_rx_bytes,
+        h->audio_tx_blocks, h->audio_tx_bytes, in_mode, tx_len);
+}
+
+static char *z63_prop_get_audio_in_wav(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup(s->audio_in_wav ? s->audio_in_wav : "");
+}
+
+static void z63_prop_set_audio_in_wav(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    g_free(s->audio_in_wav);
+    s->audio_in_wav = g_strdup(value ? value : "");
+    if (!z63_hdmac_set_audio_in(&s->hdmac, s->audio_in_wav)) {
+        error_setg(errp, "audio-in-wav '%s' failed to load", s->audio_in_wav);
+    }
+}
+
+static char *z63_prop_get_audio_out_wav(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup(s->audio_out_wav ? s->audio_out_wav : "");
+}
+
+static void z63_prop_set_audio_out_wav(Object *obj, const char *value,
+                                       Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    g_free(s->audio_out_wav);
+    s->audio_out_wav = g_strdup(value ? value : "");
+    z63_hdmac_set_audio_out(&s->hdmac, s->audio_out_wav);
+}
+
+static char *z63_prop_get_per_audio_cmd(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    return g_strdup(s->per_audio_cmd ? s->per_audio_cmd : "");
+}
+
+static void z63_prop_set_per_audio_cmd(Object *obj, const char *value,
+                                       Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    g_auto(GStrv) parts = NULL;
+    const char *op;
+    bool ok = false;
+
+    g_free(s->per_audio_cmd);
+    s->per_audio_cmd = g_strdup(value ? value : "");
+    if (!value || !*value) {
+        return;
+    }
+    parts = g_strsplit(value, ":", 0);
+    op = parts[0];
+    if (!strcmp(op, "reset")) {
+        z63_per_audio_reset(&s->per_audio);
+        ok = true;
+    } else if (!strcmp(op, "configure") && parts[1] && parts[2]) {
+        hwaddr base = (hwaddr)g_ascii_strtoull(parts[1], NULL, 0);
+        uint64_t size = (uint64_t)g_ascii_strtoull(parts[2], NULL, 0);
+        bool en = parts[3] ? (g_ascii_strtoull(parts[3], NULL, 0) != 0) : true;
+        ok = z63_per_audio_configure(&s->per_audio, base, size, en);
+        if (ok) {
+            z63_per_audio_realize(&s->per_audio);
+        }
+    } else if (!strcmp(op, "consume") && parts[1] && parts[2]) {
+        uint64_t local = (uint64_t)g_ascii_strtoull(parts[1], NULL, 0);
+        uint32_t frames = (uint32_t)g_ascii_strtoull(parts[2], NULL, 0);
+        ok = z63_per_audio_consume_le32(&s->per_audio, local, frames);
+    } else if (!strcmp(op, "export") && parts[1]) {
+        ok = z63_per_audio_export_wav(&s->per_audio, value + 7);
+    }
+    if (!ok) {
+        error_setg(errp, "per-audio-cmd '%s' rejected", value);
+    }
+}
+
+static bool z63_prop_get_evf_eye(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->evf.eye_near;
+}
+
+static void z63_prop_set_evf_eye(Object *obj, bool value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    bool was = s->evf.eye_near;
+
+    s->evf_eye = value;
+    s->evf.eye_near = value;
+    if (was != value) {
+        s->evf.transitions++;
+        s->evf.extint_edges++;
+    }
+    z63_extint_set(&s->extint, Z63_EYE_GPIO_BIT, !value);
+    error_report("Z63_EVF: eye_near=%d (GPIO P3.%u=%u, EXT_INT_%u, PS_DATA=0x%04x)",
+                 value ? 1 : 0, Z63_EYE_GPIO_BIT, !value ? 1 : 0,
+                 Z63_EYE_GPIO_BIT, z63_evf_ps_data(&s->evf));
+}
+
+static char *z63_prop_get_evf_dump(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup(s->evf_dump ? s->evf_dump : "");
+}
+
+static void z63_prop_set_evf_dump(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    g_free(s->evf_dump);
+    s->evf_dump = g_strdup(value ? value : "");
+    g_free(s->scanout.evf_dump);
+    g_free(s->scanout.evf_dump_tmp);
+    s->scanout.evf_dump = (value && *value) ? g_strdup(value) : NULL;
+    s->scanout.evf_dump_tmp = NULL;
+}
+
+static char *z63_prop_get_evf_status(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    Z63EvfEye *e = &s->evf;
+    uint32_t *u0 = s->display.unit_regs[0];
+    uint32_t *u1 = s->display.unit_regs[1];
+    unsigned m0 = u0[Z63_DISP_R_OUTMODE / 4] & 1u;
+    unsigned m1 = u1[Z63_DISP_R_OUTMODE / 4] & 1u;
+
+    return g_strdup_printf(
+        "eye_near=%d;gpio_level=%d;ps_data=0x%04x;i2c_writes=%" PRIu64
+        ";i2c_reads=%" PRIu64 ";transitions=%" PRIu64 ";extint_edges=%" PRIu64
+        ";active_unit=%u;u1_mode=%u;u0_w=%u;u0_h=%u;u0_cmd=%u"
+        ";u1_w=%u;u1_h=%u;u1_cmd0=%u;u1_cmd1=%u"
+        ";evf_frames=%" PRIu64 ";lcd_frames=%" PRIu64,
+        e->eye_near ? 1 : 0, !e->eye_near ? 1 : 0, z63_evf_ps_data(e),
+        e->i2c_writes, e->i2c_reads, e->transitions, e->extint_edges,
+        s->scanout.unit, m1,
+        u0[(m0 ? Z63_DISP_R_W1 : Z63_DISP_R_W0) / 4],
+        u0[(m0 ? Z63_DISP_R_H1 : Z63_DISP_R_H0) / 4],
+        u0[(m0 ? 0x1280 : 0x1200) / 4] & 3u,
+        u1[(m1 ? Z63_DISP_R_W1 : Z63_DISP_R_W0) / 4],
+        u1[(m1 ? Z63_DISP_R_H1 : Z63_DISP_R_H0) / 4],
+        u1[0x1200 / 4] & 3u,
+        u1[0x1280 / 4] & 3u,
+        s->scanout.evf_frames, s->scanout.lcd_frames);
+}
+
+static bool z63_prop_get_ibis(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->ibis_enable;
+}
+
+static void z63_prop_set_ibis(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->ibis_enable = value;
+}
+
+static char *z63_prop_get_ibis_cmd(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup(s->ibis_cmd ? s->ibis_cmd : "");
+}
+
+static void z63_prop_set_ibis_cmd(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    Z63Ibis *b = &s->ibis;
+    g_auto(GStrv) parts = NULL;
+    bool ok = false;
+
+    g_free(s->ibis_cmd);
+    s->ibis_cmd = g_strdup(value ? value : "");
+    if (!value || !*value) {
+        return;
+    }
+    parts = g_strsplit(value, ":", 0);
+    if (!strcmp(parts[0], "reset")) {
+        z63_ibis_reset(b);
+        ok = true;
+    } else if (!strcmp(parts[0], "mode") && parts[1]) {
+        if (!strcmp(parts[1], "off")) { b->mode = Z63_IBIS_MODE_OFF; ok = true; }
+        else if (!strcmp(parts[1], "normal")) { b->mode = Z63_IBIS_MODE_NORMAL; ok = true; }
+        else if (!strcmp(parts[1], "sport")) { b->mode = Z63_IBIS_MODE_SPORT; ok = true; }
+    } else if (!strcmp(parts[0], "lock") && parts[1]) {
+        b->locked = g_ascii_strtoll(parts[1], NULL, 0) != 0;
+        ok = true;
+    } else if (!strcmp(parts[0], "shift") && parts[1] && parts[2] && parts[3]) {
+        b->shift_x_um = (int32_t)g_ascii_strtoll(parts[1], NULL, 0);
+        b->shift_y_um = (int32_t)g_ascii_strtoll(parts[2], NULL, 0);
+        b->roll_mdeg = (int32_t)g_ascii_strtoll(parts[3], NULL, 0);
+        if (parts[4] && parts[5]) {
+            b->pitch_um = (int32_t)g_ascii_strtoll(parts[4], NULL, 0);
+            b->yaw_um = (int32_t)g_ascii_strtoll(parts[5], NULL, 0);
+        }
+        ok = true;
+    }
+    if (!ok) {
+        error_setg(errp, "ibis-cmd '%s' rejected", value);
+    }
+}
+
+static char *z63_prop_get_ibis_status(Object *obj, Error **errp)
+{
+    Z63Ibis *b = &NIKON_Z63(obj)->ibis;
+    const char *mstr = b->mode == Z63_IBIS_MODE_SPORT ? "sport" :
+                       b->mode == Z63_IBIS_MODE_NORMAL ? "normal" : "off";
+    return g_strdup_printf(
+        "attached=%d;power=%d;mode=%s;locked=%d;frames=%" PRIu64
+        ";words=%" PRIu64 ";last_cmd=0x%04x;last_sub=0x%04x"
+        ";shift_x_um=%d;shift_y_um=%d;roll_mdeg=%d;pitch_um=%d;yaw_um=%d",
+        b->attached ? 1 : 0, b->power_on ? 1 : 0, mstr, b->locked ? 1 : 0,
+        b->frames, b->words, b->last_cmd, b->last_sub,
+        b->shift_x_um, b->shift_y_um, b->roll_mdeg, b->pitch_um, b->yaw_um);
+}
+
+static char *z63_prop_get_hotshoe_cmd(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup(s->hotshoe_cmd ? s->hotshoe_cmd : "");
+}
+
+static void z63_prop_set_hotshoe_cmd(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    Z63Hotshoe *f = &s->hotshoe;
+    g_auto(GStrv) parts = NULL;
+    bool ok = false;
+
+    g_free(s->hotshoe_cmd);
+    s->hotshoe_cmd = g_strdup(value ? value : "");
+    if (!value || !*value) {
+        return;
+    }
+    parts = g_strsplit(value, ":", 0);
+    if (!strcmp(parts[0], "reset")) {
+        z63_hotshoe_reset(f);
+        ok = true;
+    } else if (!strcmp(parts[0], "attach")) {
+        f->attached = true;
+        f->ready_pin = true;
+        f->state = Z63_FLASH_READY;
+        if (parts[1] && *parts[1]) {
+            g_strlcpy(f->model, parts[1], sizeof(f->model));
+        }
+        ok = true;
+    } else if (!strcmp(parts[0], "detach")) {
+        f->attached = false;
+        f->ready_pin = false;
+        f->state = Z63_FLASH_DETACHED;
+        ok = true;
+    } else if (!strcmp(parts[0], "mode") && parts[1]) {
+        if (!strcmp(parts[1], "front")) { f->sync_mode = Z63_SYNC_FRONT; ok = true; }
+        else if (!strcmp(parts[1], "rear")) { f->sync_mode = Z63_SYNC_REAR; ok = true; }
+        else if (!strcmp(parts[1], "fp")) { f->sync_mode = Z63_SYNC_FP_HSS; ok = true; }
+        else if (!strcmp(parts[1], "redeye")) { f->sync_mode = Z63_SYNC_RED_EYE; ok = true; }
+    } else if (!strcmp(parts[0], "comp") && parts[1]) {
+        int32_t v = (int32_t)g_ascii_strtoll(parts[1], NULL, 0);
+        if (v >= -30 && v <= 30) {
+            f->ttl_comp_ev10 = v;
+            ok = true;
+        }
+    } else if (!strcmp(parts[0], "preflash")) {
+        ok = z63_hotshoe_preflash(f);
+    } else if (!strcmp(parts[0], "fire")) {
+        ok = z63_hotshoe_fire(f);
+    }
+    if (!ok) {
+        error_setg(errp, "hotshoe-cmd '%s' rejected", value);
+    }
+}
+
+static char *z63_prop_get_hotshoe_status(Object *obj, Error **errp)
+{
+    Z63Hotshoe *f = &NIKON_Z63(obj)->hotshoe;
+    const char *sstr = f->state == Z63_FLASH_READY ? "ready" :
+                       f->state == Z63_FLASH_PREFLASH ? "preflash" :
+                       f->state == Z63_FLASH_FIRED ? "fired" :
+                       f->state == Z63_FLASH_CHARGING ? "charging" : "detached";
+    const char *mstr = f->sync_mode == Z63_SYNC_REAR ? "rear" :
+                       f->sync_mode == Z63_SYNC_FP_HSS ? "fp" :
+                       f->sync_mode == Z63_SYNC_RED_EYE ? "redeye" : "front";
+    return g_strdup_printf(
+        "attached=%d;ready=%d;state=%s;model=%s;sync_mode=%s;ttl_comp_ev10=%d"
+        ";guide_number=%u;last_power_permille=%u;preflashes=%" PRIu64
+        ";main_flashes=%" PRIu64 ";ttl_exchanges=%" PRIu64 ";last_sync_ns=%" PRId64,
+        f->attached ? 1 : 0, f->ready_pin ? 1 : 0, sstr, f->model, mstr,
+        f->ttl_comp_ev10, f->guide_number, f->last_power_permille,
+        f->preflashes, f->main_flashes, f->ttl_exchanges, f->last_sync_ns);
+}
+
+static char *z63_prop_get_shutter_status(Object *obj, Error **errp)
+{
+    Z63Stm32 *m = &NIKON_Z63(obj)->real_mcu;
+    static const char *const cnames[] = {
+        "cocked", "front_travel", "exposing", "rear_travel", "resetting"
+    };
+    const char *cname = m->shutter.curtain_state < ARRAY_SIZE(cnames)
+                            ? cnames[m->shutter.curtain_state] : "unknown";
+    uint8_t pins = z63_shutter_pins[m->shutter.pos & 3];
+    return g_strdup_printf(
+        "pos=%u;dir=%d;steps=%" PRIu64 ";actuations=%" PRIu64
+        ";curtain=%s;pc6=%u;pc7=%u;ccr1=%u;ccr3=%u"
+        ";front_ns=%" PRId64 ";rear_ns=%" PRId64 ";exposure_ns=%" PRId64,
+        m->shutter.pos, m->shutter.dir, m->shutter.steps, m->shutter.actuations,
+        cname, pins & 1u, (pins >> 1) & 1u,
+        m->shutter.last_ccr1, m->shutter.last_ccr3,
+        m->shutter.front_curtain_ns, m->shutter.rear_curtain_ns,
+        m->shutter.last_exposure_ns);
+}
+
+static char *z63_prop_get_hdmi_status(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    Z63Hdmi *h = &s->hdmi;
+    uint32_t *tx = &h->regs[(Z63_HDMI_PAGE_TX * 0x1000) / 4];
+
+    return g_strdup_printf(
+        "initialized=%d;connected=%d;hpd=%d;edid_len=%u;irq_enabled=%d"
+        ";mmio_reads=%" PRIu64 ";mmio_writes=%" PRIu64
+        ";hpd_reads=%" PRIu64 ";hpd_edges=%" PRIu64
+        ";ddc_cmds=%" PRIu64 ";ddc_ok=%" PRIu64 ";ddc_fail=%" PRIu64
+        ";edid_reads=%" PRIu64 ";scdc_reads=%" PRIu64 ";scdc_writes=%" PRIu64
+        ";irq_asserts=%" PRIu64 ";stat0=0x%08x;stat1=0x%08x",
+        h->initialized ? 1 : 0, h->connected ? 1 : 0, h->hpd ? 1 : 0,
+        h->edid_len, h->irq ? 1 : 0,
+        h->mmio_reads, h->mmio_writes, h->hpd_reads, h->hpd_edges,
+        h->ddc_cmds, h->ddc_ok, h->ddc_fail,
+        h->edid_reads, h->scdc_reads, h->scdc_writes,
+        h->irq_asserts, tx[Z63_HDMI_IRQ_A_STAT0 / 4],
+        tx[Z63_HDMI_IRQ_A_STAT1 / 4]);
 }
 
 static bool z63_prop_get_storage_caps_stub(Object *obj, Error **errp)
@@ -5785,6 +8313,87 @@ static void z63_prop_set_li_wait_ipc(Object *obj, bool value, Error **errp)
     NikonZ63State *s = NIKON_Z63(obj);
 
     s->li_wait_ipc = value;
+}
+
+static bool z63_prop_get_li_net(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->li_net;
+}
+
+static void z63_prop_set_li_net(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->li_net = value;
+}
+
+static char *z63_prop_get_li_hostfwd(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup(s->li_hostfwd ? s->li_hostfwd : "");
+}
+
+static void z63_prop_set_li_hostfwd(Object *obj, const char *value, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    g_free(s->li_hostfwd);
+    s->li_hostfwd = g_strdup(value);
+}
+
+static char *z63_prop_get_li_net_status(Object *obj, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+    return g_strdup_printf(
+        "enabled=%d guest_up=%d l2=%d tx_pkts=%" PRIu64 " rx_pkts=%" PRIu64
+        " tcp_accepts=%" PRIu64 " udp_fwds=%" PRIu64
+        " ipcu_tx=%" PRIu64 " ipcu_ack=%" PRIu64,
+        s->linet.enabled ? 1 : 0, s->linet.guest_up ? 1 : 0,
+        s->linet.l2_mode ? 1 : 0,
+        s->linet.tx_pkts, s->linet.rx_pkts,
+        s->linet.tcp_accepts, s->linet.udp_fwds,
+        s->ipcu.tx_count, s->ipcu.ack_count);
+}
+
+/* S2_D12 synthetic sink properties. Connected is hot-pluggable; other
+ * capabilities are immutable once MMIO is initialized. */
+static bool z63_prop_get_hdmi_connected(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->hdmi.connected;
+}
+
+static void z63_prop_set_hdmi_connected(Object *obj, bool v, Error **errp)
+{
+    z63_hdmi_set_connected(&NIKON_Z63(obj)->hdmi, v);
+}
+
+static bool z63_prop_get_hdmi_extension(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->hdmi.edid_extension;
+}
+
+static void z63_prop_set_hdmi_extension(Object *obj, bool v, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    if (s->hdmi.initialized) {
+        error_setg(errp, "hdmi-edid-extension is immutable after init");
+        return;
+    }
+    s->hdmi.edid_extension = v;
+}
+
+static bool z63_prop_get_hdmi_irq(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->hdmi_experimental_irq;
+}
+
+static void z63_prop_set_hdmi_irq(Object *obj, bool v, Error **errp)
+{
+    NikonZ63State *s = NIKON_Z63(obj);
+
+    if (s->hdmi.initialized) {
+        error_setg(errp, "hdmi-experimental-irq is immutable after init");
+        return;
+    }
+    s->hdmi_experimental_irq = v;
 }
 
 static bool z63_prop_get_gfx_skip(Object *obj, Error **errp)
@@ -5839,6 +8448,31 @@ static void z63_prop_set_mcu_image(Object *obj, const char *value, Error **errp)
 
     g_free(s->mcu_image);
     s->mcu_image = g_strdup(value);
+}
+
+static void z63_prop_get_f1r3_keepalive(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    uint32_t value = NIKON_Z63(obj)->mcu_f1r3_keepalive_s;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void z63_prop_set_f1r3_keepalive(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value > 60) {
+        error_setg(errp, "mcu-f1r3-keepalive: %u is not in 0..60 s", value);
+        return;
+    }
+    NIKON_Z63(obj)->mcu_f1r3_keepalive_s = value;
 }
 
 static char *z63_prop_get_mcu_spi_peer(Object *obj, Error **errp)
@@ -6002,6 +8636,19 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "z63-tools/snor_user_extract.py instead takes the real content out "
         "of a full NOR dump, which is per-unit data from a particular body. "
         "This board cannot tell the two apart; the tools record which.");
+    object_class_property_add_str(oc, "snor-user-save",
+                                  z63_prop_get_snor_user_save,
+                                  z63_prop_set_snor_user_save);
+    object_class_property_set_description(oc, "snor-user-save",
+        "A file to keep the SNOR_USER body in. The board writes it out in "
+        "full at machine start, from whatever -machine snor-user= supplied, "
+        "and then writes back every completed erase and page program, so "
+        "what the firmware saves survives the run and the file can be handed "
+        "back as -machine snor-user= for a second boot. snor-user= is the "
+        "input side and is never written; this one is the output side, and "
+        "when both are given the file is rewritten from that image. Unset by "
+        "default, which keeps the previous behaviour exactly: the region is "
+        "never written back.");
     object_class_property_add_str(oc, "nand", z63_prop_get_nand,
                                   z63_prop_set_nand);
     object_class_property_set_description(oc, "nand",
@@ -6035,6 +8682,17 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "Keep the composed scanout frame, every frame, in this file for a "
         "viewer in another process to map (layout in nikon-z63-scanout.h; "
         "the z63ui repository reads it). Host-side only, like scanout-dump.");
+    object_class_property_add(oc, "toplcd-ready-ns", "uint64",
+                              z63_prop_get_toplcd_ready_ns,
+                              z63_prop_set_toplcd_ready_ns, NULL, NULL);
+    object_class_property_set_description(oc, "toplcd-ready-ns",
+        "DECLARED synthetic delay in nanoseconds from PD11 pulse end to PD1 "
+        "ready release; default 5000000. Not measured panel behavior.");
+    object_class_property_add_str(oc, "toplcd-content-sha256",
+                                  z63_prop_get_toplcd_content_sha256, NULL);
+    object_class_property_set_description(oc, "toplcd-content-sha256",
+        "Read-only SHA-256 of latest complete 128x128 little-endian "
+        "0x00RRGGBB toplcd-live pixel payload; unavailable until published.");
     object_class_property_add_str(oc, "toplcd-live",
                                   z63_prop_get_toplcd_live,
                                   z63_prop_set_toplcd_live);
@@ -6083,6 +8741,17 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "the card itself as an NVMe device on that port: -drive "
         "if=none,id=cf,file=<image>,format=raw -device "
         "nvme,drive=cf,serial=<s>,bus=dw-pcie,addr=0. Needs z9-capture=on.");
+    object_class_property_add_bool(oc, "sd-card",
+                                   z63_prop_get_sd_card,
+                                   z63_prop_set_sd_card);
+    object_class_property_set_description(oc, "sd-card",
+        "Whether the SD slot's detect line (EXS index 3, bit 0, active low) "
+        "says a card is in it. Defaults to the same answer as the IF_SD "
+        "drive, which is also what decides whether the standard host at "
+        "0x17820000 has a card on its bus; qom-set /machine sd-card false "
+        "takes the card out and true puts it back, which is what the "
+        "camera's card-detect service polls for. The card device itself is "
+        "left alone.");
     object_class_property_add_bool(oc, "cfexpress-card",
                                    z63_prop_get_cfexpress_card,
                                    z63_prop_set_cfexpress_card);
@@ -6106,6 +8775,63 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "The NZ9RAW1 Bayer file the z9-capture statistics and RAW pipeline "
         "read (z63-tools/make_raw.py writes a synthetic test pattern). An "
         "input chosen for the run, not a sensor model.");
+    object_class_property_add_str(oc, "ipu-ai-spec",
+                                  z63_prop_get_ipu_ai_spec,
+                                  z63_prop_set_ipu_ai_spec);
+    object_class_property_set_description(oc, "ipu-ai-spec",
+        "IPU e7-bird-network bridge spec: <lib.so>|<eg2010_0200i1.bi>|<plan.bin>");
+    object_class_property_add_str(oc, "ipu-state",
+                                  z63_prop_get_ipu_state, NULL);
+    object_class_property_set_description(oc, "ipu-state",
+        "Read-only JSON telemetry for IPU 0x15d80000 and e7-bird-network inference");
+    object_class_property_add_str(oc, "sensor-image",
+                                  z63_prop_get_sensor_image,
+                                  z63_prop_set_sensor_image);
+    object_class_property_set_description(oc, "sensor-image",
+        "Real image or frame sequence for the virtual sensor (PPM/PNG/JPEG/NZ9RAW1, "
+        "comma-separated list, or directory; optional @stride). Live-swappable via qom-set.");
+    object_class_property_add_str(oc, "sensor-feed-status",
+                                  z63_prop_get_sensor_feed_status, NULL);
+    object_class_property_set_description(oc, "sensor-feed-status",
+        "Read-only JSON status of the virtual sensor image/sequence feed.");
+    object_class_property_add_str(oc, "touch-status",
+                                  z63_prop_get_touch_status, NULL);
+    object_class_property_set_description(oc, "touch-status",
+        "Read-only JSON status of the rear touchscreen controller.");
+    object_class_property_add_str(oc, "imu-orientation",
+                                  z63_prop_get_imu_orientation,
+                                  z63_prop_set_imu_orientation);
+    object_class_property_set_description(oc, "imu-orientation",
+        "Camera IMU orientation preset (landscape|portrait-cw|portrait-ccw|upside-down) "
+        "or pitch:roll degrees; updates accelerometer mg immediately.");
+    object_class_property_add_str(oc, "imu-status",
+                                  z63_prop_get_imu_status, NULL);
+    object_class_property_set_description(oc, "imu-status",
+        "Read-only JSON status of the IMU posture sensor.");
+    object_class_property_add_str(oc, "temp-adc",
+                                  z63_prop_get_temp_adc,
+                                  z63_prop_set_temp_adc);
+    object_class_property_set_description(oc, "temp-adc",
+        "EXPEED TEMPSRV ADC10 input counts: single value or c0:c1:c2:c3 (0..1023).");
+    object_class_property_add(oc, "battery-level", "uint32",
+                              z63_prop_get_battery_level,
+                              z63_prop_set_battery_level, NULL, NULL);
+    object_class_property_set_description(oc, "battery-level",
+        "Synthetic battery state of charge 0..100%; live-settable via qom-set.");
+    object_class_property_add_bool(oc, "usb-pd",
+                                   z63_prop_get_usb_pd,
+                                   z63_prop_set_usb_pd);
+    object_class_property_set_description(oc, "usb-pd",
+        "USB-PD power delivery active (also asserts usb-cable VBUS when on).");
+    object_class_property_add_str(oc, "mcu-adc",
+                                  z63_prop_get_mcu_adc,
+                                  z63_prop_set_mcu_adc);
+    object_class_property_set_description(oc, "mcu-adc",
+        "Inject STM32 MCU ADC1..3 channel levels: <adc>:<ch>=<0..4095>.");
+    object_class_property_add_str(oc, "power-status",
+                                  z63_prop_get_power_status, NULL);
+    object_class_property_set_description(oc, "power-status",
+        "Read-only JSON status of battery, USB-PD, TEMPSRV ADC, and mode dial ADC.");
     object_class_property_add_str(oc, "imu-mg",
                                   z63_prop_get_imu_mg,
                                   z63_prop_set_imu_mg);
@@ -6138,6 +8864,29 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "0. A declared test input, not a measurement.");
     object_class_property_add_bool(oc, "lens", z63_prop_get_lens,
                                    z63_prop_set_lens);
+    object_class_property_add_bool(oc, "mount-present",
+                                   z63_prop_get_mount_present,
+                                   z63_prop_set_mount_present);
+    object_class_property_set_description(oc, "mount-present",
+        "Whether a lens is on the mount. With no real MCU this is a settable, "
+        "two-state synthetic input (default on); with mcu-image= it reads "
+        "PG0 and cannot be overridden here. The lens peer follows this state.");
+    object_class_property_add(oc, "lens-focal-mm", "uint32",
+                              z63_prop_get_lens_focal_mm, NULL, NULL, NULL);
+    object_class_property_set_description(oc, "lens-focal-mm",
+        "Read-only focal length decoded from the last synthetic 0x2870 reply; "
+        "0 means no valid optical status reply has been seen.");
+    object_class_property_add(oc, "lens-aperture-av12", "uint32",
+                              z63_prop_get_lens_aperture_av12,
+                              NULL, NULL, NULL);
+    object_class_property_set_description(oc, "lens-aperture-av12",
+        "Read-only aperture value from the last synthetic 0x2870 reply, in "
+        "1/12-stop Av units; 0 means no valid optical status reply.");
+    object_class_property_add_str(oc, "lens-focus-status",
+                                  z63_prop_get_lens_focus_status, NULL);
+    object_class_property_set_description(oc, "lens-focus-status",
+        "Read-only host-side AF-ON input status: idle, af-on-requested, or "
+        "no-lens. It does not claim optical focus confirmation.");
     object_class_property_set_description(oc, "lens",
         "A synthetic lens on the mount's data link (serial instance 3, "
         "ready on GPIO port 3 bit 10 / EXT_INT_10, request on port 4 bit "
@@ -6147,6 +8896,26 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "lens-replies",
                                   z63_prop_get_lens_replies,
                                   z63_prop_set_lens_replies);
+    object_class_property_add_str(oc, "lens-profile",
+                                  z63_prop_get_lens_profile,
+                                  z63_prop_set_lens_profile);
+    object_class_property_add(oc, "lens-focus-pos", "int32",
+                              z63_prop_get_lens_focus_pos,
+                              z63_prop_set_lens_focus_pos, NULL, NULL);
+    object_class_property_add(oc, "lens-ring", "int32",
+                              z63_prop_get_lens_ring,
+                              z63_prop_set_lens_ring, NULL, NULL);
+    object_class_property_add_str(oc, "lens-vr",
+                                  z63_prop_get_lens_vr,
+                                  z63_prop_set_lens_vr);
+    object_class_property_add_bool(oc, "lens-af-search",
+                                   z63_prop_get_lens_af_search,
+                                   z63_prop_set_lens_af_search);
+    object_class_property_add_str(oc, "lens-state",
+                                  z63_prop_get_lens_state, NULL);
+    object_class_property_add_bool(oc, "sensor-focus-link",
+                                   z63_prop_get_sensor_focus_link,
+                                   z63_prop_set_sensor_focus_link);
     object_class_property_set_description(oc, "lens-replies",
         "\"0x15:40+0x1f:0000\": with lens=on, answer these lens commands "
         "with these payload bytes (hex, after the 0x55) instead of the "
@@ -6165,6 +8934,12 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "or [tcp:]<host>:<port>. The camera appears as bus id 1-1 once it "
         "is on the bus (usbip attach -r <host> -b 1-1; z63-tools/ptp.py). "
         "See nikon-z63-usbhost.h.");
+    object_class_property_add_str(oc, "usb-tether", z63_prop_get_usb_tether,
+                                  NULL);
+    object_class_property_set_description(oc, "usb-tether",
+        "Read-only USB/IP tether state: on_bus/ready/enumerated/client/"
+        "submits/bytes/vid:pid. Poll with qom-get /machine usb-tether. "
+        "Z63_USB_TRACE=1 logs every transfer (nikon-z63-usbhost.h).");
     object_class_property_add_str(oc, "power-off", z63_prop_get_power_off,
                                   z63_prop_set_power_off);
     object_class_property_set_description(oc, "power-off",
@@ -6173,6 +8948,44 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "(the default; a guest shutdown, so -action shutdown=pause keeps "
         "the VM) or continue (log it; the EXPEED idles in WFI and the MCU "
         "runs on).");
+    object_class_property_add_bool(oc, "pwr-wake", z63_prop_get_pwr_wake,
+                                   z63_prop_set_pwr_wake);
+    object_class_property_set_description(oc, "pwr-wake",
+        "S5_C2_pwr_wake: model the board power domain. Wire the EXPEED's "
+        "power-hold (port3 bit11) to MCU PG12 and the MCU's resume flag "
+        "(PD10) to EXPEED port3 bit6, keep only the DRAM rail on standby and "
+        "restore the rest with the resume flag raised on wake. See the note "
+        "by z63_power_hold_dropped.");
+    object_class_property_add_bool(oc, "pwr-key", z63_prop_get_pwr_key,
+                                   z63_prop_set_pwr_key);
+    object_class_property_set_description(oc, "pwr-key",
+        "Run time (qom-set /machine pwr-key true): a key press that wakes the "
+        "EXPEED from standby -- restores the rails and raises the resume flag "
+        "before a power-on reset with DRAM retained.");
+    object_class_property_add_bool(oc, "pwr-standby", z63_prop_get_pwr_standby,
+                                   z63_prop_set_pwr_standby);
+    object_class_property_set_description(oc, "pwr-standby",
+        "Run time (qom-set /machine pwr-standby true): force the modelled "
+        "standby (DRAM rail only), to drive repeat stand/wake cycles from a "
+        "test.");
+    object_class_property_add_bool(oc, "pwr-ready", z63_prop_get_pwr_ready,
+                                   z63_prop_set_pwr_ready);
+    object_class_property_set_description(oc, "pwr-ready",
+        "S6_C2_hot_resume (read only): true once the EXPEED's post-wake resume "
+        "boot has settled. A standby requested before this is deferred by the "
+        "power-manager debounce.");
+    object_class_property_add_bool(oc, "pwr-resume", z63_prop_get_pwr_resume,
+                                   z63_prop_set_pwr_resume);
+    object_class_property_set_description(oc, "pwr-resume",
+        "S6_C2_hot_resume: force the port3 bit6 resume flag on wake (default "
+        "on -> the DRAM init takes mode 3). Set false to make the wake a cold "
+        "boot for comparison.");
+    object_class_property_add_bool(oc, "pwr-debounce", z63_prop_get_pwr_debounce,
+                                   z63_prop_set_pwr_debounce);
+    object_class_property_set_description(oc, "pwr-debounce",
+        "S6_C2_hot_resume: honour the MCU power-down debounce during the "
+        "post-wake resume boot (default on). Set false for the S5 immediate "
+        "behaviour.");
     object_class_property_add_str(oc, "mcu-rtc", z63_prop_get_mcu_rtc,
                                   z63_prop_set_mcu_rtc);
     object_class_property_set_description(oc, "mcu-rtc",
@@ -6197,6 +9010,50 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "af-on); empty releases all. On the command line it is sent after the "
         "boot sequence; set at run time with qom-set /machine mcu-keys it is "
         "sent at once. See nikon-z63-mcu.h.");
+    object_class_property_add_str(oc, "mov-menu-cmd",
+                                  z63_prop_get_mov_menu_cmd,
+                                  z63_prop_set_mov_menu_cmd);
+    object_class_property_set_description(oc, "mov-menu-cmd",
+        "S6 wire-up: host command port for the ProRes/MOV menu service "
+        "state machine in nikon-z63-mov-menu.h (reset | reply:... | "
+        "select:<grade>). Nothing in the board firmware calls that helper, "
+        "so qom-set drives it and mov-menu-status reads the stage back.");
+    object_class_property_add_str(oc, "mov-menu-status",
+                                  z63_prop_get_mov_menu_status,
+                                  z63_prop_set_mov_menu_status);
+    object_class_property_add_bool(oc, "mov-tenc-completion-model",
+                                   z63_prop_get_mov_tenc_completion,
+                                   z63_prop_set_mov_tenc_completion);
+    object_class_property_set_description(oc, "mov-tenc-completion-model",
+        "S8_MOV1: declared opt-in. When on, a valid TENC start command (the "
+        "firmware's secondary +0x38 primary +0x14 +0x404 +0x8 sequence) is "
+        "completed at once by z63_mov_tenc_complete(0x100), raising the TENC "
+        "status/IRQ the firmware client waits for. Functional, not real "
+        "arithmetic; off by default so no existing recipe changes. See "
+        "nikon-z63-tenc.h.");
+    object_class_property_add_bool(oc, "mov-tdec-completion-model",
+                                   z63_prop_get_mov_tdec_completion,
+                                   z63_prop_set_mov_tdec_completion);
+    object_class_property_add_str(oc, "mov-tenc-state",
+                                  z63_prop_get_mov_tenc_state, NULL);
+    object_class_property_add_str(oc, "mov-tdec-state",
+                                  z63_prop_get_mov_tdec_state, NULL);
+    object_class_property_set_description(oc, "mov-menu-status",
+        "Read-only packed view of the MOV menu state machine: stage, "
+        "binding, selected/desired grade, flags, revision, "
+        "available/applied/awaiting.");
+    object_class_property_add_str(oc, "wifi-step1-status",
+                                  z63_prop_get_wifi_status,
+                                  z63_prop_set_wifi_status);
+    object_class_property_set_description(oc, "wifi-step1-status",
+        "S6 wire-up: /machine proxy to the wifi-step1 QOM child node status "
+        "(same packed view). See nikon-z63-wifi-step1.h.");
+    object_class_property_add_str(oc, "wifi-step1-cmd",
+                                  z63_prop_get_wifi_cmd,
+                                  z63_prop_set_wifi_cmd);
+    object_class_property_set_description(oc, "wifi-step1-cmd",
+        "S6 wire-up: /machine proxy to the wifi-step1 QOM child node command "
+        "port (same command set). See nikon-z63-wifi-step1.h.");
     object_class_property_add_str(oc, "sio-sink",
                                   z63_prop_get_sio_sink,
                                   z63_prop_set_sio_sink);
@@ -6213,6 +9070,68 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "port 5 bit 13) as a register file that starts at zero: writes are "
         "kept, reads return them. Default on; off leaves the instance "
         "unclocked. See nikon-z63-audio.h.");
+    object_class_property_add_str(oc, "audio-status",
+                                  z63_prop_get_audio_status, NULL);
+    object_class_property_set_description(oc, "audio-status",
+        "Read-only telemetry for audio codec (SIO inst 10) and peripheral-audio seam.");
+    object_class_property_add_str(oc, "per-audio-cmd",
+                                  z63_prop_get_per_audio_cmd,
+                                  z63_prop_set_per_audio_cmd);
+    object_class_property_set_description(oc, "per-audio-cmd",
+        "Control the peripheral-audio LE32->24-bit LPCM seam "
+        "(configure:<base>:<size>:<en> | consume:<local>:<frames> | export:<wav> | reset).");
+    object_class_property_add_str(oc, "audio-in-wav",
+                                  z63_prop_get_audio_in_wav,
+                                  z63_prop_set_audio_in_wav);
+    object_class_property_set_description(oc, "audio-in-wav",
+        "Audio RX DMA input source: empty/silence (default), sine:<hz>, or host .wav path.");
+    object_class_property_add_str(oc, "audio-out-wav",
+                                  z63_prop_get_audio_out_wav,
+                                  z63_prop_set_audio_out_wav);
+    object_class_property_set_description(oc, "audio-out-wav",
+        "Host .wav path to export captured HDMAC audio TX LPCM playback stream.");
+    object_class_property_add_bool(oc, "evf-eye",
+                                   z63_prop_get_evf_eye,
+                                   z63_prop_set_evf_eye);
+    object_class_property_set_description(oc, "evf-eye",
+        "EVF eye proximity sensor state (RPR-0521RS I2C3 0x38 + GPIO P3.13/EXT_INT_13): "
+        "false=Rear LCD (default), true=EVF.");
+    object_class_property_add_str(oc, "evf-dump",
+                                  z63_prop_get_evf_dump,
+                                  z63_prop_set_evf_dump);
+    object_class_property_set_description(oc, "evf-dump",
+        "Dedicated EVF (DISP_0 / 0x15480000) framebuffer PPM output path.");
+    object_class_property_add_str(oc, "evf-status",
+                                  z63_prop_get_evf_status, NULL);
+    object_class_property_set_description(oc, "evf-status",
+        "Read-only telemetry for EVF eye sensor (I2C3 0x38 + EXT_INT_13) and DISP_0/DISP_1.");
+    object_class_property_add_bool(oc, "ibis",
+                                   z63_prop_get_ibis,
+                                   z63_prop_set_ibis);
+    object_class_property_set_description(oc, "ibis",
+        "Attach 5-axis IBIS (BVRPRO) model on SIO instance 7 (HDMAC ch 4/5). Default off.");
+    object_class_property_add_str(oc, "ibis-cmd",
+                                  z63_prop_get_ibis_cmd,
+                                  z63_prop_set_ibis_cmd);
+    object_class_property_set_description(oc, "ibis-cmd",
+        "Control 5-axis IBIS (mode:<off|normal|sport> | lock:<0|1> | shift:<x>:<y>:<roll>[:<p>:<y>] | reset).");
+    object_class_property_add_str(oc, "ibis-status",
+                                  z63_prop_get_ibis_status, NULL);
+    object_class_property_set_description(oc, "ibis-status",
+        "Read-only telemetry for 5-axis IBIS (BVRPRO SIO 7).");
+    object_class_property_add_str(oc, "hotshoe-cmd",
+                                  z63_prop_get_hotshoe_cmd,
+                                  z63_prop_set_hotshoe_cmd);
+    object_class_property_set_description(oc, "hotshoe-cmd",
+        "Control i-TTL hotshoe speedlight (attach[:<model>] | detach | mode:<front|rear|fp|redeye> | comp:<ev10> | preflash | fire | reset).");
+    object_class_property_add_str(oc, "hotshoe-status",
+                                  z63_prop_get_hotshoe_status, NULL);
+    object_class_property_set_description(oc, "hotshoe-status",
+        "Read-only telemetry for top hotshoe i-TTL speedlight.");
+    object_class_property_add_str(oc, "shutter-status",
+                                  z63_prop_get_shutter_status, NULL);
+    object_class_property_set_description(oc, "shutter-status",
+        "Read-only telemetry for STM32 mechanical shutter motor & curtain timing.");
     object_class_property_add_bool(oc, "storage-caps-stub",
                                    z63_prop_get_storage_caps_stub,
                                    z63_prop_set_storage_caps_stub);
@@ -6245,6 +9164,18 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "both firmwares' frame checks agree with; every frame both ways is "
         "logged. Empty bridges nothing. See nikon-z63-stm32.h and "
         "nikon-z63-sio.h.");
+    object_class_property_add(oc, "mcu-f1r3-keepalive", "uint32",
+                              z63_prop_get_f1r3_keepalive,
+                              z63_prop_set_f1r3_keepalive, NULL, NULL);
+    object_class_property_set_description(oc, "mcu-f1r3-keepalive",
+        "Feed the body MCU a synthetic family 1 route 3 kind 0x0A link frame "
+        "every N seconds, at the first moment the MCU is waiting for a fresh "
+        "RX frame; default 0 (off). DECLARED and synthetic: the A53 sends "
+        "that frame once per boot, and the MCU's ~8.3 s countdown then "
+        "expires and resets the SoC. Its bytes are the ones the frame log "
+        "shows for the real frame; header bytes [4..7] are declared zero. "
+        "Every fed frame logs one [SYNTH] line and stays out of the "
+        "Z63_MCU_FRAME accounting. See Z63McuSpiLink above.");
     object_class_property_add_str(oc, "mcu-pins", z63_prop_get_mcu_pins,
                                   z63_prop_set_mcu_pins);
     object_class_property_set_description(oc, "mcu-pins",
@@ -6263,6 +9194,28 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "wire is logged; empty (the default) leaves the pins as they were, "
         "which is what the two chips' own firmware reads. See nikon-z63.c's "
         "Z63McuWire.");
+    object_class_property_add_bool(oc, "hdmi-connected",
+                                   z63_prop_get_hdmi_connected,
+                                   z63_prop_set_hdmi_connected);
+    object_class_property_set_description(oc, "hdmi-connected",
+        "Synthetic HDMI sink cable, default off; runtime changes drive HPD. "
+        "No video receiver is modelled; device_model=synthetic.");
+    object_class_property_add_bool(oc, "hdmi-edid-extension",
+                                   z63_prop_get_hdmi_extension,
+                                   z63_prop_set_hdmi_extension);
+    object_class_property_set_description(oc, "hdmi-edid-extension",
+        "Use 256-byte CTA HDMI/SCDC profile (default on), otherwise 128-byte "
+        "base EDID without SCDC. Set before machine initialization.");
+    object_class_property_add_bool(oc, "hdmi-experimental-irq",
+                                   z63_prop_get_hdmi_irq,
+                                   z63_prop_set_hdmi_irq);
+    object_class_property_set_description(oc, "hdmi-experimental-irq",
+        "DECLARED experiment: route HDMI to SPI71, HPD event STAT0 bit0; "
+        "both unmeasured. Default off. Immutable after init.");
+    object_class_property_add_str(oc, "hdmi-status",
+                                  z63_prop_get_hdmi_status, NULL);
+    object_class_property_set_description(oc, "hdmi-status",
+        "Read-only telemetry for HDMI TX (0x15496000) HPD/DDC/EDID/SCDC/IRQ state.");
     object_class_property_add_bool(oc, "gfx-skip-unmodelled",
                                    z63_prop_get_gfx_skip,
                                    z63_prop_set_gfx_skip);
@@ -6275,6 +9228,21 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "li-wait-ipc",
                                    z63_prop_get_li_wait_ipc,
                                    z63_prop_set_li_wait_ipc);
+    object_class_property_add_bool(oc, "li-net",
+                                   z63_prop_get_li_net,
+                                   z63_prop_set_li_net);
+    object_class_property_set_description(oc, "li-net",
+        "Enable opt-in virtual NIC MMIO ring (0x0c900000) for li2010 Linux.");
+    object_class_property_add_str(oc, "li-hostfwd",
+                                  z63_prop_get_li_hostfwd,
+                                  z63_prop_set_li_hostfwd);
+    object_class_property_set_description(oc, "li-hostfwd",
+        "Semicolon-separated host port forwarding rules for li2010 "
+        "(e.g. tcp:127.0.0.1:18554-:554;tcp:127.0.0.1:15740-:15740).");
+    object_class_property_add_str(oc, "li-net-status",
+                                  z63_prop_get_li_net_status, NULL);
+    object_class_property_set_description(oc, "li-net-status",
+        "Read-only status counters for li2010 virtual NIC and HW IPCU.");
     object_class_property_set_description(oc, "li-wait-ipc",
         "Hold CPU3 until the RTOS has published the share_mem directory "
         "(the \"MASTER\" header at its base), instead of starting Linux at "

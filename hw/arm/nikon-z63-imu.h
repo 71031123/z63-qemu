@@ -112,6 +112,7 @@ typedef struct Z63Imu {
     int64_t next_ns;                /* next ODR tick, virtual ns; 0 none */
     int64_t gyro_on_ns;             /* when PWR_MGMT0 last switched it on */
     uint64_t fifo_packets, fifo_dropped;
+    char orientation[32];
 } Z63Imu;
 
 static int64_t z63_imu_now(void)
@@ -542,6 +543,56 @@ static bool z63_imu_set_dps(Z63Imu *m, const char *text, Error **errp)
     }
     m->mdps_set = true;
     return true;
+}
+
+/* Preset orientation or "pitch:roll" in degrees -> 1g accel vector in mg. */
+static bool z63_imu_set_orientation(Z63Imu *m, const char *text, Error **errp)
+{
+    if (!text || !*text) {
+        error_setg(errp, "imu-orientation: wants landscape|portrait-cw|portrait-ccw|upside-down|pitch:roll");
+        return false;
+    }
+    int32_t mg[3];
+    if (!g_ascii_strcasecmp(text, "landscape") || !g_ascii_strcasecmp(text, "normal") || !strcmp(text, "0")) {
+        mg[0] = 0; mg[1] = 0; mg[2] = 1000;
+    } else if (!g_ascii_strcasecmp(text, "portrait-cw") || !g_ascii_strcasecmp(text, "portrait-right") || !strcmp(text, "90")) {
+        mg[0] = 0; mg[1] = 1000; mg[2] = 0;
+    } else if (!g_ascii_strcasecmp(text, "portrait-ccw") || !g_ascii_strcasecmp(text, "portrait-left") || !strcmp(text, "270")) {
+        mg[0] = 0; mg[1] = -1000; mg[2] = 0;
+    } else if (!g_ascii_strcasecmp(text, "upside-down") || !strcmp(text, "180")) {
+        mg[0] = 0; mg[1] = 0; mg[2] = -1000;
+    } else {
+        g_auto(GStrv) parts = g_strsplit_set(text, ":,", -1);
+        double pitch, roll;
+        if (g_strv_length(parts) != 2 ||
+            qemu_strtod_finite(parts[0], NULL, &pitch) ||
+            qemu_strtod_finite(parts[1], NULL, &roll) ||
+            pitch < -180.0 || pitch > 180.0 || roll < -180.0 || roll > 180.0) {
+            error_setg(errp, "imu-orientation: invalid '%s' (use landscape|portrait-cw|portrait-ccw|upside-down or pitch:roll deg)", text);
+            return false;
+        }
+        double pr = pitch * M_PI / 180.0;
+        double rr = roll * M_PI / 180.0;
+        mg[0] = (int32_t)lrint(-1000.0 * sin(pr));
+        mg[1] = (int32_t)lrint(1000.0 * cos(pr) * sin(rr));
+        mg[2] = (int32_t)lrint(1000.0 * cos(pr) * cos(rr));
+    }
+    memcpy(m->mg, mg, sizeof(mg));
+    m->mg_set = true;
+    snprintf(m->orientation, sizeof(m->orientation), "%s", text);
+    z63_imu_fill(m);
+    return true;
+}
+
+static char *z63_imu_status_json(Z63Imu *m)
+{
+    return g_strdup_printf(
+        "{\"orientation\":\"%s\",\"mg\":[%d,%d,%d],\"dps_mode\":\"%s\","
+        "\"reads\":%" PRIu64 ",\"writes\":%" PRIu64 "}",
+        m->orientation[0] ? m->orientation : "landscape",
+        m->mg[0], m->mg[1], m->mg[2],
+        m->mdps_set ? "const" : "sine",
+        m->reads, m->writes);
 }
 
 static const Z63I2cEndpoint z63_imu_endpoint = {

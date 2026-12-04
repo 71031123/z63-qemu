@@ -98,6 +98,8 @@ struct SDHCIState {
     uint32_t quirks;
     uint8_t endianness;
     uint8_t sd_spec_version;
+    /* Vendor Version byte of the Host Controller Version register. */
+    uint8_t hcver_vendor;
     uint8_t uhs_mode;
     uint8_t vendor;        /* For vendor specific functionality */
     /*

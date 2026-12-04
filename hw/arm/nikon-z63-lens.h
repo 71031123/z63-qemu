@@ -85,6 +85,8 @@
 #ifndef HW_ARM_NIKON_Z63_LENS_H
 #define HW_ARM_NIKON_Z63_LENS_H
 
+#include <math.h>
+
 #define Z63_LENS_SIO        3       /* serial instance (0x4117ad38) */
 #define Z63_LENS_RDY_LINE   10      /* pin 41 -> EXT_INT_10 */
 #define Z63_LENS_RDY_WORD   0x00c   /* port 3's data word */
@@ -160,8 +162,55 @@ typedef struct Z63Lens {
     Z63ExtInt *extint;
     Z63Stm32 *mcu;                  /* NULL: always on the mount, powered */
     bool enabled;
+    bool mount_present;             /* synthetic mount switch without an MCU */
     bool powered, awake, req;
     bool rdy;                       /* pin 41: true = high, not ready */
+    bool optics_valid;              /* last synthetic 0x2870 status reply */
+    uint32_t aperture_av12;         /* reported Av in 1/12-stop units */
+    uint32_t focal_mm;              /* decoded from the 0x2870 focal code */
+    /* S29: deepened Z-mount lens protocol & virtual focus closed-loop state */
+    bool profile_active;
+    char profile_name[48];
+    uint8_t focal_now_code;         /* 0x2870 buf4+0x10 (5*2^(c/24) mm) */
+    uint8_t focal_min_code;         /* 0x2870 buf4+0x14 */
+    uint8_t focal_max_code;         /* 0x2870 buf4+0x15 */
+    uint32_t focal_min_mm;
+    uint32_t focal_max_mm;
+    uint8_t ap_wide_av12;           /* 0x2870 buf4+0x16 */
+    uint8_t ap_tele_av12;           /* 0x2870 buf4+0x17 */
+    uint8_t ap_now_av12;            /* 0x2870 buf4+0x19 */
+    uint8_t proto_level;            /* 0x4070/0x4270[4] (0x04 -> ver 9) */
+    bool af_enabled;                /* 0x2870 buf4+0x09 bit0 & 0x0076[5] */
+    bool vr_capable;                /* 0x2870 buf4+0x09 bit5 */
+    bool vr_active;                 /* 0xc570/0xc770[6] bit5/bit4 */
+    uint8_t vr_mode;                /* 0=off, 1=normal, 2=sport */
+    bool ring_capable;              /* 0x2870 buf4+0x29 bit6 */
+    uint8_t ring_seq;               /* 0xc870[9] monotonic u8 */
+    int8_t ring_delta;              /* 0xc870[8] signed detent delta */
+    uint64_t ring_events;
+    /* Focus motor & contrast-AF closed loop */
+    int32_t focus_pos;              /* current motor position [0..focus_max] */
+    int32_t focus_max;              /* default 1000 */
+    int32_t focus_target;
+    uint8_t focus_distance_code;    /* 0x2870 buf4+0x0d / 0x2b70[10] -> 0x2c00 */
+    bool focus_moving;
+    bool focus_locked;
+    uint64_t fw_motor_cmds;
+    uint64_t host_motor_cmds;
+    uint64_t motor_steps_total;
+    uint16_t last_motor_cmd;
+    uint64_t vr_cmds;
+    uint64_t ctrl_cmds;
+    double (*on_focus_change)(void *opaque, int32_t pos, int32_t max,
+                              uint32_t *frame_idx, uint32_t *frame_count);
+    void *focus_opaque;
+    void (*on_sio4_stream)(void *opaque, bool on);
+    double last_sharpness;
+    double best_sharpness;
+    int32_t best_focus_pos;
+    uint32_t last_frame_idx;
+    uint32_t last_frame_count;
+    uint64_t af_sweeps;
     QEMUTimer *word_timer, *rdy_timer;
     enum { Z63_LENS_IDLE, Z63_LENS_HEADER, Z63_LENS_DATA } phase;
     bool swap;                      /* first byte of a word in bits 15..8 */
@@ -175,9 +224,231 @@ typedef struct Z63Lens {
     unsigned named;
 } Z63Lens;
 
+static uint8_t z63_lens_mm_to_code(uint32_t mm)
+{
+    if (mm < 10) {
+        mm = 10;
+    }
+    if (mm > 1000) {
+        mm = 1000;
+    }
+    int c = (int)lrint(24.0 * log2((double)mm / 5.0));
+    return (uint8_t)CLAMP(c, 24, 183);
+}
+
+static uint32_t z63_lens_code_to_mm(uint8_t code)
+{
+    if (code < 24 || code > 183) {
+        return 0;
+    }
+    return (uint32_t)(5.0 * exp2(code / 24.0) + 0.5);
+}
+
+static void z63_lens_apply_focus(Z63Lens *l, int32_t new_pos, bool from_fw)
+{
+    if (l->focus_max < 1) {
+        l->focus_max = 1000;
+    }
+    int32_t clamped = CLAMP(new_pos, 0, l->focus_max);
+    int32_t delta = clamped - l->focus_pos;
+    l->focus_pos = clamped;
+    l->focus_target = clamped;
+    l->focus_distance_code = (uint8_t)CLAMP(
+        (int)lrint((double)l->focus_pos * 255.0 / (double)l->focus_max), 0, 255);
+    if (delta != 0) {
+        l->motor_steps_total += (uint64_t)(delta < 0 ? -delta : delta);
+    }
+    if (from_fw) {
+        l->fw_motor_cmds++;
+    } else {
+        l->host_motor_cmds++;
+    }
+    if (l->on_focus_change) {
+        l->last_sharpness = l->on_focus_change(l->focus_opaque,
+                                               l->focus_pos, l->focus_max,
+                                               &l->last_frame_idx,
+                                               &l->last_frame_count);
+    }
+}
+
+static void z63_lens_handle_tx(Z63Lens *l)
+{
+    if (l->dphase != 1 || l->len < 4 || l->out[0] != 0x55) {
+        return;
+    }
+    if (l->code == 0x0016) {
+        if (l->on_sio4_stream) {
+            l->on_sio4_stream(l->focus_opaque, l->out[1] != 0);
+        }
+        return;
+    }
+    if (l->len < 6) {
+        return;
+    }
+    switch (l->code) {
+    case 0xb070:
+    case 0xb170:
+    case 0xb270:
+    case 0xb370:
+    case 0xb470:
+    case 0xb570: {
+        uint16_t flags = l->out[4] | ((uint16_t)l->out[5] << 8);
+        int32_t mag = 0;
+        if (l->code == 0xb270 && l->len >= 10) {
+            mag = (int32_t)(l->out[6] | ((uint32_t)l->out[7] << 8) |
+                            ((uint32_t)l->out[8] << 16));
+        } else if (l->len >= 8) {
+            mag = (int32_t)(l->out[6] | ((uint16_t)l->out[7] << 8));
+        }
+        int32_t step = (mag > 0) ? MIN(mag, l->focus_max / 4) : (l->focus_max / 16);
+        int32_t dir = (flags & 0x0001) ? -1 : 1;
+        l->last_motor_cmd = l->code;
+        l->focus_moving = true;
+        z63_lens_apply_focus(l, l->focus_pos + dir * step, true);
+        l->focus_moving = false;
+        error_report("Z63_LENS: AF motor cmd 0x%04x flags=0x%04x step=%d -> pos=%d/%d sharp=%.2f",
+                     l->code, flags, dir * step, l->focus_pos, l->focus_max, l->last_sharpness);
+        break;
+    }
+    case 0xb670:
+    case 0xe370:
+        l->last_motor_cmd = l->code;
+        l->focus_moving = false;
+        l->fw_motor_cmds++;
+        break;
+    case 0xd170:
+    case 0xd270:
+    case 0xd370:
+    case 0xd470:
+    case 0xd870:
+        l->vr_cmds++;
+        if (l->vr_capable) {
+            uint8_t arg = l->len > 4 ? l->out[4] : 0;
+            l->vr_active = (arg != 0);
+            l->vr_mode = arg == 2 ? 2 : (arg ? 1 : 0);
+        }
+        break;
+    case 0xd570:
+    case 0xe770:
+    case 0xea70:
+        l->ctrl_cmds++;
+        break;
+    default:
+        break;
+    }
+}
+
+static unsigned z63_lens_build_dynamic_reply(Z63Lens *l, uint16_t code,
+                                             uint8_t *buf, unsigned max_len)
+{
+    if (!l->profile_active) {
+        return 0;
+    }
+    memset(buf, 0, max_len);
+    switch (code) {
+    case 0x0074:
+        if (max_len < 6) {
+            return 0;
+        }
+        buf[1] = 0x01;                             /* fid 59=1 */
+        buf[3] = l->af_enabled ? 0x01 : 0x00;      /* fid 62 (0x3e): AF capability -> 0x4002c0f */
+        return 6;
+    case 0x0076:
+        if (max_len < 10) {
+            return 0;
+        }
+        buf[3] = 0x40;                             /* fid 334=1, fid 333=0 */
+        buf[5] = l->af_enabled ? 0x06 : 0x00;      /* fid 0x152|0x151 AF switch */
+        return 10;
+    case 0x4070:
+        if (max_len < 12) {
+            return 0;
+        }
+        buf[4] = l->proto_level;                   /* fid 0x158 -> ver */
+        return 12;
+    case 0x4170:
+        if (max_len < 6) {
+            return 0;
+        }
+        buf[4] = 0x08;                             /* strlen("02.00.i1") */
+        buf[5] = 0x6e;                             /* "n" */
+        return 6;
+    case 0x4270:
+        if (max_len < 20) {
+            return 0;
+        }
+        buf[4] = l->proto_level;
+        return 20;
+    case 0x2870:
+        if (max_len < 48) {
+            return 0;
+        }
+        buf[4 + 0x09] = (l->af_enabled ? 0x01 : 0x00) |
+                        (l->vr_capable ? 0x20 : 0x00);
+        buf[4 + 0x0d] = l->focus_distance_code;
+        buf[4 + 0x10] = l->focal_now_code;
+        buf[4 + 0x14] = l->focal_min_code;
+        buf[4 + 0x15] = l->focal_max_code;
+        buf[4 + 0x16] = l->ap_wide_av12;
+        buf[4 + 0x17] = l->ap_tele_av12;
+        buf[4 + 0x19] = l->ap_now_av12;
+        buf[4 + 0x29] = (l->ring_capable ? 0x40 : 0x00) |
+                        (l->vr_capable ? 0x02 : 0x00);
+        return 48;
+    case 0x2670:
+        if (max_len < 12) {
+            return 0;
+        }
+        buf[4] = l->focus_moving ? 0x01 : 0x00;
+        buf[5] = l->focus_locked ? 0x01 : 0x00;
+        buf[6] = (uint8_t)(l->focus_pos & 0xff);
+        buf[7] = (uint8_t)((l->focus_pos >> 8) & 0xff);
+        buf[8] = l->focus_distance_code;
+        buf[9] = l->ap_now_av12;
+        return 12;
+    case 0x2970:
+    case 0x2d70:
+        if (max_len < 32) {
+            return 0;
+        }
+        buf[4] = (uint8_t)(l->focus_pos & 0xff);
+        buf[5] = (uint8_t)((l->focus_pos >> 8) & 0xff);
+        buf[6] = l->focal_now_code;
+        buf[12] = (uint8_t)(l->focus_pos & 0xff);
+        buf[13] = (uint8_t)((l->focus_pos >> 8) & 0xff);
+        return 32;
+    case 0x2b70:
+        if (max_len < 18) {
+            return 0;
+        }
+        buf[10] = l->focus_distance_code;          /* buf4+0x0d -> 0x2c00 */
+        return 18;
+    case 0xc570:
+    case 0xc770:
+        if (max_len < 12) {
+            return 0;
+        }
+        if (l->vr_capable && l->vr_active) {
+            buf[6] = (l->vr_mode == 2) ? 0x10 : 0x20;
+        }
+        return 12;
+    case 0xc870:
+        if (max_len < 12) {
+            return 0;
+        }
+        buf[4] = l->ring_delta ? 0x0c : 0x00;
+        buf[8] = (uint8_t)l->ring_delta;
+        buf[9] = l->ring_seq;
+        return 12;
+    default:
+        return 0;
+    }
+}
+
 static bool z63_lens_present(Z63Lens *l)
 {
-    return !l->mcu || !(z63_stm32_gpio_idr(&l->mcu->gpio[6]) & 1);  /* PG0 */
+    return l->mcu ? !(z63_stm32_gpio_idr(&l->mcu->gpio[6]) & 1) :
+                    l->mount_present;  /* PG0, or the synthetic mount switch */
 }
 
 static bool z63_lens_power_on(Z63Lens *l)
@@ -312,14 +583,40 @@ static void z63_lens_data(Z63Lens *l, unsigned len)
     const Z63LensReply *r = NULL;
     uint8_t sum = 0;
 
+    Z63LensReply dyn;
     for (size_t i = 0; i < ARRAY_SIZE(z63_lens_replies); i++) {
         if (z63_lens_replies[i].code == l->code) {
             r = &z63_lens_replies[i];
         }
     }
+    if (l->profile_active) {
+        unsigned dlen = z63_lens_build_dynamic_reply(l, l->code, dyn.bytes,
+                                                     sizeof(dyn.bytes));
+        if (dlen > 0) {
+            dyn.code = l->code;
+            dyn.len = dlen;
+            r = &dyn;
+        }
+    }
     for (unsigned i = 0; i < l->n_user; i++) {
         if (l->user[i].code == l->code) {
             r = &l->user[i];
+        }
+    }
+    if (l->code == 0x2870) {
+        l->optics_valid = r && r->len > 4 + 0x10;
+        l->focal_mm = 0;
+        l->aperture_av12 = 0;
+        if (l->optics_valid) {
+            uint8_t code = r->bytes[4 + 0x10];
+
+            /* 0x2870's table is 5 mm * 2^(code/24); the known range is
+             * 10..1000 mm (codes 24..183). This is the selected synthetic
+             * reply, not a measurement from physical optics. */
+            if (code >= 24 && code <= 183) {
+                l->focal_mm = (uint32_t)(5.0 * exp2(code / 24.0) + 0.5);
+            }
+            l->aperture_av12 = r->len > 4 + 0x19 ? r->bytes[4 + 0x19] : 0;
         }
     }
     l->len = MIN(MAX(len, 2u), (unsigned)Z63_LENS_BLOCK_MAX);
@@ -382,6 +679,9 @@ static uint16_t z63_lens_word(void *opaque, unsigned inst, uint16_t word)
             sum += l->out[i];
         }
         l->frames++;
+        if (l->out[0] == 0x55 && sum == 0) {
+            z63_lens_handle_tx(l);
+        }
         z63_lens_log(l, l->out[0] != 0x55 || sum ? " (bad block)" :
                         l->dphase > 1 ? " (phase 2)" : "");
         l->phase = Z63_LENS_IDLE;
@@ -467,13 +767,269 @@ static uint16_t z63_lens_rdy_word(Z63Lens *l, uint16_t value)
            ((unsigned)l->rdy << Z63_LENS_RDY_BIT);
 }
 
+static bool z63_lens_set_profile(Z63Lens *l, const char *spec, Error **errp)
+{
+    if (!spec || !*spec || !strcmp(spec, "default")) {
+        l->profile_active = false;
+        g_strlcpy(l->profile_name, "default", sizeof(l->profile_name));
+        l->focal_now_code = 80;
+        l->focal_min_code = 24;
+        l->focal_max_code = 183;
+        l->focal_mm = 50;
+        l->focal_min_mm = 10;
+        l->focal_max_mm = 1000;
+        l->ap_wide_av12 = 0;
+        l->ap_tele_av12 = 0;
+        l->ap_now_av12 = 0;
+        l->aperture_av12 = 0;
+        l->af_enabled = false;
+        l->vr_capable = false;
+        l->vr_active = false;
+        l->vr_mode = 0;
+        l->ring_capable = false;
+        l->proto_level = 0;
+        return true;
+    }
+
+    uint32_t f_now = 50, f_min = 50, f_max = 50;
+    uint32_t ap_w = 20, ap_t = 20, ap_n = 20;
+    bool af = true, vr = false, ring = true;
+    uint8_t proto = 4;
+
+    if (!strcmp(spec, "z50f18")) {
+        f_now = 50; f_min = 50; f_max = 50; ap_w = 20; ap_t = 20; ap_n = 20;
+        af = true; vr = false; ring = true;
+    } else if (!strcmp(spec, "z24-70f28")) {
+        f_now = 50; f_min = 24; f_max = 70; ap_w = 36; ap_t = 36; ap_n = 36;
+        af = true; vr = false; ring = true;
+    } else if (!strcmp(spec, "z70-200f28vr")) {
+        f_now = 100; f_min = 70; f_max = 200; ap_w = 36; ap_t = 36; ap_n = 36;
+        af = true; vr = true; ring = true;
+    } else if (!strcmp(spec, "z400f45vr")) {
+        f_now = 400; f_min = 400; f_max = 400; ap_w = 52; ap_t = 52; ap_n = 52;
+        af = true; vr = true; ring = true;
+    } else if (strchr(spec, '=')) {
+        g_auto(GStrv) parts = g_strsplit_set(spec, ";:", -1);
+        for (char **it = parts; *it; it++) {
+            if (!**it) {
+                continue;
+            }
+            g_auto(GStrv) kv = g_strsplit(*it, "=", 2);
+            if (!kv[0] || !kv[1]) {
+                error_setg(errp, "lens-profile: bad token '%s'", *it);
+                return false;
+            }
+            unsigned long v = 0;
+            if (qemu_strtoul(kv[1], NULL, 0, &v)) {
+                error_setg(errp, "lens-profile: bad number '%s'", *it);
+                return false;
+            }
+            if (!strcmp(kv[0], "focal")) {
+                f_now = (uint32_t)v;
+            } else if (!strcmp(kv[0], "min")) {
+                f_min = (uint32_t)v;
+            } else if (!strcmp(kv[0], "max")) {
+                f_max = (uint32_t)v;
+            } else if (!strcmp(kv[0], "ap")) {
+                ap_w = ap_t = ap_n = (uint32_t)MIN(v, 144UL);
+            } else if (!strcmp(kv[0], "af")) {
+                af = (v != 0);
+            } else if (!strcmp(kv[0], "vr")) {
+                vr = (v != 0);
+            } else if (!strcmp(kv[0], "ring")) {
+                ring = (v != 0);
+            } else if (!strcmp(kv[0], "proto")) {
+                proto = (uint8_t)MIN(v, 10UL);
+            } else {
+                error_setg(errp, "lens-profile: unknown key '%s'", kv[0]);
+                return false;
+            }
+        }
+        if (f_min > f_max) {
+            uint32_t t = f_min; f_min = f_max; f_max = t;
+        }
+        f_now = CLAMP(f_now, f_min, f_max);
+    } else {
+        error_setg(errp, "lens-profile: unknown preset '%s' "
+                   "(use default|z50f18|z24-70f28|z70-200f28vr|z400f45vr or key=val;...)",
+                   spec);
+        return false;
+    }
+
+    l->profile_active = true;
+    g_strlcpy(l->profile_name, spec, sizeof(l->profile_name));
+    l->focal_now_code = z63_lens_mm_to_code(f_now);
+    l->focal_min_code = z63_lens_mm_to_code(f_min);
+    l->focal_max_code = z63_lens_mm_to_code(f_max);
+    l->focal_mm = z63_lens_code_to_mm(l->focal_now_code);
+    l->focal_min_mm = z63_lens_code_to_mm(l->focal_min_code);
+    l->focal_max_mm = z63_lens_code_to_mm(l->focal_max_code);
+    l->ap_wide_av12 = (uint8_t)ap_w;
+    l->ap_tele_av12 = (uint8_t)ap_t;
+    l->ap_now_av12 = (uint8_t)ap_n;
+    l->aperture_av12 = l->ap_now_av12;
+    l->optics_valid = true;
+    l->af_enabled = af;
+    l->vr_capable = vr;
+    l->vr_active = vr;
+    l->vr_mode = vr ? 1 : 0;
+    l->ring_capable = ring;
+    l->proto_level = proto;
+    error_report("Z63_LENS: profile='%s' focal=%u(%u-%u)mm ap_av12=%u af=%d vr=%d ring=%d",
+                 l->profile_name, l->focal_mm, l->focal_min_mm, l->focal_max_mm,
+                 l->ap_now_av12, (int)l->af_enabled, (int)l->vr_capable,
+                 (int)l->ring_capable);
+    return true;
+}
+
+static void z63_lens_turn_ring(Z63Lens *l, int32_t delta)
+{
+    if (delta == 0) {
+        return;
+    }
+    int8_t d8 = (int8_t)CLAMP(delta, -127, 127);
+    l->ring_seq++;
+    l->ring_delta = d8;
+    l->ring_events++;
+    l->focus_locked = false;
+    int32_t step = (int32_t)d8 * MAX(1, l->focus_max / 40);
+    z63_lens_apply_focus(l, l->focus_pos + step, false);
+    error_report("Z63_LENS: ring seq=%u delta=%d -> focus_pos=%d/%d frame=%u/%u sharp=%.2f",
+                 l->ring_seq, (int)l->ring_delta, l->focus_pos, l->focus_max,
+                 l->last_frame_idx, l->last_frame_count, l->last_sharpness);
+}
+
+static bool z63_lens_set_vr(Z63Lens *l, const char *mode, Error **errp)
+{
+    if (!mode || !strcmp(mode, "off") || !strcmp(mode, "0")) {
+        l->vr_active = false;
+        l->vr_mode = 0;
+    } else if (!strcmp(mode, "normal") || !strcmp(mode, "on") || !strcmp(mode, "1")) {
+        l->vr_capable = true;
+        l->vr_active = true;
+        l->vr_mode = 1;
+    } else if (!strcmp(mode, "sport") || !strcmp(mode, "2")) {
+        l->vr_capable = true;
+        l->vr_active = true;
+        l->vr_mode = 2;
+    } else {
+        error_setg(errp, "lens-vr: expected off|normal|sport, got '%s'", mode);
+        return false;
+    }
+    l->vr_cmds++;
+    return true;
+}
+
+static bool z63_lens_run_af_sweep(Z63Lens *l, Error **errp)
+{
+    if (!l->enabled || !z63_lens_present(l)) {
+        error_setg(errp, "lens-af-search: no lens mounted");
+        return false;
+    }
+    if (!l->on_focus_change) {
+        error_setg(errp, "lens-af-search: sensor focus callback not wired");
+        return false;
+    }
+    if (l->focus_max < 1) {
+        l->focus_max = 1000;
+    }
+
+    uint32_t fidx = 0, fcnt = 0;
+    l->on_focus_change(l->focus_opaque, l->focus_pos, l->focus_max, &fidx, &fcnt);
+    unsigned steps = (fcnt >= 2) ? fcnt : 9U;
+
+    l->focus_moving = true;
+    l->focus_locked = false;
+    double best_s = -1.0;
+    int32_t best_p = l->focus_pos;
+    double min_s = 1e18;
+
+    for (unsigned i = 0; i < steps; i++) {
+        int32_t pos = (steps > 1)
+            ? (int32_t)lrint((double)i * (double)l->focus_max / (double)(steps - 1))
+            : 0;
+        z63_lens_apply_focus(l, pos, false);
+        if (l->last_sharpness > best_s) {
+            best_s = l->last_sharpness;
+            best_p = pos;
+        }
+        if (l->last_sharpness < min_s) {
+            min_s = l->last_sharpness;
+        }
+    }
+
+    z63_lens_apply_focus(l, best_p, false);
+    l->focus_moving = false;
+    l->best_sharpness = best_s;
+    l->best_focus_pos = best_p;
+    l->af_sweeps++;
+    l->focus_locked = (best_s > 0.0 && (min_s <= 0.0 || best_s > min_s * 1.05));
+    error_report("Z63_LENS: AF_SWEEP #%" PRIu64 " steps=%u best_pos=%d/%d "
+                 "frame=%u/%u sharp_min=%.2f sharp_peak=%.2f locked=%s",
+                 l->af_sweeps, steps, best_p, l->focus_max,
+                 l->last_frame_idx, l->last_frame_count,
+                 min_s, best_s, l->focus_locked ? "true" : "false");
+    return true;
+}
+
+static char *z63_lens_state_json(Z63Lens *l)
+{
+    g_autofree char *prof = g_strescape(l->profile_name[0] ? l->profile_name : "default", NULL);
+    const char *vr_str = l->vr_mode == 2 ? "sport" : (l->vr_active ? "normal" : "off");
+    return g_strdup_printf(
+        "{\"enabled\":%s,\"mounted\":%s,\"powered\":%s,\"profile\":\"%s\","
+        "\"focal_mm\":%u,\"focal_min_mm\":%u,\"focal_max_mm\":%u,"
+        "\"aperture_av12\":%u,\"af_enabled\":%s,\"vr_capable\":%s,"
+        "\"vr_mode\":\"%s\",\"ring_capable\":%s,\"ring_seq\":%u,"
+        "\"ring_delta\":%d,\"ring_events\":%" PRIu64 ","
+        "\"focus_pos\":%d,\"focus_max\":%d,\"focus_distance_code\":%u,"
+        "\"focus_moving\":%s,\"focus_locked\":%s,"
+        "\"fw_motor_cmds\":%" PRIu64 ",\"host_motor_cmds\":%" PRIu64 ","
+        "\"motor_steps_total\":%" PRIu64 ",\"last_motor_cmd\":%u,"
+        "\"vr_cmds\":%" PRIu64 ",\"ctrl_cmds\":%" PRIu64 ","
+        "\"af_sweeps\":%" PRIu64 ",\"sharpness\":%.2f,\"best_sharpness\":%.2f,"
+        "\"best_focus_pos\":%d,\"frame_idx\":%u,\"frame_count\":%u,"
+        "\"frames\":%" PRIu64 "}",
+        l->enabled ? "true" : "false",
+        z63_lens_present(l) ? "true" : "false",
+        l->powered ? "true" : "false",
+        prof,
+        l->focal_mm, l->focal_min_mm, l->focal_max_mm,
+        l->aperture_av12,
+        l->af_enabled ? "true" : "false",
+        l->vr_capable ? "true" : "false",
+        vr_str,
+        l->ring_capable ? "true" : "false",
+        l->ring_seq, (int)l->ring_delta, l->ring_events,
+        l->focus_pos, l->focus_max, l->focus_distance_code,
+        l->focus_moving ? "true" : "false",
+        l->focus_locked ? "true" : "false",
+        l->fw_motor_cmds, l->host_motor_cmds, l->motor_steps_total,
+        l->last_motor_cmd, l->vr_cmds, l->ctrl_cmds,
+        l->af_sweeps, l->last_sharpness, l->best_sharpness,
+        l->best_focus_pos, l->last_frame_idx, l->last_frame_count,
+        l->frames);
+}
+
 static void z63_lens_init(Z63Lens *l, Z63Sio *sio, Z63ExtInt *extint,
-                          Z63Stm32 *mcu)
+                          Z63Stm32 *mcu, bool mount_present)
 {
     l->sio = sio;
     l->extint = extint;
     l->mcu = mcu;
+    l->mount_present = mount_present;
     l->enabled = true;
+    if (l->focus_max <= 0) {
+        l->focus_max = 1000;
+    }
+    if (!l->profile_name[0]) {
+        g_strlcpy(l->profile_name, "default", sizeof(l->profile_name));
+        l->focal_now_code = 80;
+        l->focal_min_code = 24;
+        l->focal_max_code = 183;
+        l->focal_min_mm = 10;
+        l->focal_max_mm = 1000;
+    }
     l->word_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_lens_word_tick, l);
     l->rdy_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_lens_rdy_tick, l);
     sio->kick[Z63_LENS_SIO] = z63_lens_kick;

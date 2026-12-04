@@ -116,6 +116,8 @@ struct Z63UsbHost {
     int listen_fd;
     Z63UsbIpConn *conn;
     uint64_t submits;
+    bool trace;                 /* Z63_USB_TRACE: log every USB/IP transfer */
+    uint64_t bytes_in, bytes_out;
 };
 
 static unsigned z63_usbhost_pipe_of(uint8_t ep)
@@ -394,6 +396,10 @@ static void z63_usbhost_detached(void *opaque)
     h->ready = false;
     h->desc_valid = false;
     timer_del(h->reset_timer);
+    if (h->conn) {
+        error_report("Z63_USB: tether interrupted -- device left the bus "
+                     "(run bit clear); pending transfers end -ESHUTDOWN");
+    }
     z63_usbhost_fail_all(h, -ESHUTDOWN);
 }
 
@@ -519,6 +525,17 @@ static void z63_usbip_ret_submit(Z63UsbHost *h, Z63UsbXfer *x)
         stl_be_p(r + 4, x->seqnum);
         stl_be_p(r + 20, (uint32_t)x->status);
         stl_be_p(r + 24, x->status ? 0 : x->actual);
+        if (!x->status && x->actual) {
+            if (in) {
+                h->bytes_in += x->actual;
+            } else {
+                h->bytes_out += x->actual;
+            }
+        }
+        if (h->trace) {
+            error_report("Z63_USB: xfer ep=%02x %s status=%d actual=%u",
+                         x->ep, in ? "in" : "out", x->status, x->actual);
+        }
         g_byte_array_append(h->conn->out, r, sizeof(r));
         if (data) {
             g_byte_array_append(h->conn->out, x->data, data);
@@ -548,6 +565,10 @@ static void z63_usbip_submit(Z63UsbHost *h, const uint8_t *hdr,
     }
     x->done = z63_usbip_ret_submit;
     h->submits++;
+    if (h->trace) {
+        error_report("Z63_USB: submit ep=%02x %s len=%u", x->ep,
+                     x->in ? "in" : "out", x->len);
+    }
     z63_usbhost_submit(h, x);
 }
 
@@ -771,6 +792,7 @@ static void z63_usbhost_init(Z63UsbHost *h, Z63Dwc3 *ctl, const char *addr,
                              Error **errp)
 {
     h->ctl = ctl;
+    h->trace = getenv("Z63_USB_TRACE") != NULL;
     for (unsigned i = 0; i < Z63_USBHOST_PIPES; i++) {
         QTAILQ_INIT(&h->pipe[i].q);
     }

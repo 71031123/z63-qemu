@@ -66,6 +66,10 @@ typedef struct Z63Nor {
     uint32_t offset, length, received, erase_length;
     uint8_t program[256];
     uint64_t commands, erases, programs, logged;
+    /* Write-back of the writable media, for -machine snor-user-save=.
+     * NULL keeps the region in RAM only, as before. */
+    void (*save)(void *opaque, uint32_t offset, uint32_t length);
+    void *save_opaque;
 } Z63Nor;
 
 static bool z63_nor_config_offset(unsigned off)
@@ -139,6 +143,10 @@ static void z63_nor_media_complete(void *opaque)
         }
         n->erases++;
         z63_nor_log(n, "erased");
+        if (m && n->save) {
+            n->save(n->save_opaque, n->offset - n->media_offset,
+                    n->erase_length);
+        }
         n->erase_length = 0;
     } else if (n->program_active && n->received == n->length) {
         m = z63_nor_media(n, n->offset, n->length, "program");
@@ -150,6 +158,9 @@ static void z63_nor_media_complete(void *opaque)
         n->programs++;
         if (n->programs == 1 || !(n->programs % 256)) {
             z63_nor_log(n, "programmed");
+        }
+        if (m && n->save) {
+            n->save(n->save_opaque, n->offset - n->media_offset, n->length);
         }
         n->program_active = false;
         n->regs[0x70 / 4] |= 0x20;

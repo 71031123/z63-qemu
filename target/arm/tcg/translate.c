@@ -3426,6 +3426,18 @@ static bool trans_MRS_v7m(DisasContext *s, arg_MRS_v7m *a)
 
 static bool trans_MSR_v7m(DisasContext *s, arg_MSR_v7m *a)
 {
+    /*
+     * S2_B5 D2 only: PRIMASK / BASEPRI / BASEPRI_MAX (SYSm 16..18, the
+     * architectural MSR mask field 0b10) are not inputs of
+     * rebuild_hflags_m32().  The MMU index's NEGPRI bit comes from
+     * armv7m_nvic_neg_prio_requested(), which reads FAULTMASK only, and
+     * nvic_exec_prio() consumes basepri/primask outside hflags.  So the C-loop
+     * hflags rebuild after the helper call is dead work for these three.
+     * FAULTMASK (19), CONTROL (20), every other SYSm and an UNPREDICTABLE
+     * mask value keep the original rebuild.  The helper keeps its void
+     * signature: D1 (the goto_ptr migration of S2_B5) is NOT in this lane.
+     */
+    bool narrow = (a->mask == 2) && (a->sysm >= 16 && a->sysm <= 18);
     TCGv_i32 addr, reg;
 
     if (!arm_dc_feature(s, ARM_FEATURE_M)) {
@@ -3434,8 +3446,35 @@ static bool trans_MSR_v7m(DisasContext *s, arg_MSR_v7m *a)
     addr = tcg_constant_i32((a->mask << 10) | a->sysm);
     reg = load_reg(s, a->rn);
     gen_helper_v7m_msr(tcg_env, addr, reg);
-    /* If we wrote to CONTROL, the EL might have changed */
-    gen_rebuild_hflags(s, true);
+    /* If we wrote to CONTROL or FAULTMASK, the TB flags may have changed */
+    if (!narrow) {
+        gen_rebuild_hflags(s, true);
+    }
+    /*
+     * Line E (s28-perf) Tier 2: Z6III Cortex-M4 RTOS idle loop
+     * (0x08020168..0x08020190) busy-spins without WFI:
+     *   0x08020168: mov.w r0, #0x10; msr basepri, r0
+     *   0x08020170: ldr.w r8, [r5, #0]; cmp r8, #0; bne 0x08020192
+     *   0x0802017a: ldr.w r12, [r6, #0]; cmp r12, #0; it eq; bleq 0x080539b8 (bx lr)
+     *   0x08020188: mov.w r0, #0; msr basepri, r0
+     *   0x08020190: b 0x08020168
+     * At 0x0802018c, BASEPRI has just been cleared to 0 with no ready task
+     * (R8 == 0). Treat this idle-loop unmask as WFI-equivalent so the M4 vCPU
+     * halts cleanly in qemu_wait_io_event() until any NVIC IRQ arrives.
+     * Opt-out: Z63_M4_IDLE_WFI=0.
+     */
+    if (unlikely(s->pc_curr == 0x0802018c && a->mask == 2 && a->sysm == 17)) {
+        static int idle_wfi = -1;
+        if (idle_wfi < 0) {
+            const char *env = getenv("Z63_M4_IDLE_WFI");
+            idle_wfi = !(env && env[0] == '0' && env[1] == '\0');
+        }
+        if (idle_wfi) {
+            gen_update_pc(s, curr_insn_len(s));
+            s->base.is_jmp = DISAS_WFI;
+            return true;
+        }
+    }
     gen_lookup_tb(s);
     return true;
 }

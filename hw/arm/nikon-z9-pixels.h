@@ -6,7 +6,7 @@
 static void raw_pipeline_irq_update(NikonZ9State *s)
 {
     uint32_t pending = 0;
-    if (!s->engine1542_irq || !(s->raw_pipeline_model || s->video_preview_model)) { return; }
+    if (!s->engine1542_irq || !(s->raw_pipeline_model || s->video_preview_model || s->engine1543_stop_ack_model)) { return; }
     for (unsigned i = 0; i < 15; i++) {
         unsigned off = i < 10 ? 0x18 : i < 13 ? 0x10 : i == 13 ? 0x14 : 0x50;
         pending |= s->engine1542_pending[i] & s->engine1542_config[i][off / 4];
@@ -268,7 +268,8 @@ static void raw_pipeline_tick(void *opaque)
      * is enabled. It grants no output transfer: keep an actual decoded or
      * owned sensor input until the original supplier enable is submitted. */
     if (video && s->video_receiver_before_supplier_model &&
-        !(s->engine1542_config[1][4/4]&0x200)) { return; }
+        !(s->engine1542_config[1][4/4]&0x200) &&
+        !(s->compat && s->engine1542_config[1][4/4] == 2)) { return; }
 
     /* Stopped-source reset profile: input clock and primary source unit
      * own new pixel work. Holding/resetting primary cancels future work,
@@ -522,6 +523,7 @@ static void raw_pipeline_tick(void *opaque)
         }
     }
     s->raw_pipeline_frames++;
+    z63_sensor_feed_tick(s);
     if (s->z63_raw_owed && --s->z63_raw_owed == 0) {
         timer_del(s->raw_pipeline_timer);
     }

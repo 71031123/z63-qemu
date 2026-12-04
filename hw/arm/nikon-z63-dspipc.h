@@ -330,6 +330,9 @@ static void z63_dspipc_write(void *opaque, hwaddr off, uint64_t value,
                              "(DECLARED)", d->name, k, dest,
                              w[0], w[1], w[2], w[3]);
             }
+            if (d == &z63_dspipc[2] && (w[0] == 0x1fu || w[0] == 0x20u)) {
+                z63_ipu_handle_np2k_job(w[0], w[1], w[2]);
+            }
             if (d->reply_count < ARRAY_SIZE(d->reply)) {
                 unsigned t = (d->reply_head + d->reply_count) %
                              ARRAY_SIZE(d->reply);
@@ -443,4 +446,331 @@ static void z63_dspipc_init(Object *owner, MemoryRegion *sysmem,
     }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* TL4 Audio DSP (0x1b800000, IPCU 0x1b802000, SPI 54/55, NoC Grp 10) */
+/* ------------------------------------------------------------------ */
+
+#define Z63_TL4_BOOT_MAGIC_PA   0xa00080000ULL
+#define Z63_TL4_BOOT_MAGIC      0x53535353u
+#define Z63_TL4_MAX_AUDIO_BYTES (1024u * 1024u)
+
+typedef struct Z63Tl4Ipc {
+    MemoryRegion mr;
+    const char *name;
+    hwaddr base;
+    Z63RegWindow *core;
+    Z63Noc *noc;
+    qemu_irq irq[2];                /* 0: ACK (SPI 54), 1: MSG (SPI 55) */
+    uint32_t regs[Z63_IPCU_SIZE / 4];
+    QEMUTimer *boot_timer;
+    uint32_t audio_mode;            /* 1:32->24, 2:24->32, 3:32->16, 4:24->16 */
+    uint32_t audio_src_bus;
+    uint32_t audio_dst_bus;
+    uint64_t boots, packs, pack_bytes;
+    uint32_t reply[16][4];
+    uint8_t reply_len[16];
+    unsigned reply_head, reply_count;
+} Z63Tl4Ipc;
+
+static Z63Tl4Ipc z63_tl4_ipc;
+
+static uint32_t *z63_tl4_reg(Z63Tl4Ipc *t, unsigned k, unsigned r)
+{
+    return &t->regs[(Z63_IPCU_MBOX(k) + r) / 4];
+}
+
+static void z63_tl4_ack_update(Z63Tl4Ipc *t)
+{
+    uint32_t status = 0;
+
+    for (unsigned k = 0; k < Z63_IPCU_MBOXES && !status; k++) {
+        if (*z63_tl4_reg(t, k, Z63_IPCU_ASTAT)) {
+            status = Z63_IPCU_MBOX(k);
+        }
+    }
+    t->regs[Z63_IPCU_STATUS(0) / 4] = status;
+    qemu_set_irq(t->irq[0], status != 0);
+}
+
+static void z63_tl4_post(Z63Tl4Ipc *t, const uint32_t *w, unsigned n)
+{
+    unsigned k = Z63_DSPIPC_BOOT_MBOX;
+
+    *z63_tl4_reg(t, k, Z63_IPCU_SRC) = Z63_DSPIPC_DSP_BIT;
+    *z63_tl4_reg(t, k, Z63_IPCU_DEST) = 2;
+    for (unsigned i = 0; i < Z63_IPCU_WORDS; i++) {
+        *z63_tl4_reg(t, k, Z63_IPCU_DATA + 4 * i) = i < n ? w[i] : 0;
+    }
+    t->regs[Z63_IPCU_STATUS(1) / 4] = Z63_IPCU_MBOX(k);
+    qemu_set_irq(t->irq[1], 1);
+}
+
+static bool z63_tl4_busy(Z63Tl4Ipc *t)
+{
+    return t->regs[Z63_IPCU_STATUS(1) / 4] != 0;
+}
+
+static void z63_tl4_next(Z63Tl4Ipc *t)
+{
+    uint32_t w[4];
+    unsigned n;
+
+    if (z63_tl4_busy(t) || !t->reply_count) {
+        return;
+    }
+    memcpy(w, t->reply[t->reply_head], sizeof(w));
+    n = t->reply_len[t->reply_head];
+    t->reply_head = (t->reply_head + 1) % ARRAY_SIZE(t->reply);
+    t->reply_count--;
+    z63_tl4_post(t, w, n);
+}
+
+static void z63_tl4_enqueue(Z63Tl4Ipc *t, const uint32_t *w, unsigned n)
+{
+    if (t->reply_count < ARRAY_SIZE(t->reply)) {
+        unsigned slot = (t->reply_head + t->reply_count) % ARRAY_SIZE(t->reply);
+        memset(t->reply[slot], 0, sizeof(t->reply[slot]));
+        for (unsigned i = 0; i < n && i < 4; i++) {
+            t->reply[slot][i] = w[i];
+        }
+        t->reply_len[slot] = n > 4 ? 4 : n;
+        t->reply_count++;
+    }
+}
+
+static bool z63_tl4_audio_pack(Z63Tl4Ipc *t, uint32_t in_bytes,
+                               uint32_t out_bytes)
+{
+    hwaddr src_pa = 0, dst_pa = 0;
+    g_autofree uint8_t *in_buf = NULL;
+    g_autofree uint8_t *out_buf = NULL;
+
+    if (!t->noc || !in_bytes || !out_bytes ||
+        in_bytes > Z63_TL4_MAX_AUDIO_BYTES ||
+        out_bytes > Z63_TL4_MAX_AUDIO_BYTES) {
+        return false;
+    }
+    if (!z63_noc_translate(t->noc, 10, false, t->audio_src_bus,
+                           in_bytes, &src_pa) ||
+        !z63_noc_translate(t->noc, 10, true, t->audio_dst_bus,
+                           out_bytes, &dst_pa)) {
+        error_report("Z63_TL4: NoC grp10 translate failed src=0x%08x(%u) "
+                     "dst=0x%08x(%u)", t->audio_src_bus, in_bytes,
+                     t->audio_dst_bus, out_bytes);
+        return false;
+    }
+
+    in_buf = g_malloc(in_bytes);
+    out_buf = g_malloc0(out_bytes);
+    if (address_space_read(&address_space_memory, src_pa,
+                           MEMTXATTRS_UNSPECIFIED, in_buf, in_bytes) !=
+        MEMTX_OK) {
+        return false;
+    }
+
+    switch (t->audio_mode) {
+    case 1: { /* 32-bit LE (upper 24 bits, shift=8) -> 24-bit LE */
+        uint32_t samples = MIN(in_bytes / 4u, out_bytes / 3u);
+        for (uint32_t i = 0; i < samples; i++) {
+            out_buf[i * 3u + 0] = in_buf[i * 4u + 1];
+            out_buf[i * 3u + 1] = in_buf[i * 4u + 2];
+            out_buf[i * 3u + 2] = in_buf[i * 4u + 3];
+        }
+        break;
+    }
+    case 2: { /* 24-bit LE -> 32-bit LE (shift=8) */
+        uint32_t samples = MIN(in_bytes / 3u, out_bytes / 4u);
+        for (uint32_t i = 0; i < samples; i++) {
+            out_buf[i * 4u + 0] = 0;
+            out_buf[i * 4u + 1] = in_buf[i * 3u + 0];
+            out_buf[i * 4u + 2] = in_buf[i * 3u + 1];
+            out_buf[i * 4u + 3] = in_buf[i * 3u + 2];
+        }
+        break;
+    }
+    case 3: { /* 32-bit LE -> 16-bit LE (top 16 bits) */
+        uint32_t samples = MIN(in_bytes / 4u, out_bytes / 2u);
+        for (uint32_t i = 0; i < samples; i++) {
+            out_buf[i * 2u + 0] = in_buf[i * 4u + 2];
+            out_buf[i * 2u + 1] = in_buf[i * 4u + 3];
+        }
+        break;
+    }
+    case 4: { /* 24-bit LE -> 16-bit LE (top 16 bits) */
+        uint32_t samples = MIN(in_bytes / 3u, out_bytes / 2u);
+        for (uint32_t i = 0; i < samples; i++) {
+            out_buf[i * 2u + 0] = in_buf[i * 3u + 1];
+            out_buf[i * 2u + 1] = in_buf[i * 3u + 2];
+        }
+        break;
+    }
+    default:
+        return false;
+    }
+
+    if (address_space_write(&address_space_memory, dst_pa,
+                            MEMTXATTRS_UNSPECIFIED, out_buf, out_bytes) !=
+        MEMTX_OK) {
+        return false;
+    }
+    t->packs++;
+    t->pack_bytes += out_bytes;
+    if (t->packs == 1) {
+        error_report("Z63_TL4: audio pack #1 mode=%u in=%u -> out=%u "
+                     "(src=0x%08x->0x%" HWADDR_PRIx " dst=0x%08x->0x%" HWADDR_PRIx ")",
+                     t->audio_mode, in_bytes, out_bytes,
+                     t->audio_src_bus, src_pa, t->audio_dst_bus, dst_pa);
+    }
+    return true;
+}
+
+static void z63_tl4_boot_cb(void *opaque)
+{
+    Z63Tl4Ipc *t = opaque;
+    static const uint32_t ready = 3;
+
+    if (z63_tl4_busy(t)) {
+        timer_mod(t->boot_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  Z63_DSPIPC_BOOT_NS);
+        return;
+    }
+    address_space_stl_le(&address_space_memory, Z63_TL4_BOOT_MAGIC_PA,
+                         Z63_TL4_BOOT_MAGIC, MEMTXATTRS_UNSPECIFIED, NULL);
+    t->boots++;
+    if (t->boots <= Z63_DSPIPC_NAMED) {
+        error_report("Z63_TL4: boot/start ready (magic 0x%08x @ 0x%"
+                     HWADDR_PRIx ", IPCU msg 3)", Z63_TL4_BOOT_MAGIC,
+                     (hwaddr)Z63_TL4_BOOT_MAGIC_PA);
+    }
+    z63_tl4_post(t, &ready, 1);
+}
+
+static void z63_tl4_core_write(void *opaque, hwaddr off, uint32_t value)
+{
+    Z63Tl4Ipc *t = opaque;
+
+    if (off == 0x02c && (value & 0x10)) {
+        address_space_stl_le(&address_space_memory, Z63_TL4_BOOT_MAGIC_PA,
+                             Z63_TL4_BOOT_MAGIC, MEMTXATTRS_UNSPECIFIED, NULL);
+        timer_mod(t->boot_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  Z63_DSPIPC_BOOT_NS);
+    }
+}
+
+static uint64_t z63_tl4_ipc_read(void *opaque, hwaddr off, unsigned size)
+{
+    Z63Tl4Ipc *t = opaque;
+
+    if (size != 4 || (off & 3) || !z63_dspipc_known(off)) {
+        z63_stop_read(t->name, t->base + off, size);
+        return 0;
+    }
+    if (off == Z63_IPCU_CLAIMED) {
+        uint32_t v = 0;
+        for (unsigned k = 0; k < Z63_IPCU_MBOXES; k++) {
+            v |= (*z63_tl4_reg(t, k, Z63_IPCU_SRC) != 0) << k;
+        }
+        return v;
+    }
+    return t->regs[off / 4];
+}
+
+static void z63_tl4_ipc_write(void *opaque, hwaddr off, uint64_t value,
+                              unsigned size)
+{
+    Z63Tl4Ipc *t = opaque;
+    unsigned k, r;
+
+    if (size != 4 || (off & 3) || !z63_dspipc_known(off) ||
+        off == Z63_IPCU_CLAIMED || off == Z63_IPCU_STATUS(0) ||
+        off == Z63_IPCU_STATUS(1)) {
+        z63_stop_write(t->name, t->base + off, size, value);
+        return;
+    }
+    t->regs[off / 4] = value;
+    if (off < Z63_IPCU_MBOX(0)) {
+        return;
+    }
+    k = (off - Z63_IPCU_MBOX(0)) / 0x80;
+    r = (off - Z63_IPCU_MBOX(0)) % 0x80;
+    switch (r) {
+    case Z63_IPCU_SEND:
+        if (value & 1) {
+            uint32_t dest = *z63_tl4_reg(t, k, Z63_IPCU_DEST);
+            uint32_t *w = z63_tl4_reg(t, k, Z63_IPCU_DATA);
+            uint32_t rep[4] = { w[0], w[1], 0, 0 };
+            unsigned rep_n = 3;
+
+            *z63_tl4_reg(t, k, Z63_IPCU_ASTAT) = dest ? dest : 1;
+            if (w[0] == 2 && w[1] == 1) {
+                t->audio_mode = w[2];
+                t->audio_src_bus = w[3];
+                t->audio_dst_bus = w[4];
+                rep[2] = 0;
+                rep_n = 3;
+            } else if (w[0] == 2 && w[1] == 2) {
+                rep[2] = 0;
+                rep_n = 3;
+            } else if (w[0] == 2 && w[1] == 3) {
+                bool ok = z63_tl4_audio_pack(t, w[2], w[3]);
+                rep[2] = ok ? w[2] : 0;
+                rep[3] = ok ? 0 : 1;
+                rep_n = 4;
+            } else {
+                rep[2] = 0;
+                rep[3] = 0;
+                rep_n = 4;
+            }
+            z63_tl4_enqueue(t, rep, rep_n);
+            z63_tl4_ack_update(t);
+            z63_tl4_next(t);
+        }
+        break;
+    case Z63_IPCU_ACLR:
+        *z63_tl4_reg(t, k, Z63_IPCU_ASTAT) &= ~(uint32_t)value;
+        z63_tl4_ack_update(t);
+        break;
+    case Z63_IPCU_RACK:
+        if (*z63_tl4_reg(t, k, Z63_IPCU_SRC) == Z63_DSPIPC_DSP_BIT &&
+            t->regs[Z63_IPCU_STATUS(1) / 4] == Z63_IPCU_MBOX(k)) {
+            memset(z63_tl4_reg(t, k, 0), 0, 0x80);
+            t->regs[Z63_IPCU_STATUS(1) / 4] = 0;
+            qemu_set_irq(t->irq[1], 0);
+            z63_tl4_next(t);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps z63_tl4_ipc_ops = {
+    .read = z63_tl4_ipc_read,
+    .write = z63_tl4_ipc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void z63_tl4_ipc_init(Object *owner, MemoryRegion *sysmem,
+                             DeviceState *gic, Z63RegWindow *core,
+                             Z63Noc *noc)
+{
+    Z63Tl4Ipc *t = &z63_tl4_ipc;
+
+    t->core = core;
+    t->noc = noc;
+    t->base = core->base + Z63_IPCU_OFFSET;
+    t->name = "IPCU-0x1B802000";
+    t->irq[0] = qdev_get_gpio_in(gic, Z63_GIC_SPI(Z63_SPI_TL4_IPCU_0));
+    t->irq[1] = qdev_get_gpio_in(gic, Z63_GIC_SPI(Z63_SPI_TL4_IPCU_1));
+    t->boot_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_tl4_boot_cb, t);
+    core->write_hook = z63_tl4_core_write;
+    core->write_hook_opaque = t;
+    memory_region_init_io(&t->mr, owner, &z63_tl4_ipc_ops, t, t->name,
+                          Z63_IPCU_SIZE);
+    memory_region_add_subregion_overlap(sysmem, t->base, &t->mr, 1);
+}
+
 #endif /* HW_ARM_NIKON_Z63_DSPIPC_H */
+

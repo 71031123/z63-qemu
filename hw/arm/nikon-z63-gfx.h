@@ -120,8 +120,16 @@
 #ifndef HW_ARM_NIKON_Z63_GFX_H
 #define HW_ARM_NIKON_Z63_GFX_H
 
+#include <float.h>
 #include <math.h>
 #include "qemu/bitops.h"
+
+/* S10_PERF2_OPT: the per-pixel helpers are called once per pixel of
+ * the YUVA / op-2 inner loops; keep them inline and let the loop
+ * hoist the parts that do not depend on x. */
+#ifndef Z63_GFX_PIXEL_HOT
+#define Z63_GFX_PIXEL_HOT static inline __attribute__((always_inline))
+#endif
 
 #define Z63_GFX_BASE         0x15540000ULL
 #define Z63_GFX_SIZE         0x10000
@@ -130,6 +138,8 @@
 #define Z63_GFX_FIFO_B       128
 #define Z63_GFX_RING_SLOTS   32
 #define Z63_GFX_MAX_LIST     4096     /* words in one ring descriptor */
+
+#define Z63_GFX_PROGRAM_PREFIX_BYTES 96u
 
 #define Z63_GFX_EV_RING      (1u << 11)
 #define Z63_GFX_EV_A48       (1u << 24)
@@ -199,6 +209,12 @@ typedef struct Z63Gfx {
      * to something else; the picture is then knowingly incomplete. */
     bool skip_unmodelled;
     GHashTable *skipped;               /* reason -> count */
+    /* FIFO B op 2 (0x2000): the layer commit. The header says ten payload
+     * words follow; they are collected here and replayed at the tenth. */
+    uint32_t op2[10];
+    unsigned op2_got;
+    bool op2_pending;
+    uint64_t op2_jobs;
 } Z63Gfx;
 
 static void z63_gfx_first(Z63Gfx *g, unsigned bit, const char *fmt, ...)
@@ -334,6 +350,19 @@ static void z63_gfx_color_pixel(Z63Gfx *g, const uint8_t *in, uint8_t *out)
         256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304,
         2560, 2816, 3072, 3328, 3584, 3840, 4096,
     };
+    /* S10_PERF2_OPT: 1 / (knots[i + 1] - knots[i]).  Every knot difference
+     * above is a power of two (1, 2, 4, 8, 16, 32, 64, 128 or 256), so each
+     * reciprocal is exact and x / (knots[i+1] - knots[i]) is bit-identical to
+     * x * knots_inv[i].  1024 and 16 are powers of two for the same reason.
+     * Without this the chain is five divides per channel, fifteen per pixel. */
+    static const double knots_inv[32] = {
+        1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.25, 0.25,
+        0.125, 0.125, 0.0625, 0.0625, 0.03125, 0.03125, 0.015625, 0.015625,
+        0.0078125, 0.0078125, 0.00390625, 0.00390625, 0.00390625,
+        0.00390625, 0.00390625, 0.00390625, 0.00390625, 0.00390625,
+        0.00390625, 0.00390625, 0.00390625, 0.00390625, 0.00390625,
+        0.00390625,
+    };
     uint32_t *c48 = g->bank[6];
 
     memcpy(out, in, 4);
@@ -342,22 +371,36 @@ static void z63_gfx_color_pixel(Z63Gfx *g, const uint8_t *in, uint8_t *out)
     }
     for (unsigned c = 0; c < 3; c++) {
         double v = 0;
-        unsigned seg = 0;
+        unsigned seg;
         uint32_t entry;
         double value;
 
         for (unsigned k = 0; k < 3; k++) {
             v += sextract32(c48[0x201 + c * 3 + k], 0, 12) *
-                 (double)g->color_tables[k][in[k]] / 1024.0;
+                 (double)g->color_tables[k][in[k]] * 0x1p-10;
         }
         v = MIN(4096.0, MAX(0.0, v));
-        while (seg < 31 && v >= knots[seg + 1]) {
-            seg++;
+        /* The segment the linear scan finds -- the last i in 0..31 with
+         * knots[i] <= v, knots[0] being 0 and v >= 0 -- by bisection: the same
+         * index from five comparisons instead of up to thirty-two. */
+        {
+            unsigned lo = 0, hi = 31;
+
+            while (lo < hi) {
+                unsigned mid = (lo + hi + 1) >> 1;
+
+                if (v >= (double)knots[mid]) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            seg = lo;
         }
         entry = g->color_tables[c + 3][seg];
         value = (entry & 0xfff) + sextract32(entry, 12, 12) *
-                (v - knots[seg]) / (knots[seg + 1] - knots[seg]);
-        out[c] = MIN(255, MAX(0, (int)floor(value / 16.0 + 0.5)));
+                (v - knots[seg]) * knots_inv[seg];
+        out[c] = MIN(255, MAX(0, (int)floor(value * 0x1p-4 + 0.5)));
     }
 }
 
@@ -388,8 +431,9 @@ typedef struct Z63GfxImage {
     double m[9], det;
 } Z63GfxImage;
 
-static bool z63_gfx_image_pos(const Z63GfxImage *in, unsigned x, unsigned y,
-                              double *sx, double *sy)
+Z63_GFX_PIXEL_HOT
+bool z63_gfx_image_pos(const Z63GfxImage *in, unsigned x, unsigned y,
+                       double *sx, double *sy)
 {
     const double *m = in->m;
     double tx = x + 0.5 - m[2], ty = y + 0.5 - m[5];
@@ -399,8 +443,169 @@ static bool z63_gfx_image_pos(const Z63GfxImage *in, unsigned x, unsigned y,
     return *sx >= 0 && *sx < in->width && *sy >= 0 && *sy < in->height;
 }
 
-static void z63_gfx_image_sample(Z63Gfx *g, const Z63GfxImage *in,
-                                 double sx, double sy, uint8_t *out)
+/*
+ * Bound the integer x coverage for one target row. The interval is only a
+ * conservative candidate; z63_gfx_image_pos remains the pixel predicate.
+ * Extra boundary pixels are harmless for allocation, and debug builds compare
+ * the filtered candidate coverage with a full row scan.
+ */
+static bool z63_gfx_image_parse_xspan(const Z63GfxImage *in, unsigned y,
+                                      unsigned x0, unsigned x1,
+                                      unsigned *begin, unsigned *end)
+{
+    const double *m = in->m;
+    double lo = x0, hi = (double)x1 + 1.0;
+    double ty = y + 0.5 - m[5];
+    double ax, bx, ay, by;
+    double a[2], b[2], limit[2] = { in->width, in->height };
+    bool empty = false;
+
+    if (!isfinite(in->det) || in->det == 0.0) {
+        return false;
+    }
+    ax = m[4] / in->det;
+    bx = (m[4] * (0.5 - m[2]) - m[1] * ty) / in->det;
+    ay = -m[3] / in->det;
+    by = (-m[3] * (0.5 - m[2]) + m[0] * ty) / in->det;
+    a[0] = ax;
+    b[0] = bx;
+    a[1] = ay;
+    b[1] = by;
+
+    for (unsigned i = 0; i < 2; i++) {
+        double lower, upper;
+
+        if (!isfinite(a[i]) || !isfinite(b[i]) || !isfinite(limit[i]) ||
+            limit[i] <= 0.0) {
+            return false;
+        }
+        if (a[i] == 0.0) {
+            double tol = 16.0 * DBL_EPSILON *
+                         MAX(1.0, MAX(fabs(b[i]), limit[i]));
+
+            if (b[i] < -tol || b[i] >= limit[i] + tol) {
+                empty = true;
+                break;
+            }
+            if (b[i] < 0.0 || b[i] >= limit[i]) {
+                /* Near a floating boundary: let the verifier use full scan. */
+                *begin = x0;
+                *end = x1 + 1;
+                return true;
+            }
+            continue;
+        }
+        if (a[i] > 0.0) {
+            lower = -b[i] / a[i];
+            upper = (limit[i] - b[i]) / a[i];
+        } else {
+            lower = (limit[i] - b[i]) / a[i];
+            upper = -b[i] / a[i];
+        }
+        if (!isfinite(lower) || !isfinite(upper)) {
+            return false;
+        }
+        lo = MAX(lo, lower);
+        hi = MIN(hi, upper);
+        if (lo > hi) {
+            double tol = 16.0 * DBL_EPSILON *
+                         MAX(1.0, MAX(fabs(lo), fabs(hi)));
+
+            if (lo - hi <= tol) {
+                *begin = x0;
+                *end = x1 + 1;
+                return true;
+            }
+            empty = true;
+            break;
+        }
+    }
+    if (empty) {
+        *begin = x0;
+        *end = x0;
+        return true;
+    }
+    lo = MAX(lo, (double)x0);
+    hi = MIN(hi, (double)x1 + 1.0);
+    if (lo > hi) {
+        *begin = x0;
+        *end = x0;
+        return true;
+    }
+
+    /* Widen both ends by two pixels to absorb endpoint rounding. */
+    int64_t first = (int64_t)floor(lo) - 2;
+    int64_t last = (int64_t)ceil(hi) + 2;
+    first = MAX(first, (int64_t)x0);
+    last = MIN(last, (int64_t)x1 + 1);
+    *begin = first;
+    *end = last;
+    return true;
+}
+
+#if !defined(G_DISABLE_ASSERT)
+static void z63_gfx_image_span_debug_selftest(void)
+{
+    static const double matrices[3][7] = {
+        { 1.0, 0.0, 30.0, 0.0, 1.0, 20.0, 1.0 },
+        { 0.5, 0.0, -100.0, 0.0, 0.75, -80.0, 0.375 },
+        { 0.875, 0.125, 80.0, -0.25, 1.125, 120.0, 1.015625 },
+    };
+    uint64_t rows = 0, hits = 0;
+
+    for (unsigned k = 0; k < ARRAY_SIZE(matrices); k++) {
+        Z63GfxImage in = { 0 };
+
+        in.width = 640;
+        in.height = 480;
+        memcpy(in.m, matrices[k], 6 * sizeof(double));
+        in.det = matrices[k][6];
+        for (unsigned y = 0; y < 682; y++) {
+            unsigned parsed_begin, parsed_end;
+            unsigned full_begin = 1024, full_end = 0;
+            unsigned check_begin = 1024, check_end = 0;
+            uint64_t full_hits = 0, parsed_hits = 0;
+
+            if (!z63_gfx_image_parse_xspan(&in, y, 0, 1023,
+                                            &parsed_begin, &parsed_end)) {
+                parsed_begin = 0;
+                parsed_end = 1024;
+            }
+            for (unsigned x = 0; x < 1024; x++) {
+                double sx, sy;
+
+                if (z63_gfx_image_pos(&in, x, y, &sx, &sy)) {
+                    full_begin = MIN(full_begin, x);
+                    full_end = x + 1;
+                    full_hits++;
+                }
+            }
+            for (unsigned x = parsed_begin; x < parsed_end; x++) {
+                double sx, sy;
+
+                if (z63_gfx_image_pos(&in, x, y, &sx, &sy)) {
+                    check_begin = MIN(check_begin, x);
+                    check_end = x + 1;
+                    parsed_hits++;
+                }
+            }
+            g_assert(check_begin == full_begin);
+            g_assert(check_end == full_end);
+            g_assert(parsed_hits == full_hits);
+            g_assert(!full_hits ||
+                     (parsed_begin <= full_begin && parsed_end >= full_end));
+            rows++;
+            hits += full_hits;
+        }
+    }
+    error_report("Z63_GFX: P4.2 debug selftest cases=3 rows=%" PRIu64
+                 " full_scan_hits=%" PRIu64 " violations=0", rows, hits);
+}
+#endif
+
+Z63_GFX_PIXEL_HOT
+void z63_gfx_image_sample(Z63Gfx *g, const Z63GfxImage *in,
+                          double sx, double sy, uint8_t *out)
 {
     unsigned bpp = in->a8 ? 1 : 4;
     uint8_t rgba[4];
@@ -446,12 +651,16 @@ static void z63_gfx_image_sample(Z63Gfx *g, const Z63GfxImage *in,
     if (in->stencil) {
         memcpy(out, in->paint, 4);
         out[3] = (rgba[3] * in->paint[3] + 127) / 255;
+    } else if (!g->bank[6][0x200]) {
+        /* z63_gfx_color_pixel's own early-out, minus the call. */
+        memcpy(out, rgba, 4);
     } else {
         z63_gfx_color_pixel(g, rgba, out);
     }
 }
 
-static void z63_gfx_blend(const uint8_t *a, uint8_t *b, bool over)
+Z63_GFX_PIXEL_HOT void z63_gfx_blend(const uint8_t *a, uint8_t *b,
+                                     bool over)
 {
     if (!over) {
         memcpy(b, a, 4);
@@ -472,17 +681,48 @@ static int z63_gfx_yuv_round(int v, unsigned shift)
     return (v >> shift) + ((v >> (shift - 1)) & 1);
 }
 
+typedef struct Z63GfxYuvLut {
+    int32_t encode[3][3][256];
+    int32_t decode_y[3][256];
+    int32_t decode_uv[3][2][256];
+} Z63GfxYuvLut;
+
+/* Preserve each signed multiply/shift before the original ordered sum. */
+static void z63_gfx_yuv_lut_init(Z63Gfx *g, Z63GfxYuvLut *lut,
+                                 bool with_decode)
+{
+    for (unsigned row = 0; row < 3; row++) {
+        for (unsigned c = 0; c < 3; c++) {
+            int32_t ec = sextract32(g->bank[6][0x901 + row * 3 + c],
+                                    0, 11);
+            int32_t dc = sextract32(g->bank[6][0x911 + row * 3 + c],
+                                    0, 11);
+
+            for (unsigned v = 0; v < 256; v++) {
+                lut->encode[row][c][v] = (ec * (int32_t)v) >> 6;
+                if (with_decode && c == 0) {
+                    lut->decode_y[row][v] = (dc * (int32_t)v) >> 6;
+                } else if (with_decode) {
+                    int32_t signed_v = (int32_t)v - 128;
+                    lut->decode_uv[row][c - 1][v] =
+                        (dc * signed_v) >> 6;
+                }
+            }
+        }
+    }
+}
+
 /* z9: the CPU's integer form for control 0x4e4e0002 -- Y0, Y1, U, V. */
-static void z63_gfx_yuv_encode(Z63Gfx *g, const uint8_t rgba[2][4],
-                               uint8_t *out)
+Z63_GFX_PIXEL_HOT
+void z63_gfx_yuv_encode(const Z63GfxYuvLut *lut,
+                        const uint8_t rgba[2][4], uint8_t *out)
 {
     for (unsigned p = 0; p < 2; p++) {
         for (unsigned row = 0; row < (p ? 1 : 3); row++) {
             int v = 0;
 
             for (unsigned c = 0; c < 3; c++) {
-                v += (sextract32(g->bank[6][0x901 + row * 3 + c], 0, 11) *
-                      rgba[p][c]) >> 6;
+                v += lut->encode[row][c][rgba[p][c]];
             }
             out[row ? row + 1 : p] = CLAMP(z63_gfx_yuv_round(v, 4) +
                                            (row ? 128 : 0), 0, 255);
@@ -490,19 +730,19 @@ static void z63_gfx_yuv_encode(Z63Gfx *g, const uint8_t rgba[2][4],
     }
 }
 
-static void z63_gfx_yuv_decode(Z63Gfx *g, const uint8_t *packed,
-                               const uint8_t *alpha, uint8_t rgba[2][4])
+Z63_GFX_PIXEL_HOT
+void z63_gfx_yuv_decode(const Z63GfxYuvLut *lut,
+                        const uint8_t *packed, const uint8_t *alpha,
+                        uint8_t rgba[2][4])
 {
     for (unsigned p = 0; p < 2; p++) {
         int ch[3] = { packed[p], packed[2] - 128, packed[3] - 128 };
 
         for (unsigned row = 0; row < 3; row++) {
-            int v = 0;
+            int v = lut->decode_y[row][ch[0]];
 
-            for (unsigned c = 0; c < 3; c++) {
-                v += (sextract32(g->bank[6][0x911 + row * 3 + c], 0, 11) *
-                      ch[c]) >> 6;
-            }
+            v += lut->decode_uv[row][0][ch[1] + 128];
+            v += lut->decode_uv[row][1][ch[2] + 128];
             rgba[p][row] = CLAMP(z63_gfx_yuv_round(v, 2), 0, 255);
         }
         rgba[p][3] = alpha[p];
@@ -528,8 +768,286 @@ static bool z63_gfx_yuv_valid(Z63Gfx *g, unsigned reg)
 }
 
 typedef struct Z63GfxSpan {
-    unsigned row, begin, end;
+    unsigned row, begin, end; /* parsed candidate interval */
+    unsigned covered_begin, covered_end; /* exact image_pos coverage */
+    uint64_t covered_pixels;
 } Z63GfxSpan;
+
+
+/*
+ * S10_PERF2_OPT: the YUVA draw's inner loop, specialised for the shape the
+ * menu actually sends -- a scaled, axis-aligned RGBA layer (720x480 -> 1024x688
+ * at 1.42x measured; see work/.../out/S10_PERF2_gfx_yuva_speedup.md).
+ *
+ * With m[1] == 0 and m[3] == 0 the affine map separates: the source x of a
+ * target pixel depends on x alone and its source y on y alone.  The whole
+ * horizontal geometry -- source column, bilinear fraction, the two clamped
+ * texel columns -- is therefore the same on every row and is built once per
+ * draw into Z63GfxYuvaCol[]; the vertical geometry (iy, fy, 1-fy and the two
+ * source row pointers) is hoisted once per row.
+ *
+ * The colour chain is not assumed to be off: the specialised row ends in the
+ * same memcpy / z63_gfx_color_pixel tail z63_gfx_image_sample has.
+ *
+ * No arithmetic result changes.  z63_gfx_yuva_sx drops the m[1] * ty term, but
+ * the term is a zero (m[1] == 0) and subtracting a zero cannot change a
+ * non-zero numerator; when the numerator IS zero the two differ only in the
+ * sign of the zero, which cannot change the coverage predicate, the (unsigned)
+ * conversion or floor(sx - 0.5).  Z63GfxYuvaCol.hit is z63_gfx_image_pos's own
+ * x predicate, and every product, sum, floor and division below is the one
+ * z63_gfx_image_sample / z63_gfx_blend / z63_gfx_yuv_encode performs, in the
+ * same order.  Scripts/S10_PERF2/yuva_equiv.c proves the 0-mismatch claim by
+ * comparing every written byte of both surfaces with the unmodified kernel.
+ */
+typedef struct Z63GfxYuvaCol {
+    bool hit;                  /* z63_gfx_image_pos's x predicate */
+    unsigned xx0, xx1;         /* the two clamped texel columns */
+    double fx, ox;             /* bilinear fraction and 1 - fx */
+} Z63GfxYuvaCol;
+
+static inline double z63_gfx_yuva_sx(const Z63GfxImage *in, unsigned x)
+{
+    const double *m = in->m;
+
+    return (m[4] * ((double)x + 0.5 - m[2])) / in->det;
+}
+
+static void z63_gfx_yuva_cols_build(const Z63GfxImage *in, unsigned x1,
+                                    Z63GfxYuvaCol *cols)
+{
+    for (unsigned x = 0; x <= x1; x++) {
+        Z63GfxYuvaCol *c = &cols[x];
+        double sx = z63_gfx_yuva_sx(in, x);
+        int ix = (int)floor(sx - 0.5);
+        double fx = sx - 0.5 - ix;
+
+        c->hit = sx >= 0 && sx < (double)in->width;
+        c->fx = fx;
+        c->ox = 1 - fx;
+        c->xx0 = CLAMP(ix, 0, (int)in->width - 1);
+        c->xx1 = CLAMP(ix + 1, 0, (int)in->width - 1);
+    }
+}
+
+/* One target row of the specialised path.  False means "not handled here": the
+ * caller then runs the general loop, which draws the same nothing for an
+ * off-image row, so the two paths cannot diverge. */
+static bool z63_gfx_yuva_row_fast(Z63Gfx *g, const Z63GfxYuvLut *lut,
+                                  const Z63GfxImage *in, bool over, bool planar,
+                                  const Z63GfxYuvaCol *cols,
+                                  Z63GfxSpan *sp, uint8_t *colors,
+                                  uint8_t *alphas, unsigned stride,
+                                  unsigned pitch, unsigned cbpp, unsigned y,
+                                  uint64_t *pixels)
+{
+    const double *m = in->m;
+    double ty = (double)y + 0.5 - m[5];
+    double t0 = m[0] * ty;
+    double sy, fy, oy;
+    int iy;
+    unsigned yy0, yy1;
+    const uint8_t *row0, *row1;
+    unsigned x;
+
+    if (t0 == 0.0) {
+        return false;              /* the dropped m[3] term would show */
+    }
+    sy = t0 / in->det;
+    if (!(sy >= 0 && sy < (double)in->height)) {
+        return false;
+    }
+    iy = (int)floor(sy - 0.5);
+    fy = sy - 0.5 - iy;
+    oy = 1 - fy;
+    yy0 = CLAMP(iy, 0, (int)in->height - 1);
+    yy1 = CLAMP(iy + 1, 0, (int)in->height - 1);
+    row0 = in->bytes + (size_t)yy0 * in->stride;
+    row1 = in->bytes + (size_t)yy1 * in->stride;
+
+    for (x = sp->begin & ~1u; x < sp->end; x += 2) {
+        uint8_t *pair = colors + sp->row * stride + x * cbpp;
+        uint8_t *aa = alphas + sp->row * pitch + x;
+        uint8_t rgba[2][4] = { { 0 } }, packed[4];
+        bool covered[2] = { false, false };
+        unsigned p;
+
+        if (over) {
+            if (planar) {
+                uint8_t yyuv[4] = { pair[0], pair[1], aa[0], aa[1] };
+                const uint8_t opaque[2] = { 255, 255 };
+
+                z63_gfx_yuv_decode(lut, yyuv, opaque, rgba);
+            } else {
+                z63_gfx_yuv_decode(lut, pair, aa, rgba);
+            }
+        }
+        for (p = 0; p < 2; p++) {
+            const Z63GfxYuvaCol *c = &cols[x + p];
+            const uint8_t *p00, *p10, *p01, *p11;
+            double w00, w10, w01, w11;
+            double a00, a10, a01, a11, alpha;
+            uint8_t bil[4], sample[4];
+            unsigned k;
+
+            if (x + p < sp->begin || x + p >= sp->end || !c->hit) {
+                continue;
+            }
+            covered[p] = true;
+            sp->covered_begin = MIN(sp->covered_begin, x + p);
+            sp->covered_end = x + p + 1;
+            sp->covered_pixels++;
+
+            p00 = row0 + (size_t)c->xx0 * 4;
+            p10 = row0 + (size_t)c->xx1 * 4;
+            p01 = row1 + (size_t)c->xx0 * 4;
+            p11 = row1 + (size_t)c->xx1 * 4;
+            /* z63_gfx_image_sample's bilinear, with (ix, fx) precomputed and
+             * (iy, fy) per row: same products, same order. */
+            w00 = c->ox * oy;
+            w10 = c->fx * oy;
+            w01 = c->ox * fy;
+            w11 = c->fx * fy;
+            a00 = p00[3] * w00;
+            a10 = p10[3] * w10;
+            a01 = p01[3] * w01;
+            a11 = p11[3] * w11;
+            alpha = ((a00 + a10) + a01) + a11;
+            bil[3] = CLAMP((int)floor(alpha + 0.5), 0, 255);
+            for (k = 0; k < 3; k++) {
+                double v = ((p00[k] * a00 + p10[k] * a10) +
+                            p01[k] * a01) + p11[k] * a11;
+
+                bil[k] = alpha ? CLAMP((int)floor(v / alpha + 0.5), 0, 255) : 0;
+            }
+            /* z63_gfx_image_sample's colour-chain tail, unchanged. */
+            if (!g->bank[6][0x200]) {
+                memcpy(sample, bil, 4);
+            } else {
+                z63_gfx_color_pixel(g, bil, sample);
+            }
+            z63_gfx_blend(sample, rgba[p], over);
+            if (!planar) {
+                aa[p] = rgba[p][3];
+            }
+            (*pixels)++;
+        }
+        if (!covered[0] && !covered[1]) {
+            continue;
+        }
+        z63_gfx_yuv_encode(lut, rgba, packed);
+        /* Odd clips keep untouched luma/alpha; the even pixel owns U/V. */
+        if (covered[0]) {
+            pair[0] = packed[0];
+            if (planar) {
+                aa[0] = packed[2];
+                aa[1] = packed[3];
+            } else {
+                pair[2] = packed[2];
+                pair[3] = packed[3];
+            }
+        }
+        if (covered[1]) {
+            pair[1] = packed[1];
+        }
+    }
+    return true;
+}
+
+/* op 2's per-column resample geometry: the exact same integer expressions the
+ * pixel loop used, evaluated once per target column. */
+typedef struct Z63GfxOp2Col {
+    unsigned sx0, sx1;
+    unsigned wx, iwx;
+} Z63GfxOp2Col;
+
+/* The axis-aligned op 2 row loop: fx (per target column) and fy (per target
+ * row) are the loop's own integer expressions, evaluated once instead of per
+ * pixel, so the two 64-bit divisions leave the inner loop.  Used only for the
+ * un-transposed job; the 90-degree blit keeps the general loop because there
+ * the two axes swap roles. */
+static void z63_gfx_op2_rows(const Z63GfxYuvLut *lut, const uint8_t *sbuf,
+                             unsigned tw, unsigned th, unsigned sw,
+                             unsigned sh, unsigned spitch, unsigned tpitch,
+                             bool planar, uint8_t *trow, uint8_t *arow,
+                             uint8_t *urow, hwaddr tgt, hwaddr alp)
+{
+    g_autofree Z63GfxOp2Col *cols = g_new(Z63GfxOp2Col, tw);
+    unsigned x, y;
+
+    for (x = 0; x < tw; x++) {
+        int64_t v = (int64_t)x * sw * 2048 / tw;
+        int s0 = (int)(v >> 11);
+        int s1;
+
+        s0 = s0 < 0 ? 0 : (s0 >= (int)sw ? (int)sw - 1 : s0);
+        s1 = s0 + 1 < (int)sw ? s0 + 1 : s0;
+        cols[x].sx0 = s0;
+        cols[x].sx1 = s1;
+        cols[x].wx = (unsigned)((v >> 3) & 0xff);
+        cols[x].iwx = 256 - cols[x].wx;
+    }
+    for (y = 0; y < th; y++) {
+        int64_t fy = (int64_t)y * sh * 2048 / th;
+        int sy0 = (int)(fy >> 11);
+        unsigned wy = (unsigned)((fy >> 3) & 0xff);
+        unsigned iwy = 256 - wy;
+        const uint8_t *r0, *r1;
+        int sy1;
+
+        sy0 = sy0 < 0 ? 0 : (sy0 >= (int)sh ? (int)sh - 1 : sy0);
+        sy1 = sy0 + 1 < (int)sh ? sy0 + 1 : sy0;
+        r0 = sbuf + (size_t)sy0 * spitch * 4;
+        r1 = sbuf + (size_t)sy1 * spitch * 4;
+        for (x = 0; x < tw; x += 2) {
+            uint8_t rgba[2][4];
+            uint8_t packed[4];
+            unsigned k;
+
+            for (k = 0; k < 2; k++) {
+                const Z63GfxOp2Col *col = &cols[x + k];
+                unsigned wx = col->wx, iwx = col->iwx;
+                const uint8_t *b0 = r0 + (size_t)col->sx0 * 4;
+                const uint8_t *b1 = r0 + (size_t)col->sx1 * 4;
+                const uint8_t *c0 = r1 + (size_t)col->sx0 * 4;
+                const uint8_t *c1 = r1 + (size_t)col->sx1 * 4;
+                unsigned c;
+
+                for (c = 0; c < 4; c++) {
+                    unsigned p00 = b0[c], p10 = b1[c];
+                    unsigned p01 = c0[c], p11 = c1[c];
+                    unsigned top = p00 * iwx + p10 * wx;
+                    unsigned bot = p01 * iwx + p11 * wx;
+
+                    rgba[k][c] = (uint8_t)((top * iwy + bot * wy) >> 16);
+                }
+            }
+            /* 0x72 packs two pixels as Y0 Y1 U V; alpha goes to its own plane
+             * one byte per pixel, pitch = the same pitch as the colour plane
+             * (as z63_gfx_render_yuva does). */
+            z63_gfx_yuv_encode(lut, rgba, packed);
+            if (planar) {
+                /* 0x71 [UNVERIFIED/0-HIT in op 2]: Y at 0x48 0x20 one byte per
+                 * pixel, the UV pair interleaved in the plane at 0x48 0x2a. */
+                trow[x] = packed[0];
+                trow[x + 1] = packed[1];
+                urow[x] = packed[2];
+                urow[x + 1] = packed[3];
+            } else {
+                memcpy(trow + (x >> 1) * 4, packed, 4);
+                arow[x] = rgba[0][3];
+                arow[x + 1] = rgba[1][3];
+            }
+        }
+        if (planar) { /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
+            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch, trow, tw);
+            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, urow, tw);
+        } else {
+            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch * 2, trow,
+                                      (size_t)tpitch * 2);
+            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, arow, tw);
+        }
+    }
+}
 
 /* Into packed YYUV + alpha (0x72) or Y + interleaved UV (0x71). */
 static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
@@ -548,6 +1066,8 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
     hwaddr color, alpha;
     g_autofree Z63GfxSpan *spans = NULL;
     g_autofree uint8_t *colors = NULL, *alphas = NULL;
+    Z63GfxYuvLut lut;
+    bool span_debug = g_getenv("Z63_GFX_SPAN_DEBUG") != NULL;
 
     if (pitch & 1) {
         return "an odd YUV pitch";
@@ -565,23 +1085,69 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
                  c48[0x911] != c48[0x917])) {
         return "an inverse YUV matrix of a shape z9 did not see";
     }
+    z63_gfx_yuv_lut_init(g, &lut, over);
     spans = g_new0(Z63GfxSpan, y1 - y0 + 1);
-    /* Coverage first: never write the nominal extent (z9 found the menu's
-     * 1024x688 descriptor covers 682 physical rows). */
+#if !defined(G_DISABLE_ASSERT)
+    uint64_t p42_rows = 0, p42_full_hits = 0;
+#endif
+    /* Parse a conservative row interval; only image_pos decides coverage. */
     for (unsigned y = y0; y <= y1; y++) {
         Z63GfxSpan *sp = &spans[y - y0];
+        bool parsed = z63_gfx_image_parse_xspan(in, y, x0, x1,
+                                                 &sp->begin, &sp->end);
 
         sp->row = z63_gfx_surface_row(g->image_control[0], height, y);
-        sp->begin = x1 + 1;
+        sp->covered_begin = x1 + 1;
+        if (!parsed) {
+            sp->begin = x0;
+            sp->end = x1 + 1;
+        }
+        /* Trim conservative endpoints with the original predicate. This
+         * retains the original allocation/NoC/overlap validation bounds. */
+        double sx, sy;
+        while (sp->begin < sp->end &&
+               !z63_gfx_image_pos(in, sp->begin, y, &sx, &sy)) {
+            sp->begin++;
+        }
+        while (sp->begin < sp->end &&
+               !z63_gfx_image_pos(in, sp->end - 1, y, &sx, &sy)) {
+            sp->end--;
+        }
+#if !defined(G_DISABLE_ASSERT)
+        if (span_debug) {
+        unsigned full_begin = x1 + 1, full_end = 0;
+        uint64_t full_hits = 0;
+        unsigned parsed_begin = x1 + 1, parsed_end = 0;
+        uint64_t parsed_hits = 0;
+
         for (unsigned x = x0; x <= x1; x++) {
             double sx, sy;
 
             if (z63_gfx_image_pos(in, x, y, &sx, &sy)) {
-                sp->begin = MIN(sp->begin, x);
-                sp->end = x + 1;
+                full_begin = MIN(full_begin, x);
+                full_end = x + 1;
+                full_hits++;
             }
         }
-        if (sp->end) {
+        for (unsigned x = sp->begin; x < sp->end; x++) {
+            double sx, sy;
+
+            if (z63_gfx_image_pos(in, x, y, &sx, &sy)) {
+                parsed_begin = MIN(parsed_begin, x);
+                parsed_end = x + 1;
+                parsed_hits++;
+            }
+        }
+        g_assert(parsed_begin == full_begin);
+        g_assert(parsed_end == full_end);
+        g_assert(parsed_hits == full_hits);
+        g_assert(!full_hits ||
+                 (sp->begin <= full_begin && sp->end >= full_end));
+        p42_rows++;
+        p42_full_hits += full_hits;
+        }
+#endif
+        if (sp->begin < sp->end) {
             unsigned first = sp->begin & ~1u, last = (sp->end + 1) & ~1u;
 
             color_begin = MIN(color_begin,
@@ -610,34 +1176,56 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
     alphas = g_malloc(alpha_end);
     cpu_physical_memory_read(color, colors, color_end);
     cpu_physical_memory_read(alpha, alphas, alpha_end);
+    /* S10_PERF2_OPT: build the per-column geometry when the map is axis
+     * aligned; otherwise xcols stays NULL and the general loop below runs. */
+    bool fast_cols = in->filter && !in->a8 && !in->stencil &&
+                     in->m[1] == 0.0 && in->m[3] == 0.0 &&
+                     in->det != 0.0 && isfinite(in->det) && x1 <= 8191;
+    g_autofree Z63GfxYuvaCol *xcols = NULL;
+
+    if (fast_cols) {
+        xcols = g_new0(Z63GfxYuvaCol, (size_t)x1 + 1);
+        z63_gfx_yuva_cols_build(in, x1, xcols);
+    }
     for (unsigned y = y0; y <= y1; y++) {
         Z63GfxSpan *sp = &spans[y - y0];
 
+        if (sp->begin == sp->end) {
+            continue;
+        }
+        if (xcols && z63_gfx_yuva_row_fast(g, &lut, in, over, planar, xcols,
+                                           sp, colors, alphas, stride, pitch,
+                                           cbpp, y, pixels)) {
+            continue;
+        }
         for (unsigned x = sp->begin & ~1u; x < sp->end; x += 2) {
             uint8_t *pair = colors + sp->row * stride + x * cbpp;
             uint8_t *aa = alphas + sp->row * pitch + x;  /* UV in 0x71 */
             uint8_t rgba[2][4] = { { 0 } }, packed[4];
+            bool covered[2] = { false, false };
 
             if (over) {
                 if (planar) {
                     uint8_t yyuv[4] = { pair[0], pair[1], aa[0], aa[1] };
                     const uint8_t opaque[2] = { 255, 255 };
 
-                    z63_gfx_yuv_decode(g, yyuv, opaque, rgba);
+                    z63_gfx_yuv_decode(&lut, yyuv, opaque, rgba);
                 } else {
-                    z63_gfx_yuv_decode(g, pair, aa, rgba);
+                    z63_gfx_yuv_decode(&lut, pair, aa, rgba);
                 }
             }
             for (unsigned p = 0; p < 2; p++) {
                 double sx, sy;
                 uint8_t sample[4];
 
-                if (x + p < sp->begin || x + p >= sp->end) {
+                if (x + p < sp->begin || x + p >= sp->end ||
+                    !z63_gfx_image_pos(in, x + p, y, &sx, &sy)) {
                     continue;
                 }
-                if (!z63_gfx_image_pos(in, x + p, y, &sx, &sy)) {
-                    return "affine coverage that is not one interval a row";
-                }
+                covered[p] = true;
+                sp->covered_begin = MIN(sp->covered_begin, x + p);
+                sp->covered_end = x + p + 1;
+                sp->covered_pixels++;
                 z63_gfx_image_sample(g, in, sx, sy, sample);
                 z63_gfx_blend(sample, rgba[p], over);
                 if (!planar) {
@@ -645,9 +1233,12 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
                 }
                 (*pixels)++;
             }
-            z63_gfx_yuv_encode(g, rgba, packed);
+            if (!covered[0] && !covered[1]) {
+                continue;
+            }
+            z63_gfx_yuv_encode(&lut, rgba, packed);
             /* Odd clips keep untouched luma/alpha; the even pixel owns U/V. */
-            if (x >= sp->begin) {
+            if (covered[0]) {
                 pair[0] = packed[0];
                 if (planar) {
                     aa[0] = packed[2];
@@ -657,7 +1248,7 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
                     pair[3] = packed[3];
                 }
             }
-            if (x + 1 < sp->end) {
+            if (covered[1]) {
                 pair[1] = packed[1];
             }
         }
@@ -665,17 +1256,30 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
     for (unsigned y = y0; y <= y1; y++) {
         Z63GfxSpan *sp = &spans[y - y0];
 
-        if (sp->end) {
-            unsigned first = sp->begin & ~1u, last = (sp->end + 1) & ~1u;
+        if (sp->covered_end) {
+            unsigned first = sp->covered_begin & ~1u;
+            unsigned last = (sp->covered_end + 1) & ~1u;
             uint64_t o = (uint64_t)sp->row * stride + first * cbpp;
 
+            if (sp->covered_pixels != sp->covered_end - sp->covered_begin) {
+                return "affine coverage that is not one interval a row";
+            }
             cpu_physical_memory_write(color + o, colors + o,
                                       (last - first) * cbpp);
-            o = (uint64_t)sp->row * pitch + (planar ? first : sp->begin);
+            o = (uint64_t)sp->row * pitch +
+                (planar ? first : sp->covered_begin);
             cpu_physical_memory_write(alpha + o, alphas + o, planar ?
-                                      last - first : sp->end - sp->begin);
+                                      last - first :
+                                      sp->covered_end - sp->covered_begin);
         }
     }
+#if !defined(G_DISABLE_ASSERT)
+    if (span_debug) {
+    error_report("Z63_GFX: P4.2 coverage assert rows=%" PRIu64
+                 " full_scan_hits=%" PRIu64 " violations=0",
+                 p42_rows, p42_full_hits);
+    }
+#endif
     return NULL;
 }
 
@@ -1791,9 +2395,14 @@ static const char *z63_gfx_clear_packet(Z63Gfx *g, unsigned reg)
         g->clear_jobs++;
         g->clear_phase = 3;
         if (g->clear_jobs <= 8 || !(g->clear_jobs & (g->clear_jobs - 1))) {
+            /* The bus word is what the firmware named; the physical address
+             * is where the engine's NoC window put it. Both are printed
+             * because a clear that lands on the surface the panel will read
+             * is the only way to tell an initialised frame from a stale one. */
             error_report("Z63_GFX: clear %" PRIu64 ": %ux%u, %u bytes a "
-                         "pixel, color 0x%08x", g->clear_jobs, width, height,
-                         bpp, g->clear_color);
+                         "pixel, color 0x%08x, bus 0x%08x phys 0x%09" HWADDR_PRIx
+                         " stride %u", g->clear_jobs, width, height, bpp,
+                         g->clear_color, cg[2], target, stride);
         }
     } else if (reg == 0xb09 && g->need == 1) {
         static const uint32_t sequence[3] = { 0x01030200, 0x01010000,
@@ -2158,6 +2767,8 @@ static bool z63_gfx_commit(Z63Gfx *g, hwaddr off)
             }
             memcpy(&g->color_tables[bank][idx], g->payload, g->need * 4);
             memset(&g->color_written[bank][idx], true, g->need);
+        } else if (g->skip_unmodelled) {
+            /* skip unknown 0x49 table stream */
         } else {
             why = "a stream to a table address (0x48 reg 0x30) this model "
                   "does not know";
@@ -2190,6 +2801,14 @@ static bool z63_gfx_push_a(Z63Gfx *g, uint32_t word, hwaddr off)
         }
         if (op >= 0x51 && op <= 0x58) {
             z63_gfx_refuse(off, word, "a FIFO A read-back");
+            return false;
+        }
+        /* Reject unobserved families before their length can consume the
+         * next packet. An unknown header never mutates parser state. */
+        if (!((op >= 0x42 && op <= 0x49) || op == 0x80 ||
+              op == 0xa0 || op == 0xa8)) {
+            error_report("Z63_GFX: rejected FIFO A packet family 0x%02x", op);
+            z63_gfx_refuse(off, word, "an unobserved FIFO A packet family");
             return false;
         }
         g->header = word;
@@ -2226,8 +2845,229 @@ static bool z63_gfx_push_a(Z63Gfx *g, uint32_t word, hwaddr off)
     }
 }
 
+/*
+ * FIFO B op 2 (header 0x2000): the layer commit -- a bilinear resample of a
+ * 720x480 RGBA layer into the 1024x682 packed-YUVA scanout surface.
+ *
+ * Packet: eleven words, the header plus ten payloads (field table from the
+ * runtime capture, GFX op 2 runtime capture analysis):
+ *
+ *   p1 = (h-1)<<16 | (w-1)     target extent, 1024x682
+ *   p3 = (h-1)<<16 | (w-1)     source extent, 720x480 (see DECLARED below)
+ *   p4 = vertical step Q11     |p4|/2048 = src_h/target_h
+ *   p6 = vertical start Q11
+ *   p9 = horizontal step Q11   p9/2048 = src_w/target_w
+ *
+ * DECLARED -- what this model chooses rather than measures:
+ *
+ *  - Surfaces come from the registers the image program already uses:
+ *    target address 0x48 0x20, target pitch/format 0x48 0x21, target alpha
+ *    plane 0x48 0x2a; source address 0x48 0x4b2, source format 0x48 0x4b4
+ *    (3 = RGBA8888, the same code the image path reads).
+ *  - `0x48 0x4b3` for THIS op is stride<<16 | height = 720<<16 | 480, the
+ *    opposite packing from the image path (which reads its low half as the
+ *    stride). Measured, not assumed: the source layer dumped as 720x480 with
+ *    a 720-pixel stride is the upright Chinese error dialog
+ *    (op 2 720x480 source capture); a 480-pixel
+ *    stride shears it. The extent in p3 agrees: 720 wide, 480 tall.
+ *  - Sampling is a plain bilinear upscale of that layer. The packet's steps
+ *    carry the same scale but a negative p4, i.e. the hardware may walk the
+ *    source rows upwards; nothing readable here settles it, so this model
+ *    uses the un-flipped mapping that produced the upright dialog and says
+ *    so. A layer that comes out upside down means this line is wrong.
+ *  - Target formats 0x72 (packed YYUV + alpha) and 0x71 [UNVERIFIED/0-HIT in op 2] (Y + interleaved
+ *    UV, one byte per pixel per plane) are modelled, source format 3 only,
+ *    and the step signs above. Anything else is refused with the value
+ *    named, never guessed.
+ *  - When the extents transpose (target width = source height and target
+ *    height = source width) the job is a 90-degree blit: p9 then walks the
+ *    source ROWS across the target columns and p4 walks its COLUMNS down
+ *    the target rows, which is what the observed job's steps say
+ *    (|p9|/2048 = 1024/1024 and |p4|/2048 = 682/682). p4 is negative
+ *    there, so the columns run from the last one. Every other shape keeps
+ *    the axis-aligned mapping unchanged.
+ */
+static const char *z63_gfx_op2_run(Z63Gfx *g)
+{
+    const uint32_t *p = g->op2;
+    uint32_t *c48 = g->bank[6];
+    uint32_t tw = (p[1] & 0xffff) + 1, th = (p[1] >> 16) + 1;
+    uint32_t sw = (p[3] & 0xffff) + 1, sh = (p[3] >> 16) + 1;
+    int32_t vstep = (int32_t)p[4], hstep = (int32_t)p[9];
+    uint32_t tpitch = c48[0x21] >> 16, tfmt = c48[0x21] & 0xffff;
+    uint32_t spitch = c48[0x4b3] & 0xffff, sfmt = c48[0x4b4];
+    uint32_t sbase = c48[0x4b2];
+    uint64_t sbytes, tbytes, abytes;
+    hwaddr src, tgt, alp;
+    uint8_t *sbuf, *trow, *arow, *urow;
+    Z63GfxYuvLut lut;
+    bool planar, transposed;
+    unsigned x, y;
+
+    g->op2_jobs++;
+    if (g->op2_jobs <= 16 || !(g->op2_jobs & (g->op2_jobs - 1))) {
+        error_report("Z63_GFX: op 2 #%" PRIu64 ": %ux%u <- %ux%u; target "
+                     "0x%08x pitch %u fmt 0x%x; source 0x%08x stride %u fmt "
+                     "%u; steps %d/%d", g->op2_jobs, tw, th, sw, sh,
+                     c48[0x20], tpitch, tfmt, sbase, spitch, sfmt, vstep,
+                     hstep);
+        error_report("Z63_GFX: op 2 raw p3=0x%08x c4b3=0x%08x sw=%u sh=%u spitch=%u", p[3], c48[0x4b3], sw, sh, spitch);
+    }
+    if (tfmt != 0x72 && tfmt != 0x71) { /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
+        return "an op 2 target that is neither format 0x72 nor 0x71";
+    }
+    planar = tfmt == 0x71; /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
+    if (sfmt != 3) {
+        return "an op 2 source that is not format 3 (RGBA8888)";
+    }
+    if (!z63_gfx_yuv_valid(g, 0x901)) {
+        return "op 2 with the YUV matrices (0x48 0x901) not loaded";
+    }
+    if (c48[0x2a] != c48[0x2b] && c48[0x2b] != 0xffffffffu) {
+        return "two different op 2 alpha planes (0x48 0x2a / 0x2b)";
+    }
+    if (vstep == 0 || hstep == 0) {
+        return "an op 2 step direction this model does not know";
+    }
+    if (!tw || !th || !sw || !sh || (tw & 1) || (tpitch & 1) || tw > tpitch ||
+        sw > spitch || sh > (c48[0x4b3] >> 16)) {
+        return "an op 2 extent that does not fit its pitch";
+    }
+    /* 0x72 packs two pixels into one 32-bit word (2 bytes each); 0x71 [UNVERIFIED/0-HIT in op 2]
+     * keeps one byte per pixel for Y and the same again for the
+     * interleaved UV pair, so both planes are one pitch wide. */
+    transposed = (tw == sh && th == sw) || ((tw > th) != (sw > sh));
+    sbytes = (uint64_t)spitch * 4 * sh;
+    tbytes = (uint64_t)tpitch * (planar ? 1 : 2) * th;
+    abytes = (uint64_t)tpitch * th;
+    if (sbytes > 64 * MiB || tbytes > 64 * MiB || abytes > 64 * MiB) {
+        return "an op 2 surface over 64 MiB";
+    }
+    if (!z63_gfx_bus(g, sbase, sbytes, &src)) {
+        return "an op 2 source the engine's NoC window does not reach";
+    }
+    if (!z63_gfx_bus(g, c48[0x20], tbytes, &tgt)) {
+        return "an op 2 target the engine's NoC window does not reach";
+    }
+    if (!z63_gfx_bus(g, c48[0x2a], abytes, &alp)) {
+        return "an op 2 alpha plane the engine's NoC window does not reach";
+    }
+    z63_gfx_yuv_lut_init(g, &lut, false);
+    sbuf = g_malloc(sbytes);
+    cpu_physical_memory_read(src, sbuf, sbytes);
+    trow = g_malloc((size_t)tpitch * 2);
+    arow = g_malloc(tw);
+    urow = g_malloc(tw);
+    if (!transposed && vstep < 0 && hstep > 0) {
+        z63_gfx_op2_rows(&lut, sbuf, tw, th, sw, sh, spitch, tpitch, planar,
+                          trow, arow, urow, tgt, alp);
+    } else
+    for (y = 0; y < th; y++) {
+        for (x = 0; x < tw; x += 2) {
+            uint8_t rgba[2][4];
+            uint8_t packed[4];
+            unsigned k;
+
+            for (k = 0; k < 2; k++) {
+                int64_t fx, fy;
+
+                if (transposed) {
+                    if (vstep > 0 && hstep < 0) {
+                        fy = (int64_t)(tw - 1 - (x + k)) * sh * 2048 / tw;
+                        fx = (int64_t)y * sw * 2048 / th;
+                    } else {
+                        fy = (int64_t)(x + k) * sh * 2048 / tw;
+                        fx = (int64_t)(th - 1 - y) * sw * 2048 / th;
+                    }
+                } else if (vstep > 0 && hstep < 0) {
+                    fx = (int64_t)(tw - 1 - (x + k)) * sw * 2048 / tw;
+                    fy = (int64_t)(th - 1 - y) * sh * 2048 / th;
+                } else {
+                    fx = (int64_t)(x + k) * sw * 2048 / tw;
+                    fy = (int64_t)y * sh * 2048 / th;
+                }
+                int sx0 = (int)(fx >> 11), sy0 = (int)(fy >> 11);
+                unsigned wx = (unsigned)((fx >> 3) & 0xff);
+                unsigned wy = (unsigned)((fy >> 3) & 0xff);
+                int sx1, sy1;
+                unsigned c;
+
+                sx0 = sx0 < 0 ? 0 : (sx0 >= (int)sw ? (int)sw - 1 : sx0);
+                sy0 = sy0 < 0 ? 0 : (sy0 >= (int)sh ? (int)sh - 1 : sy0);
+                sx1 = sx0 + 1 < (int)sw ? sx0 + 1 : sx0;
+                sy1 = sy0 + 1 < (int)sh ? sy0 + 1 : sy0;
+                for (c = 0; c < 4; c++) {
+                    unsigned p00 = sbuf[((size_t)sy0 * spitch + sx0) * 4 + c];
+                    unsigned p10 = sbuf[((size_t)sy0 * spitch + sx1) * 4 + c];
+                    unsigned p01 = sbuf[((size_t)sy1 * spitch + sx0) * 4 + c];
+                    unsigned p11 = sbuf[((size_t)sy1 * spitch + sx1) * 4 + c];
+                    unsigned top = p00 * (256 - wx) + p10 * wx;
+                    unsigned bot = p01 * (256 - wx) + p11 * wx;
+
+                    rgba[k][c] = (uint8_t)((top * (256 - wy) + bot * wy) >> 16);
+                }
+            }
+            /* 0x72 packs two pixels as Y0 Y1 U V; alpha goes to its own plane
+             * one byte per pixel, pitch = the same pitch as the colour plane
+             * (as z63_gfx_render_yuva does). */
+            z63_gfx_yuv_encode(&lut, rgba, packed);
+            if (planar) {
+                /* 0x71 [UNVERIFIED/0-HIT in op 2]: Y at 0x48 0x20 one byte per pixel, the UV pair
+                 * interleaved in the plane at 0x48 0x2a -- the same two
+                 * planes the image path reads back (z63_gfx_render_yuva). */
+                trow[x] = packed[0];
+                trow[x + 1] = packed[1];
+                urow[x] = packed[2];
+                urow[x + 1] = packed[3];
+            } else {
+                memcpy(trow + (x >> 1) * 4, packed, 4);
+                arow[x] = rgba[0][3];
+                arow[x + 1] = rgba[1][3];
+            }
+        }
+        if (planar) { /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
+            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch, trow, tw);
+            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, urow, tw);
+        } else {
+            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch * 2, trow,
+                                      (size_t)tpitch * 2);
+            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, arow, tw);
+        }
+    }
+    g_free(urow);
+    g_free(arow);
+    g_free(trow);
+    g_free(sbuf);
+    return NULL;
+}
+
 static bool z63_gfx_push_b(Z63Gfx *g, uint32_t word, hwaddr off)
 {
+    if (g->op2_pending) {
+        /* A packet is fixed at eleven words; a second header without the
+         * ten payloads means the first one was truncated. Restart rather
+         * than swallow the new packet's words. */
+        if (g->op2_got && word == 0x2000) {
+            error_report("Z63_GFX: op 2 packet cut short after %u words; "
+                         "restarting", g->op2_got);
+            g->op2_got = 0;
+            return true;
+        }
+        g->op2[g->op2_got++] = word;
+        if (g->op2_got < ARRAY_SIZE(g->op2)) {
+            return true;
+        }
+        g->op2_pending = false;
+        {
+            const char *why = z63_gfx_op2_run(g);
+
+            if (why) {
+                z63_gfx_refuse(off, word, why);
+                return false;
+            }
+        }
+        return true;
+    }
     switch (g->b_phase) {
     case 0: {                                   /* a header */
         unsigned op = (word >> 12) & 0xf;
@@ -2240,6 +3080,11 @@ static bool z63_gfx_push_b(Z63Gfx *g, uint32_t word, hwaddr off)
             z63_gfx_first(g, 11, "FIFO B fence (0xd000) -> event bit 28");
             return true;
         }
+        if (word == 0x2000) {
+            g->op2_pending = true;
+            g->op2_got = 0;
+            return true;
+        }
         if (op == 0xb && (word & 0x0ffc) == 0) {
             g->b_reg = word >> 16;
             g->b_pairs = (word & 3) + 1;
@@ -2248,7 +3093,8 @@ static bool z63_gfx_push_b(Z63Gfx *g, uint32_t word, hwaddr off)
                           g->b_reg, g->b_pairs);
             return true;
         }
-        z63_gfx_refuse(off + 0x60, word, op == 0xc ? "a FIFO B read-back"
+        error_report("Z63_GFX: rejected FIFO B packet family 0x%x", op);
+        z63_gfx_refuse(off, word, op == 0xc ? "a FIFO B read-back"
                                                    : "an unknown FIFO B word");
         return false;
     }
@@ -2262,7 +3108,7 @@ static bool z63_gfx_push_b(Z63Gfx *g, uint32_t word, hwaddr off)
         return true;
     default:                                    /* the next register */
         if (word & 0xffff) {
-            z63_gfx_refuse(off + 0x60, word, "a malformed FIFO B pair");
+            z63_gfx_refuse(off, word, "a malformed FIFO B pair");
             return false;
         }
         g->b_reg = word >> 16;
@@ -2299,15 +3145,26 @@ static const char *z63_gfx_path_descriptor(Z63Gfx *g, const uint32_t desc[2])
         g->inline_path_phase) {
         return "a path descriptor while other work is open";
     }
+    if (program) {
+        g->path_kind = 0;
+        g->path_program = 0;
+    }
     if ((desc[1] >> 30) != 1 ||
-        !z63_gfx_bus(g, desc[1] << 2, program ? 96 : 16, &command)) {
+        !z63_gfx_bus(g, desc[1] << 2,
+                     program ? Z63_GFX_PROGRAM_PREFIX_BYTES : 16, &command)) {
         return "a path descriptor the engine's NoC window does not reach";
     }
     if (program) {
-        uint8_t raw[96];
+        uint8_t raw[Z63_GFX_PROGRAM_PREFIX_BYTES];
         g_autofree char *fp = NULL;
 
-        cpu_physical_memory_read(command, raw, sizeof(raw));
+        /* A failed/unknown bind invalidates the previous binding. Do not
+         * hash invented zeroes from a failed DMA or retain a stale program. */
+        if (address_space_read(&address_space_memory, command,
+                               MEMTXATTRS_UNSPECIFIED, raw,
+                               sizeof(raw)) != MEMTX_OK) {
+            return "a program prefix whose DMA failed";
+        }
         fp = g_compute_checksum_for_data(G_CHECKSUM_SHA256, raw, sizeof(raw));
         for (unsigned i = 0; i < ARRAY_SIZE(programs); i++) {
             if (!strcmp(fp, programs[i].sha256)) {
@@ -2321,10 +3178,9 @@ static const char *z63_gfx_path_descriptor(Z63Gfx *g, const uint32_t desc[2])
                 return NULL;
             }
         }
-        error_report("Z63_GFX: path program at 0x%" HWADDR_PRIx " has sha256 "
-                     "%s, first words %08x %08x %08x %08x", command, fp,
-                     ldl_le_p(raw), ldl_le_p(raw + 4), ldl_le_p(raw + 8),
-                     ldl_le_p(raw + 12));
+        error_report("Z63_GFX: rejected program at 0x%" HWADDR_PRIx
+                     " prefix_bytes=%u sha256=%s (unknown)", command,
+                     Z63_GFX_PROGRAM_PREFIX_BYTES, fp);
         return "a path program (E0000000) whose fingerprint is not known";
     }
     return z63_gfx_path_queue(g, command);
@@ -2462,6 +3318,11 @@ static const MemoryRegionOps z63_gfx_ops = {
 static void z63_gfx_init(Object *owner, MemoryRegion *sysmem, Z63Gfx *g,
                          Z63Noc *noc)
 {
+#if !defined(G_DISABLE_ASSERT)
+    if (g_getenv("Z63_GFX_SPAN_DEBUG")) {
+        z63_gfx_image_span_debug_selftest();
+    }
+#endif
     g->noc = noc;
     g->path_edges = g_new(Z63GfxEdge, Z63_GFX_PATH_EDGES);
     memory_region_init_io(&g->mr, owner, &z63_gfx_ops, g, "GFX",

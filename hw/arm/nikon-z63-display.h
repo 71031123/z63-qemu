@@ -245,7 +245,8 @@ typedef struct Z63DispWin {
     uint32_t *words;
     uint32_t size;
     MemoryRegion region;
-    qemu_irq irq;               /* unit windows: DISP_0 / DISP_1 */
+    qemu_irq irq;               /* unit windows: DISP_0 / DISP_1 (PEND0) */
+    qemu_irq irq_b;             /* unit 1 EVF output: DISP_1B (PEND1, SPI 69) */
 } Z63DispWin;
 
 typedef struct Z63Display {
@@ -649,6 +650,13 @@ static const MemoryRegionOps z63_disp_cplx_ops = {
  * (nikon-z63-scanout.h): bit 0 every period, bit 16 when a frame was
  * fetched; nothing else here raises one.
  */
+/* Requested bank bits8..9; active bits16..17 are fetch-owned (Z8
+ * 402ab1cc/402ab21c). Four color pairs live at +2440+8*bank.
+ * Functional cross-body port, not a measured Z63 silicon timing model. */
+#define Z63_DISP_R_BANK      0x2214
+#define Z63_DISP_BANK_REQ    0x00000300u
+#define Z63_DISP_BANK_ACTIVE 0x00030000u
+
 #define Z63_DISP_R_MASK0     0x1210
 #define Z63_DISP_R_PEND0     0x1214
 #define Z63_DISP_R_MASK1     0x1290
@@ -656,12 +664,15 @@ static const MemoryRegionOps z63_disp_cplx_ops = {
 
 static void z63_disp_irq_update(Z63DispWin *w)
 {
+    bool pend0 = (w->words[Z63_DISP_R_PEND0 / 4] &
+                  w->words[Z63_DISP_R_MASK0 / 4]) != 0;
+    bool pend1 = (w->words[Z63_DISP_R_PEND1 / 4] &
+                  w->words[Z63_DISP_R_MASK1 / 4]) != 0;
     if (w->irq) {
-        qemu_set_irq(w->irq,
-                     (w->words[Z63_DISP_R_PEND0 / 4] &
-                      w->words[Z63_DISP_R_MASK0 / 4]) ||
-                     (w->words[Z63_DISP_R_PEND1 / 4] &
-                      w->words[Z63_DISP_R_MASK1 / 4]));
+        qemu_set_irq(w->irq, w->irq_b ? pend0 : (pend0 || pend1));
+    }
+    if (w->irq_b) {
+        qemu_set_irq(w->irq_b, pend1);
     }
 }
 
@@ -683,6 +694,16 @@ static void z63_disp_win_write(void *opaque, hwaddr addr, uint64_t value,
 
     if (size != 4 || (addr & 3) || addr >= w->size) {
         z63_stop_write(w->name, w->base + addr, size, value);
+        return;
+    }
+    if (addr == Z63_DISP_R_BANK) {
+        /* Native RMW may echo active bits, but cannot set them. */
+        if (value & ~(uint64_t)(Z63_DISP_BANK_REQ | Z63_DISP_BANK_ACTIVE)) {
+            z63_stop_write(w->name, w->base + addr, size, value);
+            return;
+        }
+        w->words[addr / 4] = (w->words[addr / 4] & Z63_DISP_BANK_ACTIVE) |
+                            (value & Z63_DISP_BANK_REQ);
         return;
     }
     if (z63_disp_is_command(addr)) {
@@ -823,6 +844,9 @@ static void z63_display_init(Object *owner, MemoryRegion *sysmem,
         d->unit[i].words = d->unit_regs[i];
         d->unit[i].irq = qdev_get_gpio_in(gic,
                                           Z63_GIC_SPI(Z63_SPI_DISP_0 + i));
+        d->unit[i].irq_b = (i == 1)
+            ? qdev_get_gpio_in(gic, Z63_GIC_SPI(Z63_SPI_DISP_1B))
+            : NULL;
         memory_region_init_io(&d->unit[i].region, owner, &z63_disp_win_ops,
                               &d->unit[i], d->unit[i].name,
                               d->unit[i].size);
@@ -844,8 +868,8 @@ static void z63_display_init(Object *owner, MemoryRegion *sysmem,
      * written by a loop, which is RAM, and ../n-research/z8-qemu names
      * 0x15c80000 / 0x15c84000 the same way: LUT RAM of resources 0x1c7 /
      * 0x1c8. So it is RAM now. Nothing here applies the tables; the
-     * scanout's output-LUT check (0x1530) still refuses a frame that would
-     * need them. */
+     * scanout reports once that it does not apply this stage, including
+     * when no valid table has been established. No identity LUT is invented. */
     memory_region_init_ram(&d->win2, NULL, "z63-display-lut",
                            (uint64_t)Z63_DISP_UNIT_INST * Z63_DISP_UNIT_STRIDE,
                            &error_fatal);

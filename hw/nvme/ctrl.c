@@ -208,6 +208,7 @@
 #include "hw/pci/pcie_sriov.h"
 #include "system/spdm-socket.h"
 #include "migration/vmstate.h"
+#include "migration/qemu-file.h"
 
 #include "nvme.h"
 #include "dif.h"
@@ -9504,9 +9505,237 @@ static uint32_t nvme_pci_read_config(PCIDevice *dev, uint32_t address, int len)
     return pci_default_read_config(dev, address, len);
 }
 
+#define NVME_VMSTATE_MAGIC 0x4E564D45U
+#define NVME_VMSTATE_VER   1U
+
+static int nvme_ctrl_vmstate_pre_save(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    for (int i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+        NvmeNamespace *ns = nvme_ns(n, i);
+        if (ns) {
+            nvme_ns_drain(ns);
+        }
+    }
+    return 0;
+}
+
+static int nvme_ctrl_vmstate_put(QEMUFile *f, void *pv, size_t size,
+                                 const VMStateField *field, JSONWriter *vmdesc)
+{
+    NvmeCtrl *n = pv;
+    uint32_t max_q = n->params.max_ioqpairs + 1;
+    uint32_t num_cqs = 0, num_sqs = 0;
+
+    qemu_put_be32(f, NVME_VMSTATE_MAGIC);
+    qemu_put_be32(f, NVME_VMSTATE_VER);
+    qemu_put_buffer(f, (const uint8_t *)&n->bar, sizeof(n->bar));
+    qemu_put_be16(f, n->cntlid);
+    qemu_put_byte(f, n->qs_created ? 1 : 0);
+    qemu_put_be32(f, n->page_size);
+    qemu_put_be16(f, n->page_bits);
+    qemu_put_be16(f, n->max_prp_ents);
+    qemu_put_be16(f, n->max_q_ents);
+    qemu_put_be32(f, n->irq_status);
+    qemu_put_sbe32(f, n->cq_pending);
+    qemu_put_be64(f, n->host_timestamp);
+    qemu_put_be64(f, n->timestamp_set_qemu_clock_ms);
+    qemu_put_be64(f, n->starttime_ms);
+    qemu_put_be16(f, n->temperature);
+    qemu_put_byte(f, n->smart_critical_warning);
+    qemu_put_be64(f, n->dbbuf_dbs);
+    qemu_put_be64(f, n->dbbuf_eis);
+    qemu_put_byte(f, n->dbbuf_enabled ? 1 : 0);
+    qemu_put_byte(f, n->aer_mask);
+    qemu_put_be16(f, n->features.temp_thresh_hi);
+    qemu_put_be16(f, n->features.temp_thresh_low);
+    qemu_put_be32(f, n->features.async_config);
+
+    for (uint32_t i = 0; i < max_q; i++) {
+        if (n->cq && n->cq[i]) {
+            num_cqs++;
+        }
+        if (n->sq && n->sq[i]) {
+            num_sqs++;
+        }
+    }
+    qemu_put_be32(f, num_cqs);
+    for (uint32_t i = 0; i < max_q; i++) {
+        NvmeCQueue *cq = n->cq ? n->cq[i] : NULL;
+        if (!cq) {
+            continue;
+        }
+        qemu_put_be16(f, cq->cqid);
+        qemu_put_be16(f, cq->irq_enabled);
+        qemu_put_byte(f, cq->phase);
+        qemu_put_be32(f, cq->head);
+        qemu_put_be32(f, cq->tail);
+        qemu_put_be32(f, cq->vector);
+        qemu_put_be32(f, cq->size);
+        qemu_put_be64(f, cq->dma_addr);
+        qemu_put_be64(f, cq->db_addr);
+        qemu_put_be64(f, cq->ei_addr);
+    }
+
+    qemu_put_be32(f, num_sqs);
+    for (uint32_t i = 0; i < max_q; i++) {
+        NvmeSQueue *sq = n->sq ? n->sq[i] : NULL;
+        if (!sq) {
+            continue;
+        }
+        qemu_put_be16(f, sq->sqid);
+        qemu_put_be16(f, sq->cqid);
+        qemu_put_be32(f, sq->head);
+        qemu_put_be32(f, sq->tail);
+        qemu_put_be32(f, sq->size);
+        qemu_put_be64(f, sq->dma_addr);
+        qemu_put_be64(f, sq->db_addr);
+        qemu_put_be64(f, sq->ei_addr);
+    }
+    return 0;
+}
+
+static int nvme_ctrl_vmstate_get(QEMUFile *f, void *pv, size_t size,
+                                 const VMStateField *field)
+{
+    NvmeCtrl *n = pv;
+    uint32_t magic = qemu_get_be32(f);
+    uint32_t ver = qemu_get_be32(f);
+    if (magic != NVME_VMSTATE_MAGIC || ver != NVME_VMSTATE_VER) {
+        return -EINVAL;
+    }
+
+    nvme_ctrl_reset(n, NVME_RESET_CONTROLLER);
+
+    qemu_get_buffer(f, (uint8_t *)&n->bar, sizeof(n->bar));
+    n->cntlid = qemu_get_be16(f);
+    n->qs_created = qemu_get_byte(f) != 0;
+    n->page_size = qemu_get_be32(f);
+    n->page_bits = qemu_get_be16(f);
+    n->max_prp_ents = qemu_get_be16(f);
+    n->max_q_ents = qemu_get_be16(f);
+    n->irq_status = qemu_get_be32(f);
+    n->cq_pending = qemu_get_sbe32(f);
+    n->host_timestamp = qemu_get_be64(f);
+    n->timestamp_set_qemu_clock_ms = qemu_get_be64(f);
+    n->starttime_ms = qemu_get_be64(f);
+    n->temperature = qemu_get_be16(f);
+    n->smart_critical_warning = qemu_get_byte(f);
+    n->dbbuf_dbs = qemu_get_be64(f);
+    n->dbbuf_eis = qemu_get_be64(f);
+    n->dbbuf_enabled = qemu_get_byte(f) != 0;
+    n->aer_mask = qemu_get_byte(f);
+    n->features.temp_thresh_hi = qemu_get_be16(f);
+    n->features.temp_thresh_low = qemu_get_be16(f);
+    n->features.async_config = qemu_get_be32(f);
+
+    uint32_t max_q = n->params.max_ioqpairs + 1;
+    uint32_t num_cqs = qemu_get_be32(f);
+    if (num_cqs > max_q) {
+        return -EINVAL;
+    }
+    for (uint32_t k = 0; k < num_cqs; k++) {
+        uint16_t cqid = qemu_get_be16(f);
+        uint16_t irq_en = qemu_get_be16(f);
+        uint8_t phase = qemu_get_byte(f);
+        uint32_t head = qemu_get_be32(f);
+        uint32_t tail = qemu_get_be32(f);
+        uint32_t vector = qemu_get_be32(f);
+        uint32_t qsize = qemu_get_be32(f);
+        uint64_t dma_addr = qemu_get_be64(f);
+        uint64_t db_addr = qemu_get_be64(f);
+        uint64_t ei_addr = qemu_get_be64(f);
+        if (cqid >= max_q || qsize == 0) {
+            return -EINVAL;
+        }
+        NvmeCQueue *cq = (cqid == 0) ? &n->admin_cq : g_new0(NvmeCQueue, 1);
+        nvme_init_cq(cq, n, dma_addr, cqid, vector, qsize, irq_en);
+        cq->phase = phase;
+        cq->head = head;
+        cq->tail = tail;
+        cq->db_addr = db_addr;
+        cq->ei_addr = ei_addr;
+    }
+
+    uint32_t num_sqs = qemu_get_be32(f);
+    if (num_sqs > max_q) {
+        return -EINVAL;
+    }
+    for (uint32_t k = 0; k < num_sqs; k++) {
+        uint16_t sqid = qemu_get_be16(f);
+        uint16_t cqid = qemu_get_be16(f);
+        uint32_t head = qemu_get_be32(f);
+        uint32_t tail = qemu_get_be32(f);
+        uint32_t qsize = qemu_get_be32(f);
+        uint64_t dma_addr = qemu_get_be64(f);
+        uint64_t db_addr = qemu_get_be64(f);
+        uint64_t ei_addr = qemu_get_be64(f);
+        if (sqid >= max_q || cqid >= max_q || !n->cq[cqid] || qsize == 0) {
+            return -EINVAL;
+        }
+        NvmeSQueue *sq = (sqid == 0) ? &n->admin_sq : g_new0(NvmeSQueue, 1);
+        nvme_init_sq(sq, n, dma_addr, sqid, cqid, qsize);
+        sq->head = head;
+        sq->tail = tail;
+        sq->db_addr = db_addr;
+        sq->ei_addr = ei_addr;
+    }
+
+    if (NVME_CC_EN(ldl_le_p(&n->bar.cc))) {
+        for (int i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+            NvmeNamespace *ns = nvme_subsys_ns(n->subsys, i);
+            if (!ns || (!ns->params.shared && ns->ctrl != n)) {
+                continue;
+            }
+            if (nvme_csi_supported(n, ns->csi) && !ns->params.detached) {
+                if (!ns->attached || ns->params.shared) {
+                    nvme_attach_ns(n, ns);
+                }
+            }
+        }
+        nvme_update_dsm_limits(n, NULL);
+    }
+    return 0;
+}
+
+static bool nvme_ctrl_msix_present(void *opaque, int version_id)
+{
+    return msix_present(PCI_DEVICE(opaque));
+}
+
+static int nvme_ctrl_vmstate_post_load(void *opaque, int version_id)
+{
+    NvmeCtrl *n = opaque;
+    if (NVME_CC_EN(ldl_le_p(&n->bar.cc))) {
+        nvme_irq_check(n);
+    }
+    return 0;
+}
+
+static const VMStateInfo nvme_ctrl_state_info = {
+    .name = "nvme-ctrl-state",
+    .get = nvme_ctrl_vmstate_get,
+    .put = nvme_ctrl_vmstate_put,
+};
+
 static const VMStateDescription nvme_vmstate = {
     .name = "nvme",
-    .unmigratable = 1,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = nvme_ctrl_vmstate_pre_save,
+    .post_load = nvme_ctrl_vmstate_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, NvmeCtrl),
+        {
+            .name = "ctrl_state",
+            .size = sizeof(NvmeCtrl),
+            .info = &nvme_ctrl_state_info,
+            .flags = VMS_SINGLE,
+            .offset = 0,
+        },
+        VMSTATE_MSIX_TEST(parent_obj, NvmeCtrl, nvme_ctrl_msix_present),
+        VMSTATE_END_OF_LIST()
+    }
 };
 
 static void nvme_class_init(ObjectClass *oc, const void *data)

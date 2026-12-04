@@ -1,0 +1,966 @@
+
+/* ------------------------------------------------------------------ */
+/* Nikon Z 6III attachment (appended by z63-tools/import_z9lab.py).    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Everything above is ../z9-qemu's board. This replaces its machine init for
+ * use inside nikon-z63, which owns the CPUs, the GIC, RAM and every mapping:
+ * here there is only the object, its switches, and the capture interrupts
+ * and timers, on the board's GIC. The INTIDs are the Z 9 model's; each was
+ * checked against this image's own interrupt-name table
+ * (hw/arm/nikon-z63-spi.h) and none is driven by anything else on the board:
+ *
+ *   0x106 PPC_0   engine150c          0xf9/0xf8 FRECT/FRECT_LV  engine1518
+ *   0x10d MIPU    engine151[0]        0x10e MIPU_LV  engine151[1]
+ *   0x6a  RSZ     engine1542 (RAW pipeline output)
+ *   0xfe/0xff/0x101/0x102/0x104 SIF_0/1/3/4/6  the 0x1508 event block
+ *   0x134 MVD     engine1524 MVD
+ *   0x9b..0xa4 TIMER_0..9  the multi-IO timer block (multi-io-counter-model)
+ *   0x107 PPC_1   engine150c's second status bank (zr-primary-bank1-model)
+ *
+ * Switches the Z 9 profile has that belong to blocks this board models
+ * itself are refused: the display (engine1548-*), graphics, NOR, NAND,
+ * serial, I2C, ADC, bus windows, the low service RAM/controller,
+ * the 0x13807d00 control block (nikon-z63.c's 0x138xxxxx window), and the
+ * CPU-patch event model.
+ */
+static const char *const z63_z9lab_refused[] = {
+    "service-core-event-model", "nor-model", "nand-fixture",
+    "serial-fixture", "i2c-fixture", "bus-window-fixture",
+    "pcie-empty-fixture", "pcie-image-ram-dma-input",
+    "adc-fixture", "adc-input",
+    "graphics-image-model", "graphics-path-model", "graphics-clear-model",
+    "engine1548-config-model", "engine1548-control-model",
+    "engine1548-scanout-model", "orientation-fixture",
+    "low-service-ram-model",
+    "low-service-status-input", "service-controller-model",
+    "service-controller-status-input", "service-cluster-inputs",
+    "control1380-model", "control1380-busy-input",
+};
+
+/*
+ * The CFexpress slot: PCIe port 2. This image's PCIe is ../z9-qemu's: four
+ * DesignWare root ports with DBI windows at 0x1a000000 + 0x400000 * n,
+ * unrolled iATU at DBI + 0x300000 (nikon-z63-usb.h, "two things that are
+ * not part of this complex"), link wrappers at 0x17b00000/0x17b80000, and
+ * the CFexpress card on port 2 -- its detect is index 2 * 2 + 13 of the
+ * EXS offset table, +0x044 (sub_4028C1CC) -- the port ../z9-qemu's adapter
+ * models: DBI 0x1a800000, its CPU aperture 0x600000000, the port's
+ * legacy-interrupt wrapper and INTID 0x95 (EXS_PCIE10_PCIE_MISC, SPI 117,
+ * in this image's interrupt-name table). z9_pcie_init puts QEMU's
+ * DesignWare host behind those windows; an NVMe device on its bus
+ * (-device nvme,bus=dw-pcie,addr=0) is the card.
+ *
+ * DMA. The adapter shows the device the board's DRAM at 0xa00000000
+ * (pcie-ram-dma-input, through z63_dram) and, where ../z9-qemu aliases its
+ * two image-bank RAM objects, this board has one BUFFER_EXT region at
+ * 0x840000000; it is aliased here instead (pcie-image-ram-dma-input is
+ * refused). DECLARED, as there: inbound addresses are identity.
+ */
+static void z63_z9lab_pcie_init(NikonZ9State *s, DeviceState *gic,
+                                MemoryRegion *buffer_ext)
+{
+    DesignwarePCIEHost *host;
+    MemoryRegion *alias;
+
+    z9_pcie_init(s, get_system_memory(), gic);
+    host = DESIGNWARE_PCIE_HOST(s->pcie_dbi_host);
+    if (buffer_ext) {
+        alias = g_new0(MemoryRegion, 1);
+        memory_region_init_alias(alias, OBJECT(s), "z63.pcie-buffer-ext",
+                                 buffer_ext, 0,
+                                 memory_region_size(buffer_ext));
+        memory_region_add_subregion_overlap(&host->pci.address_space_root,
+                                            UINT64_C(0x840000000), alias, -2);
+    }
+}
+
+/*
+ * The frame-boundary peer. ../z9-qemu's run loop (tools/run.py with
+ * tools/z9_global1_boundary_input.py, Peer.tick) sets the 0x1508 block's
+ * global1 status bit 0x80 every 33 ms of virtual time from the moment the
+ * machine runs, and with auxiliary_masked the aux0 bits the firmware has
+ * unmasked (aux0 mask word +0x10c, bits 0..1) -- an external frame boundary
+ * standing in for the sensor's, delivered whether or not the firmware has
+ * asked for anything. That is done here by a timer instead of over QMP, with
+ * the same period and the same two inputs; "z63-boundary-ms=0" turns it off.
+ * The period is that tool's choice, not a measured sensor timing.
+ *
+ * The still capture needs two more of the block's inputs at that boundary.
+ * Its sensor stage 0x134 (sub_4116307C) clears flags 0x405000 of
+ * 0xA04CE0DA0 and waits, up to 150 ms, for all three of them
+ * (sub_4116C4EC -> sub_40D32750, flag mode 2, which the kernel's
+ * sub_4017FBDC treats as AND; mode 1 is OR): 0x1000 is aux0 status bit 0
+ * (ISR sub_40C29C98, event 0x41190402, sub_4115CD10) -- the input above;
+ * 0x4000 is aux1's, the second bank at 0x15085400 (ISR sub_40C29D34,
+ * event 0x41190404); and 0x400000 is global0 status bit 26 (the global0
+ * callback sub_4115C8A4), which the firmware enables in its mask
+ * (0xffe7feb7) from boot. Nothing produced the last two, so every release
+ * timed out there (log 0x5070, code 0x134) and ended in camera error 0x40.
+ * With event1508-aux1-model the boundary also sets the aux1 bits the
+ * firmware has unmasked (+0x50c, bits 0..1); with
+ * event1508-global0-bit26-model it also sets global0 bit 26 (../z9-qemu's
+ * opt-in, there an injected input: "original ZR subscriber notifies
+ * 400000" -- the ZR shares this body's sensor). DECLARED, both: that they
+ * come with the frame boundary, every frame, is a choice; what the part
+ * signals with them is not known.
+ */
+typedef struct Z63Z9Boundary {
+    NikonZ9State *s;
+    QEMUTimer *timer;
+    int64_t period_ns;
+    uint64_t deliveries, aux_deliveries;
+    bool frame_end;                     /* z63-150c-frame-end */
+    uint64_t frame_ends;
+    bool path2_end;                     /* z63-150c-path2-end */
+    uint64_t path2_ends;
+} Z63Z9Boundary;
+
+/*
+ * Engine 0x150c's primary-path frame end, on its own. The engine reports a
+ * finished frame on its upper paths as +0x210 bit 29 (engine bit 1) and
+ * bit 30 (engine bit 16), INTID 0x106; this image subscribes exactly those
+ * two (0xA03052C9C = 0x60000000), and the 0x150c module (sub_410AB2F8)
+ * turns them into flags 0x400000 / 0x800000 of 0xA04AEA658, which each
+ * channel's next job waits for, up to 3 s (sub_410AC18C / sub_410AC2EC,
+ * error 0x12/0x13 on timeout). ../z9-qemu raises the same two bits, but
+ * only from its combined RAW -> output ISP (nikon-z9-pixels.h,
+ * raw_pipeline_tick), after the output writes, which needs engines 0x1543,
+ * 0x151 and 0x1518 configured. This image runs the primary path alone
+ * first: the sensor module submits a channel-0 job at live-view start
+ * (sub_4116C0xx -> sub_410AC18C) long before anything downstream exists,
+ * and waits for it to end before its next one. So, at each frame boundary
+ * while the combined ISP is not engaged, an active primary path (and not
+ * one being stopped) ends its frame: the same bits, the same mask (+0x20c)
+ * and the same W1C as ../z9-qemu's. Once the combined ISP is engaged it
+ * owns the completion, as written there. No pixels move here; the period
+ * is the boundary's (z63-boundary-ms), not a measured readout time.
+ */
+static void z63_z9lab_150c_frame_end(Z63Z9Boundary *b)
+{
+    NikonZ9State *s = b->s;
+    uint32_t live = s->engine150c_active & ~s->engine150c_stop_requested;
+    uint32_t bits = ((live & 2) ? 0x20000000 : 0) |
+                    ((live & 0x10000) ? 0x40000000 : 0);
+    bool combined = s->raw_pipeline_model && s->engine1543_active[0] &&
+                    s->engine151_active[1] && s->engine1518[2].config[0x30 / 4];
+
+    bits &= s->engine_150c_init[0x20c / 4] & ~s->raw_primary_pending;
+    if (!b->frame_end || combined || !bits) {
+        return;
+    }
+    s->raw_primary_pending |= bits;
+    s->raw_primary_events++;
+    engine150c_stop_irq_update(s);
+    if (b->frame_ends++ == 0) {
+        fprintf(stderr, "Z63_150C: primary path frame end (+0x210 0x%x) at the "
+                "frame boundary -- see z9lab_attach.c.in\n", bits);
+    }
+}
+
+/*
+ * Engine 0x150c's +0x210 bit 31, for the engine-bit-2 path. Live view runs
+ * the engine with bits 1 and 2 active (engine150c_active 6), and the
+ * firmware enables +0x210 bits 29, 30 and 31 (+0x20c = 0xe0240048, from
+ * boot, sub_40C202DC). Bits 29 and 30 are the frame ends of engine bits 1
+ * and 16 (above, and ../z9-qemu's own analysis); nothing here raised bit
+ * 31. Its reader: the 0x106 ISR sub_40C1F978 passes +0x204/+0x210/+0x21c
+ * as event 0x41110001 through sub_40CAE2EC to the front end's
+ * sub_410AB2F8, which forwards +0x210 bit 31 as 0x41d0013 (0x410abc00 ->
+ * 0x410abc3c) to its type-0x12 consumers. One of them is the live-view
+ * module's sub_40E69B78, which sets flag 0x80000 of 0xa03d22008 in mode 5;
+ * lane 2 of every live-view frame job but the first (sub_40E789CC, mode 5)
+ * waits for that flag with no timeout, so the second frame never
+ * completed.
+ *
+ * z63-150c-path2-end (default on) raises bit 31 at each frame boundary
+ * while engine bit 2 is live (active, not being stopped) and the
+ * firmware's +0x20c enables it, through the same pending word, mask and
+ * W1C as bits 29/30 (the import admits bit 31 to +0x210's W1C when this is
+ * on). DECLARED: that bit 31 belongs to engine bit 2 is an inference -- it
+ * is the only enabled +0x210 boundary bit left, and engine bit 2 the only
+ * live path without one -- and its timing is the boundary's, not
+ * measured.
+ */
+static void z63_z9lab_150c_path2_end(Z63Z9Boundary *b)
+{
+    NikonZ9State *s = b->s;
+    uint32_t live = s->engine150c_active & ~s->engine150c_stop_requested;
+    uint32_t bit = 0x80000000u & s->engine_150c_init[0x20c / 4] &
+                   ~s->raw_primary_pending;
+
+    if (!b->path2_end || !(live & 4) || !bit) {
+        return;
+    }
+    s->raw_primary_pending |= bit;
+    s->raw_primary_events++;
+    engine150c_stop_irq_update(s);
+    if (b->path2_ends++ == 0) {
+        fprintf(stderr, "Z63_150C: engine bit 2 path frame end (+0x210 bit "
+                "31) at the frame boundary -- see z9lab_attach.c.in\n");
+    }
+}
+
+/*
+ * The sensor's frame timing while capture group 0 is off. ../z9-qemu's
+ * frame timing (event_timing_expire: aux0, channel, global0 bit 7, global1
+ * bit 7, and with this board statistics and engine 0x150c's bit 2) runs
+ * only while groups 0 and 3 of the 0x1508 block are enabled, and restarts
+ * its period whenever they are. This image turns group 0 off and on again
+ * every frame or two while live view runs, a sensor-mode cycle: each frame
+ * sub_41169F08 (from CaptureSequence's sub_40F3F814) stops group 0
+ * (0x4116a050 -> sub_4116E6A8(0)) when the cycle at 0xa04ce11a8 calls for
+ * it; the channel-0 frame callback sub_4115C5D0 (the 0x1508 channel
+ * handler sub_40C2B438 dispatches +0x48 bit 0 to it) counts 0xa04ce11a8 up
+ * to 0xa04ce11aa and tells CaptureSequence 0x203000c, whose handler
+ * (sub_40F3FA6C, 0x40f4009c) arms the restart (event 0x20 -> sub_40F3AD88
+ * -> sub_4116A4BC), which waits for flag 4 of 0xa04ce0da0 -- set by the
+ * global0 callback sub_4115C8A4 on status bit 7, the next frame boundary
+ * -- and turns group 0 back on (sub_4116E694(0)). With the timing stopped
+ * there was no frame to count and no boundary: group 0 stayed off, the
+ * per-frame engine 0x150c and statistics inputs stopped with it, live view
+ * stalled after about a second, and CaptureSequence's frame watchdog ended
+ * it with error 0x40. And with the period restarted at each enable, a
+ * group that is on for less than a period never saw a frame at all.
+ *
+ * z63-sensor-vd (default on): once capture has run, the frame clock keeps
+ * its period while group 3 is on and engine 0x150c's primary path (engine
+ * bit 1) is live and not being stopped -- the image pipeline still expects
+ * the sensor's frames. At a tick with group 0 off it raises only the
+ * sensor's own frame events, channel bit 0 and global0 bit 7, through the
+ * z9 model's pending words, masks and W1C; the capture events (aux0,
+ * statistics, engine 0x150c bit 2, a RAW frame) stay with group 0.
+ * DECLARED: the sensor's frame timing carries on while a capture group is
+ * disabled; nothing of the stream is produced then.
+ */
+static bool z63_sensor_timing(NikonZ9State *s)
+{
+    uint32_t live = s->engine150c_active & ~s->engine150c_stop_requested;
+
+    return s->z63_sensor_vd && s->z63_sensor_started &&
+           s->event1508_timing_model && s->event_timing_period_ns &&
+           (s->event_control_1508[3] & 1) && (live & 2);
+}
+
+static void z63_sensor_frame(NikonZ9State *s)
+{
+    s->event_pending_1508 |= 1;
+    s->event_channel_inputs++;
+    event_channel_update_irq(s);
+    if (s->event1508_global0_model) {
+        s->event_global0_pending |= 0x80;
+        s->event_global0_inputs++;
+        event_global0_update_irq(s);
+    }
+    if (s->z63_sensor_frames++ == 0) {
+        fprintf(stderr, "Z63_1508: sensor frame (channel bit 0, global0 bit "
+                "7) with capture group 0 off -- see z9lab_attach.c.in\n");
+    }
+}
+
+static void z63_z9lab_boundary_tick(void *opaque)
+{
+    Z63Z9Boundary *b = opaque;
+    NikonZ9State *s = b->s;
+    unsigned mask = s->event_capture_config_1508[0][0x10c / 4] & 3;
+    unsigned mask1 = s->event_capture_config_1508[1][0x10c / 4] & 3;
+
+    s->event_global1_pending |= 0x80;
+    s->event_global1_inputs++;
+    event_global1_update_irq(s);
+    if (s->event1508_aux_model && mask) {
+        s->event_aux0_pending |= mask;
+        s->event_aux0_inputs++;
+        event_aux0_update_irq(s);
+        b->aux_deliveries++;
+    }
+    if (s->event1508_aux1_model && mask1) {
+        s->event_aux1_pending |= mask1;
+        s->event_aux1_inputs++;
+        event_aux1_update_irq(s);
+    }
+    if (s->event1508_global0_model && s->event1508_global0_bit26_model) {
+        s->event_global0_pending |= 0x04000000;
+        s->event_global0_inputs++;
+        event_global0_update_irq(s);
+    }
+    z63_z9lab_150c_frame_end(b);
+    z63_z9lab_150c_path2_end(b);
+    b->deliveries++;
+    timer_mod(b->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + b->period_ns);
+}
+
+/*
+ * Engine 0x150c's start acknowledgement. ../z9-qemu models the engine's
+ * second status bank -- +0x24c, mask +0x248, W1C, on INTID 0x107 -- for its
+ * Zr profile only, fed from outside (zr-primary-bank1-input). This image
+ * uses the same bank the same way: its 0x107 handler sub_40C1FAD4 reads and
+ * acknowledges +0x24c/+0x258/+0x264, and the callback sub_40CAE850
+ * accumulates +0x24c bits 5 and 6 and, once both have been seen, sets flag
+ * 0x10 of the engine's event object 0xA03051B60. The job thread
+ * (sub_40CADFD0) starts the engine (sub_40CAF2E4: +0x64, then +0x08) and,
+ * when the job enables engine bit 1, waits for that flag before it calls
+ * the start callback (0xA03051B88 = sub_410AC0E8, 0x422D0001), which tells
+ * FrontEnd 0x41D0001; FrontEnd sets 0xA04072F10 bit 2, which its mode-1
+ * start (sub_41031258) waits 400 ms for before it reports the front end
+ * ready to CaptureSequence (CSEQEV10 bit 3).
+ *
+ * What the two bits are is read from where the firmware needs them, not
+ * from a register description: CaptureSequence only starts the sensor
+ * streaming (sub_41166E50 -> the SDES channel start sub_40C29DF8, which
+ * sets the sensor interface's +0x10) after that ready report, so the bits
+ * cannot be frame events from the sensor. They are treated as the engine
+ * acknowledging the start of its primary path: raised once each time
+ * engine bit 1 becomes active (z9 model state engine150c_active), through
+ * the Zr model's own pending/mask/W1C, which then behaves as ../z9-qemu
+ * wrote it. The firmware programs +0x248 = 0x70 before the first start.
+ */
+static void z63_z9lab_150c_started(NikonZ9State *s)
+{
+    static bool named;
+
+    s->zr_primary_bank1_pending |= 0x60;
+    s->zr_primary_bank1_inputs++;
+    zr_primary_bank1_irq_update(s);
+    if (!named) {
+        named = true;
+        fprintf(stderr, "Z63_150C: primary path started; start acknowledged "
+                "(+0x24c bits 5,6, mask 0x%x, INTID 0x107) -- see "
+                "z9lab_attach.c.in\n", s->engine_150c_init[0x248 / 4]);
+    }
+}
+
+/*
+ * The sensor interface's lane-0 request and its acknowledgement. The
+ * sensor module stops the stream two ways, and they differ in exactly one
+ * request:
+ *
+ *   sub_41166770: group-1 strobe (sub_4116F4A8(0x3049): +0x3418, +0x341c),
+ *     group-0 control off (sub_4116E6A8(0): +0x14 = 1), then waits up to
+ *     150 ticks for flag 0x40 of 0xA04CE0DA0 -- global0 status bit 18,
+ *     which ../z9-qemu's event1508-stop-model raises as the source drains.
+ *   sub_41168A0C (bit 0 of its argument set; CaptureSequence's stop before
+ *     a live-view restart, sub_40F3AD88 at 0x40f3bca4): the same two, then
+ *     sub_4116E6BC(0) -> sub_40C29E50 -> sub_40C2BAB4(0x8000), which writes
+ *     +0x38 = 1, and waits up to 150 ticks for flag 0x80 instead.
+ *
+ * Flag 0x80 is set in one place, the global0 (INTID 0xff) callback
+ * sub_4115C8A4, from status bit 10 (+0x54 bit 0x400). On timeout the stop
+ * returns 0x100, sub_40F422E8 turns that into CaptureSequence result 9,
+ * and sub_40F2FA70 posts camera error 0x40: "Error. Turn the camera off and
+ * on again" over the live view. The +0x38/+0x3c/+0x40 words are what
+ * ../z9-qemu's event1508-command-model records as "write-only request,
+ * physical effect unknown", and its event1508-global0-bit10-model notes
+ * the same bit-10 -> flag-0x80 route in the ZR firmware, fed only from
+ * outside.
+ *
+ * So the request on lane 0 is read as asking for the acknowledgement on
+ * global0 bit 10, and z63-1508-lane0-ack (default on) raises it when the
+ * firmware writes +0x38 = 1, through the z9 model's own global0 pending,
+ * mask (+0x50) and W1C (event1508-global0-bit10-model). Immediate, as the
+ * z9 stop model's drain is; nothing about the stream itself changes, and
+ * lanes 1 and 2 (+0x3c, +0x40) are left without an acknowledgement until
+ * something is seen waiting for one.
+ */
+static bool z63_z9lab_lane0_ack_on;
+
+/*
+ * A live-view frame's other completions. In this image a frame is a job
+ * of several lanes (stage table 0xa02bde320), and it completes only when
+ * every lane's stages have run (0x40d1aac0 polls them); each stage waits
+ * on an event a device's interrupt posts. ../z9-qemu's combined pipeline
+ * raises the RSZ's A0 bits 0/4 and C0 bits 0/3 after a frame's writes,
+ * which serves the RSZ's own lane, and live view ran one frame, then
+ * stopped: the job pool ran dry and CaptureSequence's frame watchdog
+ * ended it with error 0x40. What the other lanes wait for:
+ *
+ *   - lane 2, sub_40E789CC: an output writer's frame end, B0..B2 status
+ *     bit 12 (the RSZ ISR sub_40C25CE8 reports B to sub_40CB8700 under
+ *     the subscription 0x1000 the live-view set-up leaves at 0xa02dc48a4;
+ *     the client callback sub_40E6F56C turns it into flag 0x200000);
+ *   - lane 1, sub_40E75790: FRECT_LV (device 0x1ce, 0x151c0000, INTID
+ *     0xf8; this model's engine1518[2]) status bit 27 once a frame, and
+ *     bit 29 when a bank of four rows is done -- sub_40E69FB8 counts bit
+ *     27 modulo 4 at 0xa03d26eb0 and, when the count reaches 3, waits for
+ *     bit 29 (flag 0x800000) before flipping banks (sub_40E5F9B4). The
+ *     firmware enables both in +0x08 (0x39f00000) and clears them through
+ *     +0x0c, as for the stop bits 21/22 above;
+ *   - lane 3, sub_40E76A60: after enabling the RSZ's one-shot E unit
+ *     (0x11 to +0x10150, sub_40C26234), its status bit 0 (+0x10154,
+ *     event 0x41160002);
+ *   - lane 0, sub_40E76080 (second stage): flag 0x200 of 0xa03d22008,
+ *     which sub_40E6DEC8 sets on event 0x410b0002 when the status it is
+ *     given has bit 3. That event is MIPU_LV's (device 0x1d0, 0x15140000,
+ *     INTID 0x10e; this model's engine151[1]): its handler sub_40C0D7C4
+ *     reads +0x44, writes it back and passes it as the event's argument.
+ *     ../z9-qemu's later revision (deb3a75, raw-pipeline-1514-completion-
+ *     model) found the same bit 3 completion after the RAW-derived writes
+ *     in the ZR image; its raw-pipeline-1514-completion-model is on here.
+ *
+ * z63-lv-frame-done (default on) raises the others with the frame's
+ * bits: B0..B2 bit 12; FRECT_LV, while its gate is open, bit 27 and, on
+ * the third frame since the gate opened and every fourth after, bit 29;
+ * E bit 0 at the first frame after it is enabled or started. E is the
+ * live view's histogram: the second DISP press configures it through
+ * sub_40C2767C (+0x04..+0x44 of 0x15430100, admitted as storage with the
+ * bits each store can set) and starts it each frame (+0x00 = 1 at
+ * 0x40c27670, from 0x40e65368), and on bit 0 sub_40C2662C reads its bins
+ * from 0x15c00000 (the board's RSZ-HIST window). And it makes its frames
+ * on the capture tick of the sensor's frame timing -- the tick that also
+ * delivers the frame's statistics and engine 0x150c's bit 2 -- instead of
+ * on a 33.3 ms clock of its own: the sensor-mode cycle below turns capture
+ * group 0 off and on every frame or two in a long exposure, and a RAW
+ * frame made outside a capture tick had no statistics and no exposure-
+ * module frame end, so its job's lane 1 (sub_40E7383C) waited for ever.
+ * A tick whose frame cannot be made yet -- the last one not acknowledged
+ * -- owes it (up to two), and it is made as soon as it can be.
+ * ../z9-qemu's later revision likewise gates its new DMA on that timing.
+ * DECLARED: these meanings are
+ * read from what the firmware subscribes and waits for, not measured, and
+ * bit 29's phase is the one the firmware's own counter expects. Never A
+ * bits 8/12 or B bit 8: sub_40CB8700 takes those as errors and ends the
+ * run (sub_40CBA3FC).
+ */
+static bool z63_z9lab_lv_frame_done_on = true;
+
+/*
+ * Statistics per frame. ../z9-qemu's statistics model delivers a frame of
+ * statistics 33.3 ms after the firmware acknowledged the last one, on a
+ * clock of its own, so the deliveries drift against the sensor's frames.
+ * This image pairs them: each live-view frame job's lane 1 (sub_40E7383C)
+ * waits, with no timeout, for the exposure module's end of that frame --
+ * bit (frame id % 31) of 0xa03d22020, posted from event 0x40f0008
+ * (sub_41020C74 / sub_4102F2B0 -> sub_40F57A70 -> sub_40E80BE4) -- and a
+ * frame that had no statistics never gets one. z63-vd-statistics (default
+ * on) delivers one frame of statistics on each capture tick of the sensor's
+ * frame timing (event_timing_expire), the tick that also makes the RAW
+ * frame (z63-lv-frame-done), and, when the last delivery is still
+ * unacknowledged then, as soon as it is. DECLARED: one statistics frame per
+ * captured sensor frame, which is what the firmware's per-frame bookkeeping
+ * assumes; the content is the model's, as before.
+ */
+static bool z63_z9lab_vd_statistics_on = true;
+static bool z63_z9lab_miss_log_on;        /* z63-miss-log, below */
+
+
+
+static void z63_z9lab_lane0_ack(NikonZ9State *s)
+{
+    static uint64_t acks;
+
+    s->event_global0_pending |= 0x400;
+    s->event_global0_inputs++;
+    event_global0_update_irq(s);
+    if (acks++ == 0) {
+        fprintf(stderr, "Z63_1508: lane-0 request (+0x38) acknowledged on "
+                "global0 bit 10 (mask 0x%x, INTID 0xff) -- see "
+                "z9lab_attach.c.in\n", s->event_extended_1508[0x50 / 4]);
+    }
+}
+
+/*
+ * z63-still-capture (off by default; for use with ../z9-qemu's capture
+ * models, the D980 writer among them). A release on this image drives
+ * engine 0x150c in an order ../z9-qemu's admission rules, written for the
+ * Z 9, refuse:
+ *
+ *   - it resets the units (0x150c0014 = 0xc7ff7f, 0x150c0000/04 =
+ *     0x17ff7f, 0x150c0014 = 0x4f04f; sub_40C1FD70..) while live view is
+ *     still running. The model admitted that only with the source timing
+ *     stopped. A reset needs no quiescence: here it is admitted live;
+ *   - it then stops the live-view units (0x150c000c = 0x304f, kick 0x787d)
+ *     and the direct units (0x10, 0x100 .. 0x800), now idle. Stopping an
+ *     idle unit completes at once (the model's idle-stop rule, without its
+ *     timing conditions);
+ *   - it commits and enables the still units 0x401e (upper 2, E 4, 0x150d
+ *     8, 19BC 0x10, D980 0x4000) while 19BC's direct-stop cause is still
+ *     pending: this image never acknowledges that cause (it is not in its
+ *     +0x200 mask). The unit may start again; its old cause keeps no claim
+ *     on the new latch;
+ *   - the front then asks for the still frame -- channel 0 mode 2 -> 3,
+ *     source bitmap 0x200 -- with the frame timing still running, where the
+ *     Z 9 had stopped it. ../z9-qemu's single-frame input
+ *     (primary-d980-single-frame-model) makes its one frame there anyway
+ *     once its live variant is on (primary-d980-live-single-model, which
+ *     this switch sets: it was this tree's own edit until ../z9-qemu took
+ *     the same capability), and the periodic D980 path stands aside for
+ *     the input it owns, so the still's data is
+ *     written once, at that request. Each still re-arms the writer's done
+ *     status (group1 bit 26), which this image never acknowledges.
+ *     With the frame, the upper unit's frame ends: +0x204 bit 6;
+ *   - the capture job (0x422D0001, posted by sub_4102C770 with the units
+ *     0x401e) ends only on job flag 1, which the 0x106 ISR's callback
+ *     sub_40CAE2EC raises for bit 6 when the upper's +0x10 or +0x14 bit 0
+ *     is set (sub_40CAD5F0 -> sub_40C1F1B0). Nothing else in the image
+ *     sets them but the upper's configuration (slot +40, sub_40C1DF50),
+ *     and for live view that comes from a per-mode parameter table at
+ *     0x47e80000 + 0x66f0 (sub_411712C8), in resource 0x5f of SNOR_USER,
+ *     which this image's SNOR_USER holds only in part: the table is zeros.
+ *     The capture job's own upper configuration is empty. So the still's
+ *     frame end also sets +0x14 bit 0, until the next configuration of
+ *     the upper writes it again; bit 6 then ends the capture job, whose
+ *     completion (0x41D0001, sub_410B05A8) is the front end's flag 0x4000;
+ *   - the still's units are submitted (0x150c0060) either before or after
+ *     the bounded reset, depending on task timing, and committed after it
+ *     with no new submission. The model kept only units 2 and 4 across a
+ *     reset (../z9-qemu's retention, observed there for those two) and
+ *     refused the commit otherwise; every submitted unit now keeps its
+ *     parameters;
+ *   - the still's 0x1543 output instance (0x15432000) ends each capture
+ *     held (0x102) and is never stopped (0x100); the next still's mode 3
+ *     (0x103) found it active and was refused, which stops the machine.
+ *     Held, it has stopped at its frame boundary; mode 3 re-arms it;
+ *   - this image encodes alternate stills on the second JPEG core
+ *     (0x15e21000, JPEG_1, INTID 122), which the model once admitted on
+ *     core 0 alone. ../z9-qemu models both ports itself now, so this
+ *     switch only turns its engine15e2-alternate-bank-model on: the job
+ *     state stays single -- overlapping jobs are refused as before -- and
+ *     belongs to the core whose start (+4 = 1) claimed it, with that
+ *     core's registers and interrupt line.
+ * With these, and the shutter type at "electronic shutter" (custom setting
+ * d6), a release ends in DCIM/xxxNZ6_3/DSC_nnnn.JPG on the card, release
+ * after release, and live view resumes.
+ *
+ * DECLARED: when the still frame arrives, that its frame end comes with
+ * it, and that it marks a capture's frame (+0x14 bit 0) in place of the
+ * missing parameter; that a reset keeps submitted parameters; that a held
+ * capture instance has stopped. The edits are in import_z9lab.py (section
+ * 8) and nikon-z9-d980.h.
+ *
+ * z63-jpeg-decode (off by default; needs engine15e2-jpeg-model and
+ * engine15e2-config-model): the JPEG cores' decode mode, which playback
+ * and the menus' sample pictures (Setup > monitor colour balance) use on
+ * the cores that encode the stills -- mode 0x39 written by sub_40C0D4B8,
+ * which the encoder's configuration model refuses. A core written a mode
+ * with bit 3 belongs to the decode model until a mode without it; the
+ * model decodes the stream in RAM with libjpeg and gives the handler
+ * sub_40C0C774 its two stops, the header and the end. The protocol, and
+ * what is DECLARED about it, is above z63_jdec_irq_update (import_z9lab.py
+ * section 9, nikon-z63-jpegdec.h).
+ */
+
+Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
+                      MemoryRegion *dram, MemoryRegion *buffer_ext,
+                      const char *props, Error **errp);
+bool z63_z9lab_read(Object *obj, hwaddr addr, unsigned size,
+                    uint64_t *value);
+bool z63_z9lab_write(Object *obj, hwaddr addr, uint64_t value,
+                     unsigned size);
+uint64_t z63_z9lab_misses(Object *obj);
+
+/* props: "name=value" items separated by ';'. */
+Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
+                      MemoryRegion *dram, MemoryRegion *buffer_ext,
+                      const char *props, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(object_new(TYPE_NIKON_Z9_LAB));
+    g_auto(GStrv) items = g_strsplit(props ? props : "", ";", -1);
+    uint64_t boundary_ms = 0;
+    bool frame_end = false;
+    bool path2_end = false;
+    bool sensor_vd = false;
+    bool lane0_ack = false;
+    bool still = false;
+    bool jpeg_decode = false;
+
+    s->compat = true;
+    s->ram_size = ram_size;
+    s->z63_dram = dram;
+    for (char **item = items; *item; item++) {
+        g_auto(GStrv) kv = g_strsplit(g_strstrip(*item), "=", 2);
+
+        if (!kv[0] || !*kv[0]) {
+            continue;
+        }
+        if (!kv[1]) {
+            error_setg(errp, "z9-capture: '%s' is not name=value", *item);
+            goto fail;
+        }
+        if (!strcmp(kv[0], "z63-boundary-ms")) {
+            if (qemu_strtou64(kv[1], NULL, 0, &boundary_ms) ||
+                boundary_ms > 1000 || (boundary_ms && boundary_ms < 10)) {
+                error_setg(errp, "z9-capture: z63-boundary-ms wants 0 or "
+                           "10..1000");
+                goto fail;
+            }
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-miss-log")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-miss-log wants on or off");
+                goto fail;
+            }
+            z63_z9lab_miss_log_on = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-vd-statistics")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-vd-statistics wants on "
+                           "or off");
+                goto fail;
+            }
+            z63_z9lab_vd_statistics_on = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-lv-frame-done")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-lv-frame-done wants on "
+                           "or off");
+                goto fail;
+            }
+            z63_z9lab_lv_frame_done_on = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-still-capture")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-still-capture wants on "
+                           "or off");
+                goto fail;
+            }
+            still = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-jpeg-decode")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-jpeg-decode wants on or off");
+                goto fail;
+            }
+            jpeg_decode = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-sensor-vd")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-sensor-vd wants on or off");
+                goto fail;
+            }
+            sensor_vd = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-150c-path2-end")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-150c-path2-end wants on "
+                           "or off");
+                goto fail;
+            }
+            path2_end = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-1508-lane0-ack")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-1508-lane0-ack wants on "
+                           "or off");
+                goto fail;
+            }
+            lane0_ack = !strcmp(kv[1], "on");
+            continue;
+        }
+        if (!strcmp(kv[0], "z63-150c-frame-end")) {
+            if (strcmp(kv[1], "on") && strcmp(kv[1], "off")) {
+                error_setg(errp, "z9-capture: z63-150c-frame-end wants on "
+                           "or off");
+                goto fail;
+            }
+            frame_end = !strcmp(kv[1], "on");
+            continue;
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(z63_z9lab_refused); i++) {
+            if (!strcmp(kv[0], z63_z9lab_refused[i])) {
+                error_setg(errp, "z9-capture: '%s' belongs to a block the "
+                           "Z 6III board models itself", kv[0]);
+                goto fail;
+            }
+        }
+        if (!object_property_parse(OBJECT(s), kv[0], kv[1], errp)) {
+            goto fail;
+        }
+    }
+
+    s->engine150c_irq = qdev_get_gpio_in(gic, 0x106 - 32);
+    if (s->engine1524_mvd_model) {
+        s->engine1524_irq = qdev_get_gpio_in(gic, ENGINE1524_INTID - 32);
+    }
+    s->engine1518[0].irq = qdev_get_gpio_in(gic, 0xf9 - 32);
+    s->engine1518[2].irq = qdev_get_gpio_in(gic, 0xf8 - 32);
+    s->engine151_irq[0] = qdev_get_gpio_in(gic, 0x10d - 32);
+    s->engine151_irq[1] = qdev_get_gpio_in(gic, 0x10e - 32);
+    if (s->primary_empty_end_model) {
+        s->primary_empty_end_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, primary_empty_end_tick, s);
+    }
+    if (s->statistics_model) {
+        statistics_load(s);
+    }
+    s->engine1542_irq = qdev_get_gpio_in(gic, 0x6a - 32);
+    if (s->raw_pipeline_model) {
+        s->raw_pipeline_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, raw_pipeline_tick, s);
+        timer_mod(s->raw_pipeline_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+    }
+    if (s->zr_primary_bank1_model) {
+        if (!s->engine150c_stop_model) {
+            error_setg(errp, "z9-capture: zr-primary-bank1-model needs "
+                       "engine150c-stop-model");
+            goto fail;
+        }
+        s->zr_primary_bank1_irq = qdev_get_gpio_in(gic, 0x107 - 32);
+    }
+    s->event_aux0_irq = qdev_get_gpio_in(gic, 0x102 - 32);
+    s->event_aux1_irq = qdev_get_gpio_in(gic, 0x104 - 32);
+    s->event_channel_irq = qdev_get_gpio_in(gic, 0xfe - 32);
+    s->event_global1_irq = qdev_get_gpio_in(gic, 0x101 - 32);
+    s->event_global0_irq = qdev_get_gpio_in(gic, 0xff - 32);
+    if (s->pcie_dbi_model) {
+        z63_z9lab_pcie_init(s, gic, buffer_ext);
+    }
+    s->event_timing_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, event_timing_expire, s);
+    /*
+     * The still pipeline's engines and timers, created where ../z9-qemu's
+     * machine init creates them. Each INTID is this image's own name for
+     * the block (hw/arm/nikon-z63-spi.h), and none is driven by anything
+     * else on the board: 0x130/0x131 RAW0/RAW1 (engine 0x1540's frame
+     * cause, one per transport bank), 0xfd RAWRS (engine 0x1544's copy),
+     * 251/252 SFLT0/SFLT1 (engine 0x153), 121/122 JPEG_0/JPEG_1 (engine
+     * 0x15e2's two cores). The timers are the secondary-source timing and
+     * the D980 single-frame input: without them the first still that
+     * armed one dereferenced a null timer (timer_mod from a front write).
+     */
+    /* Engine 0x1540's frame cause is per transport bank now (bank 0 on
+     * 0x130 RAW0, bank 1 on 0x131 RAW1, as ../z9-qemu's own init wires
+     * them); it was one line on 0x131 when this attachment was written. */
+    for (unsigned bank = 0; bank < 2; bank++) {
+        s->raw_transport[bank].frame_irq = qdev_get_gpio_in(gic, 0x130 + bank - 32);
+    }
+    s->engine1544_copy_irq = qdev_get_gpio_in(gic, 0xfd - 32);
+    /*
+     * The movie chain's backends, its clocks and the encoder, created where
+     * ../zr-qemu's machine init creates them. The INTIDs are the same on
+     * this image: 0x10b is TENC (engine 0x152c, handler sub_40C30BC8) and
+     * 0x10c is TDEC (engine 0x1530, handler sub_40C30400), and the ZR
+     * profile's Wave5 120 is SPI 88, W521C (hw/arm/nikon-z63-spi.h). The
+     * 30 Hz video_raw_tick is also what completes a backend drain: without
+     * it the firmware's drain of both backends at the movie live-view
+     * restart was requested and never finished.
+     */
+    if (s->video_raw_transport_model) {
+        s->video_raw_decoder_irq = qdev_get_gpio_in(gic, 0x10c - 32);
+        s->video_raw_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, video_raw_tick, s);
+        timer_mod(s->video_raw_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+    }
+    if (s->engine152c_stream_model) {
+        s->engine152c_stream_irq = qdev_get_gpio_in(gic, 0x10b - 32);
+    }
+    if (s->engine152c_stream_copy_model) {
+        s->engine152c_stream_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, engine152c_stream_tick, s);
+        timer_mod(s->engine152c_stream_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+    }
+    s->wave5_realized = true;
+    if (s->wave5_model && s->wave5_irq_number) {
+        if (s->wave5_irq_number < 32 || s->wave5_irq_number >= 512) {
+            error_setg(errp, "z9-capture: wave5-irq outside the GIC's SPIs");
+            goto fail;
+        }
+        s->wave5->irq = qdev_get_gpio_in(gic, s->wave5_irq_number - 32);
+    }
+    s->event_front_boundary_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, event_front_boundary_expire, s);
+    if (s->engine153_frame_pass_model || s->engine153_inplace_identity_model) {
+        s->engine153_irq[0] = qdev_get_gpio_in(gic, 251 - 32);
+        s->engine153_irq[1] = qdev_get_gpio_in(gic, 252 - 32);
+    }
+    if (s->engine15e2_jpeg_model) {
+        /* Both JPEG ports: core 0 on INTID 121 (JPEG_0) and core 1 on 122
+         * (JPEG_1), which z63-still-capture admits below. */
+        for (unsigned b = 0; b < 2; b++) {
+            s->jpeg_ports[b].irq = qdev_get_gpio_in(gic, 121 + b - 32);
+        }
+    }
+    s->event_secondary_timing_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, event_secondary_timing_expire, s);
+    if (s->primary_d980_single_model) {
+        s->primary_d980_single_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, primary_d980_single_tick, s);
+    }
+    /* The multi-IO timer block (0x0e000000/0x0e001000), wired as
+     * ../z9-qemu's machine init wires it: channel n on INTID 0x9b + n. This
+     * image's own driver init (sub_40C19A7C) enables exactly 155..167, and
+     * its per-channel handlers (sub_40C19634 ...) acknowledge the status at
+     * 0x0e000110 + n * 0x100, the layout the model implements. */
+    if (s->multi_io_counter_model) {
+        for (unsigned ch = 0; ch < 10; ch++) {
+            Z9MultiCounter *c = &s->multi_counter[ch];
+
+            c->owner = s;
+            c->channel = ch;
+            s->multi_counter_irq[ch] = qdev_get_gpio_in(gic, 0x9b + ch - 32);
+            c->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, multi_counter_expire,
+                                    c);
+        }
+    }
+    if (lane0_ack && (!s->event1508_global0_model ||
+                      !s->event1508_global0_bit10_model)) {
+        error_setg(errp, "z9-capture: z63-1508-lane0-ack needs "
+                   "event1508-global0-model and "
+                   "event1508-global0-bit10-model");
+        goto fail;
+    }
+    z63_z9lab_lane0_ack_on = lane0_ack;
+    s->raw_pipeline_output_done = z63_z9lab_lv_frame_done_on;
+    s->z63_vd_statistics = z63_z9lab_vd_statistics_on;
+    if (frame_end && !boundary_ms) {
+        error_setg(errp, "z9-capture: z63-150c-frame-end needs "
+                   "z63-boundary-ms");
+        goto fail;
+    }
+    if (path2_end && (!boundary_ms || !s->raw_pipeline_model)) {
+        error_setg(errp, "z9-capture: z63-150c-path2-end needs "
+                   "z63-boundary-ms and raw-pipeline-model");
+        goto fail;
+    }
+    s->z63_path2_end = path2_end;
+    if (sensor_vd && (!s->event1508_timing_model ||
+                      !s->event1508_channel_model)) {
+        error_setg(errp, "z9-capture: z63-sensor-vd needs "
+                   "event1508-timing-model and event1508-channel-model");
+        goto fail;
+    }
+    s->z63_sensor_vd = sensor_vd;
+    if (still && (!boundary_ms || !s->engine150c_stop_model ||
+                  !s->engine15e2_jpeg_model || !s->primary_d980_single_model ||
+                  !s->primary_d980_prepared_start_model)) {
+        error_setg(errp, "z9-capture: z63-still-capture needs "
+                   "z63-boundary-ms, engine150c-stop-model, "
+                   "engine15e2-jpeg-model, primary-d980-single-frame-model "
+                   "and primary-d980-prepared-start-model");
+        goto fail;
+    }
+    s->z63_still = still;
+    if (still) {
+        /* Two of this switch's parts are ../z9-qemu's own models now, so
+         * the switch sets them rather than editing the source: the second
+         * JPEG core (engine15e2-alternate-bank-model, whose ports are
+         * wired above), and the single still frame made while the frame
+         * timing runs, with the periodic D980 path standing aside for it
+         * (primary-d980-live-single-model, which wants the single-frame
+         * and prepared-start models checked above). */
+        s->engine15e2_alternate_bank_model = true;
+        s->primary_d980_live_single_model = true;
+    }
+    if (jpeg_decode && (!s->engine15e2_jpeg_model || !s->engine15e2_config_model)) {
+        error_setg(errp, "z9-capture: z63-jpeg-decode needs "
+                   "engine15e2-jpeg-model and engine15e2-config-model");
+        goto fail;
+    }
+    s->z63_jdec_on = jpeg_decode;
+    if (boundary_ms) {
+        Z63Z9Boundary *b = g_new0(Z63Z9Boundary, 1);
+
+        if (!s->event1508_global1_model || !s->bootstrap_fixtures) {
+            error_setg(errp, "z9-capture: z63-boundary-ms needs "
+                       "event1508-global1-model and bootstrap-fixtures");
+            g_free(b);
+            goto fail;
+        }
+        b->s = s;
+        b->frame_end = frame_end;
+        b->path2_end = path2_end;
+        b->period_ns = boundary_ms * 1000000;
+        b->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_z9lab_boundary_tick, b);
+        timer_mod(b->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+
+    object_property_add_child(owner, "z9lab", OBJECT(s));
+    object_unref(OBJECT(s));
+    return OBJECT(s);
+
+fail:
+    object_unref(OBJECT(s));
+    return NULL;
+}
+
+bool z63_z9lab_read(Object *obj, hwaddr addr, unsigned size, uint64_t *value)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+
+    s->compat_miss = false;
+    *value = unknown_read(s, addr, size);
+    return !s->compat_miss;
+}
+
+/*
+ * z63-miss-log=on: name the writes the models decline. A declined write
+ * falls through to the board's own window, which stores it and says
+ * nothing -- so a model refusing a start (its admission rules) and a
+ * register no model covers look the same from outside. Each address is
+ * named for its first four distinct values, the PC with it; a declined
+ * write to engine 0x150c's control words also prints the model's admission
+ * state (active/latched/stop/reset), which is what decides. A debugging
+ * aid; off by default.
+ */
+static GHashTable *z63_z9lab_missed;
+
+static void z63_z9lab_log_miss(hwaddr addr, uint64_t value, unsigned size)
+{
+    uint64_t key = addr ^ (value << 32);
+    unsigned n;
+
+    if (!z63_z9lab_missed) {
+        z63_z9lab_missed = g_hash_table_new(g_int64_hash, g_int64_equal);
+    }
+    n = GPOINTER_TO_UINT(g_hash_table_lookup(z63_z9lab_missed, &addr));
+    if (n >= 4 || g_hash_table_contains(z63_z9lab_missed, &key)) {
+        return;
+    }
+    g_hash_table_insert(z63_z9lab_missed, g_memdup2(&addr, sizeof(addr)),
+                        GUINT_TO_POINTER(n + 1));
+    g_hash_table_insert(z63_z9lab_missed, g_memdup2(&key, sizeof(key)),
+                        GUINT_TO_POINTER(1));
+    fprintf(stderr, "Z63_Z9LAB_MISS write 0x%" HWADDR_PRIx " = 0x%" PRIx64
+            " (%u) pc=0x%" PRIx64 "\n", addr, value, size,
+            current_cpu ? ARM_CPU(current_cpu)->env.pc : 0);
+}
+
+bool z63_z9lab_write(Object *obj, hwaddr addr, uint64_t value, unsigned size)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    uint32_t was = s->engine150c_active;
+
+    s->compat_miss = false;
+    unknown_write(s, addr, value, size);
+    if (s->compat_miss && z63_z9lab_miss_log_on) {
+        z63_z9lab_log_miss(addr, value, size);
+        if ((addr & ~0x7cull) == 0x150c0000 || addr == 0x150c0064) {
+            fprintf(stderr, "Z63_Z9LAB_MISS 150c state: active=%x latched=%x "
+                    "configured=%x req=%x done=%x dstop_done=%x idle_done=%x "
+                    "empty_end=%x reset_stage=%u resets=%" PRIu64
+                    " prev=%x timing=%d d980_submits=%" PRIu64 " d980_ready=%d\n",
+                    s->engine150c_active, s->engine150c_latched,
+                    s->engine150c_configured,
+                    s->engine150c_stop_requested, s->engine150c_stop_done,
+                    s->engine150c_direct_stop_done, s->primary_idle_direct_done,
+                    s->primary_empty_end_pending, s->primary_reset_stage,
+                    (uint64_t)s->primary_reset_count,
+                    s->primary_reset_previous_units, s->event_timing_active,
+                    (uint64_t)s->primary_d980_submits, primary_d980_ready(s));
+        }
+    }
+    if (addr == 0x150c0008 && s->zr_primary_bank1_model &&
+        (s->engine150c_active & ~was & 2)) {
+        z63_z9lab_150c_started(s);
+    }
+    if (addr == 0x15080038 && size == 4 && value == 1 &&
+        z63_z9lab_lane0_ack_on) {
+        z63_z9lab_lane0_ack(s);
+    }
+    return !s->compat_miss;
+}
+
+uint64_t z63_z9lab_misses(Object *obj)
+{
+    return NIKON_Z9_LAB(obj)->compat_misses;
+}

@@ -100,6 +100,17 @@ bool z63_z9lab_read(Object *obj, hwaddr addr, unsigned size,
 bool z63_z9lab_write(Object *obj, hwaddr addr, uint64_t value,
                      unsigned size);
 uint64_t z63_z9lab_misses(Object *obj);
+bool z63_z9lab_set_sensor_image(Object *obj, const char *spec, Error **errp);
+char *z63_z9lab_get_sensor_image(Object *obj);
+char *z63_z9lab_get_sensor_status(Object *obj);
+bool z63_z9lab_set_focus_link(Object *obj, bool enabled);
+bool z63_z9lab_get_focus_link(Object *obj);
+double z63_z9lab_update_focus(Object *obj, int32_t focus_pos, int32_t focus_max,
+                              uint32_t *out_idx, uint32_t *out_count);
+int z63_z9lab_video_main_dma_snapshot(Object *obj, uint64_t src, uint64_t span, uint8_t **out);
+bool z63_z9lab_sample_rgb_chw(Object *obj, uint8_t *out_chw, unsigned w, unsigned h);
+bool z63_z9lab_load_image_rgb_hwc(const char *path, uint8_t *out_hwc, unsigned dst_w, unsigned dst_h);
+bool z63_z9lab_wave5_enc_progress(Object *obj, uint64_t *pictures, unsigned *fps_n, unsigned *fps_d);
 
 static const char z63_z9lab_default_props[] =
     "bootstrap-fixtures=on;"
@@ -170,6 +181,8 @@ static const char z63_z9lab_default_props[] =
     "engine1540-parameters-model=on;"
     "engine1540-control-model=on;"
     "engine1540-frame-pass-model=on;"
+    "engine1540-lossless14-model=on;"
+    "engine1540-alternate-bank-model=on;"
     "primary-stopped-source-reset-model=on;"
     "primary-reset-parameter-retention-model=on;"
     "primary20-empty-reset-model=on;"
@@ -184,6 +197,8 @@ static const char z63_z9lab_default_props[] =
     "engine15e2-config-model=on;"
     "engine153-config-model=on;"
     "engine153-inplace-identity-model=on;"
+    "engine153-alternate-bank-model=on;"
+    "engine153-deferred-input-model=on;"
     "engine151-capture-pixels-model=on;"
     "engine151-average-result-model=on;"
     "engine15e2-jpeg-model=on;"
@@ -194,9 +209,53 @@ static const char z63_z9lab_default_props[] =
     "capture-nv16-pipeline-model=on;"
     "engine1542-ram-input-control-model=on;"
     "capture-thumbnail-nv16-model=on;"
+    "capture-stream-rearm-model=on;"
+    "engine1543-stop-ack-model=on;"
+    "primary-d980-frame-completion-model=on;"
     "z63-still-capture=on;"
     /* Playback: the JPEG cores' decode mode (attachment section). */
-    "z63-jpeg-decode=on";
+    "z63-jpeg-decode=on;"
+    /* Video liveview & recording: enable hot photo<->video lever switching
+     * and Wave5 H.265 recording without crashing at 0x15432004 (START). */
+    "backend-program-epoch-model=on;"
+    "engine151-active-program-model=on;"
+    "engine151-video-stream-model=on;"
+    "engine152c-stream-copy-model=on;"
+    "engine152c-stream-receiver-model=on;"
+    "engine1543-video-control-model=on;"
+    "engine1543-retained-start-model=on;"
+    "event1508-programmed-clock-model=on;"
+    "raw-pipeline-151c-completion-model=on;"
+    "task1500-global-pulse-model=on;"
+    "video-backend-drain-model=on;"
+    "video-forced-stop-model=on;"
+    "video-initial-reset-model=on;"
+    "video-main-output-model=on;"
+    "video-nr-reset-model=on;"
+    "video-peripheral-control-model=on;"
+    "video-preview-ram-model=on;"
+    "video-primary-boundaries-model=on;"
+    "video-primary-input-boundary-model=on;"
+    "video-processing-config-model=on;"
+    "video-raw-packet-ring-model=on;"
+    "video-raw-queued-input-model=on;"
+    "video-raw-receiver-banks-model=on;"
+    "video-raw-transport-model=on;"
+    "video-receiver-before-supplier-model=on;"
+    "video-secondary-isp-model=on;"
+    "video-secondary-parallel-model=on;"
+    "video-secondary-sensor-model=on;"
+    "video-secondary-source-end-model=on;"
+    "video-source-end-model=on;"
+    "video-source-ram-model=on;"
+    "video-yuv-output-events-model=on;"
+    "wave5-host-codec-diagnostic=on;"
+    "wave5-host-decoder-diagnostic=on;"
+    "wave5-lossless=off;"
+    "wave5-irq=120;"
+    "wave5-vpu-model=on;"
+    "yuvcmp-channels-model=on;"
+    "yuvcmp-config-model=on";
 
 #define Z63_Z9LAB_LO 0x15000000ULL
 #define Z63_Z9LAB_HI 0x16100000ULL
@@ -328,5 +387,19 @@ static bool z63_z9lab_init(Object *owner, DeviceState *gic, uint64_t ram_size,
     z63_z9lab_named = bitmap_new(Z63_Z9LAB_PAGES);
     return true;
 }
+
+double z63_z9lab_statistics_mean(Object *obj);
+uint64_t z63_z9lab_raw_pipeline_frames(Object *obj);
+uint64_t z63_z9lab_video_plane_uid(Object *obj, hwaddr yp, hwaddr cp,
+                                   size_t ylen, size_t clen);
+void z63_z9lab_set_vga_invalidate_cb(Object *obj,
+                                     void (*cb)(void *, hwaddr, hwaddr),
+                                     void *opaque);
+void z63_z9lab_invalidate_raw_ring_range(Object *obj, hwaddr phys, hwaddr len);
+bool z63_z9lab_engine1524_sad_info(Object *obj, uint64_t *jobs,
+                                   uint32_t *vectors, uint32_t *cells,
+                                   double *mean_dx, double *mean_dy,
+                                   uint64_t *mean_err);
+void z63_z9lab_reset(Object *obj);
 
 #endif /* HW_ARM_NIKON_Z63_Z9LAB_H */

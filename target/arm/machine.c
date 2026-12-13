@@ -945,6 +945,11 @@ static int cpu_pre_save(void *opaque)
     ARMCPU *cpu = opaque;
 
     if (!kvm_enabled()) {
+#ifndef CONFIG_USER_ONLY
+        if (cpu->env.tlbi_batch_pending) {
+            arm_tlbi_flush_batch(&cpu->env, false);
+        }
+#endif
         pmu_op_start(&cpu->env);
     }
 
@@ -1024,6 +1029,11 @@ static int cpu_post_load(void *opaque, int version_id)
     ARMCPU *cpu = opaque;
     CPUARMState *env = &cpu->env;
     int i, v;
+
+    /* Discard any transient pre-loadvm TLBI batch (loadvm flushes TLBs). */
+    env->tlbi_batch_pending = 0;
+    env->tlbi_batch_count = 0;
+    env->tlbi_batch_full_mask = 0;
 
     /*
      * Handle migration compatibility from old QEMU which didn't

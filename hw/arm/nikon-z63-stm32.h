@@ -61,6 +61,16 @@
 #include "chardev/char.h"
 #include "system/rtc.h"
 
+static inline bool z63_trace_mcu_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("Z63_TRACE_MCU");
+        cached = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 #define Z63_STM32_FLASH_BASE    0x08000000ULL
 #define Z63_STM32_FLASH_SIZE    (2 * MiB)
 #define Z63_STM32_SRAM_BASE     0x20000000ULL
@@ -69,7 +79,7 @@
 #define Z63_STM32_CCM_SIZE      (64 * KiB)
 #define Z63_STM32_BKPSRAM_BASE  0x40024000ULL
 #define Z63_STM32_BKPSRAM_SIZE  (4 * KiB)
-#define Z63_STM32_SYSCLK_HZ     180000000ULL
+#define Z63_STM32_SYSCLK_HZ     50000000ULL
 #define Z63_STM32_NUM_IRQ       128             /* F4: up to 97 vectors past the core's */
 
 #define Z63_STM32_RCC_BASE      0x40023800ULL
@@ -91,6 +101,7 @@ typedef struct Z63Stm32Gpio {
     unsigned odr_named;
     uint32_t idr_pcs[16];           /* readers named so far */
     unsigned idr_npcs;
+    uint32_t idr_reads;             /* MCU GPIOx->IDR polls (runtime only) */
 
 } Z63Stm32Gpio;
 
@@ -121,6 +132,7 @@ typedef struct Z63Stm32Spi {
     void *sink_opaque;
     QEMUTimer *tx_timer;            /* the DMA words still on the wire */
     uint32_t tx_owed;               /* ... and how many */
+    uint64_t tx_gen;                /* bound DMA (ctrl, stream, gen) token */
 } Z63Stm32Spi;
 
 struct Z63Stm32 {
@@ -136,6 +148,10 @@ struct Z63Stm32 {
     ARMv7MState armv7m;
     Clock *sysclk, *refclk;
     QEMUTimer *dbg_timer;           /* TEMPORARY PROBE (remove) */
+    MemoryRegion aircr_mr;          /* 4-byte window on SCB->AIRCR */
+    MemoryRegion *scb_mr;           /* the region behind it */
+    hwaddr scb_off;
+    QEMUBH *mcu_reset_bh;           /* SYSRESETREQ -> MCU-only */
     bool dbg_pins;                  /* TEMPORARY PROBE (remove) */
 
     /* Whatever the board wired to a DMA stream: called when one is armed,
@@ -148,6 +164,8 @@ struct Z63Stm32 {
      * know what that is either. */
     void (*pin_out)(void *opaque, unsigned port, unsigned pin, bool level);
     void *pin_out_opaque;
+    void (*on_reset)(void *opaque, bool cold);
+    void *on_reset_opaque;
 
     uint32_t rcc[0x98 / 4];
     uint32_t pwr_cr, pwr_csr;
@@ -168,6 +186,17 @@ struct Z63Stm32 {
         int64_t driven_ns;              /* drive since the last step */
         uint64_t steps;
         unsigned named;
+        uint8_t curtain_state;          /* 0=COCKED 1=FRONT 2=EXPOSING 3=REAR 4=RESET */
+        uint64_t actuations;
+        int64_t front_curtain_ns;
+        int64_t rear_curtain_ns;
+        bool saw_cycle_pos1;
+        int64_t curtain_done_until_ns;
+        int64_t last_exposure_ns;
+        uint32_t last_ccr1;
+        uint32_t last_ccr3;
+        void (*on_actuate)(void *opaque);
+        void *on_actuate_opaque;
     } shutter;
     MemoryRegion syscfg_mr;
     uint32_t syscfg[0x30 / 4];          /* MEMRMP PMC EXTICR1-4 .. CMPCR, +0x24.. */
@@ -222,6 +251,7 @@ struct Z63Stm32 {
         struct {
             uint32_t cr, ndtr, par, m0ar, m1ar, fcr;
             uint32_t cur_m, cur_p, ndtr_init;   /* latched at enable */
+            uint64_t gen;                       /* increments on EN 0->1 */
             qemu_irq irq;
             bool named;
         } s[8];
@@ -244,6 +274,12 @@ struct Z63Stm32 {
     bool rtc_named_timer;
     bool rtc_running;               /* mcu-rtc=: the calendar kept time */
     int64_t rtc_start_s;            /* ... and read this at power-on */
+    QEMUTimer *rtc_alarm_timer;
+    QEMUTimer *rtc_wut_timer;
+    qemu_irq rtc_alarm_irq;         /* NVIC IRQ 41 (RTC_Alarm, EXTI line 17) */
+    qemu_irq rtc_wkup_irq;          /* NVIC IRQ 3  (RTC_WKUP,  EXTI line 22) */
+    bool rtc_alarm_line;            /* previous level for EXTI17 rising-edge detect */
+    bool rtc_wkup_line;             /* previous level for EXTI22 rising-edge detect */
 };
 
 /* TIM2..5: general-purpose 32/16-bit timers, QEMU's stm32f2xx model.
@@ -254,7 +290,7 @@ static const hwaddr z63_stm32_tim_base[4] = {
     0x40000000, 0x40000400, 0x40000800, 0x40000c00,
 };
 static const int z63_stm32_tim_irq[4] = { 28, 29, 30, 50 };
-#define Z63_STM32_TIM_HZ 90000000
+#define Z63_STM32_TIM_HZ 50000000
 
 /* The other timers, QEMU's general-purpose model for each (the advanced
  * TIM1/TIM8 extras -- RCR, BDTR, complementary outputs -- are not
@@ -271,25 +307,31 @@ static const struct {
     uint64_t hz;
     int cc;
 } z63_stm32_tim_more[10] = {
-    { "tim1",  0x40010000, -1, 180000000, 27 },
-    { "tim8",  0x40010400, -2, 180000000, 46 },
-    { "tim9",  0x40014000, 24, 180000000 },
-    { "tim10", 0x40014400, -1, 180000000 },
-    { "tim11", 0x40014800, 26, 180000000 },
-    { "tim12", 0x40001800, 43, 90000000 },
-    { "tim13", 0x40001c00, -2, 90000000 },
-    { "tim14", 0x40002000, 45, 90000000 },
-    { "tim6",  0x40001000, 54, 90000000 },
-    { "tim7",  0x40001400, 55, 90000000 },
+    { "tim1",  0x40010000, -1, 50000000, 27 },
+    { "tim8",  0x40010400, -2, 50000000, 46 },
+    { "tim9",  0x40014000, 24, 50000000 },
+    { "tim10", 0x40014400, -1, 50000000 },
+    { "tim11", 0x40014800, 26, 50000000 },
+    { "tim12", 0x40001800, 43, 50000000 },
+    { "tim13", 0x40001c00, -2, 50000000 },
+    { "tim14", 0x40002000, 45, 50000000 },
+    { "tim6",  0x40001000, 54, 50000000 },
+    { "tim7",  0x40001400, 55, 50000000 },
 };
 
 /* DMA requests from a peripheral whose data register is at `par`: give it
  * the next item (memory to peripheral) or take one (peripheral to memory).
  * False when no enabled stream serves it. Defined with the DMA model. */
 static bool z63_stm32_dma_tx(Z63Stm32 *m, uint32_t par, uint32_t *value);
+static bool z63_stm32_dma_tx_gen_active(Z63Stm32 *m, uint32_t par,
+                                        uint64_t tx_gen);
+static bool z63_stm32_dma_tx_bound(Z63Stm32 *m, uint32_t par, uint64_t tx_gen,
+                                   uint32_t *value);
 static bool z63_stm32_dma_rx(Z63Stm32 *m, uint32_t par, uint32_t value);
 static void z63_stm32_dma_kick(Z63Stm32 *m);
 static uint32_t z63_stm32_dma_left(Z63Stm32 *m, uint32_t par, bool to_periph);
+static uint32_t z63_stm32_dma_left_gen(Z63Stm32 *m, uint32_t par,
+                                       uint64_t *gen_out);
 
 static uint32_t z63_stm32_pc(void)
 {
@@ -299,6 +341,10 @@ static uint32_t z63_stm32_pc(void)
 static void z63_stm32_stop(const char *block, hwaddr addr, unsigned size,
                          bool write, uint64_t value)
 {
+    bool locked = !bql_locked();
+    if (locked) {
+        bql_lock();
+    }
     if (write) {
         error_report("Z63_STM32 %s unmodeled write addr=0x%08" HWADDR_PRIx
                      " size=%u value=0x%" PRIx64 " pc=0x%08x -- stopping",
@@ -309,6 +355,9 @@ static void z63_stm32_stop(const char *block, hwaddr addr, unsigned size,
                      block, addr, size, z63_stm32_pc());
     }
     qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_GUEST_PANIC, 3);
+    if (locked) {
+        bql_unlock();
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -365,8 +414,10 @@ static bool z63_stm32_rcc_valid(hwaddr off)
     return false;
 }
 
-static void z63_stm32_rcc_reset(Z63Stm32 *m)
+static void z63_stm32_rcc_reset(Z63Stm32 *m, bool cold)
 {
+    uint32_t bdcr = cold ? 0 : m->rcc[Z63_RCC_BDCR / 4];
+
     memset(m->rcc, 0, sizeof(m->rcc));
     m->rcc[0x00 / 4] = 0x00000083;  /* HSION, HSIRDY, HSITRIM 16 */
     m->rcc[0x04 / 4] = 0x24003010;
@@ -379,6 +430,9 @@ static void z63_stm32_rcc_reset(Z63Stm32 *m)
     m->rcc[0x74 / 4] = 0x0e000000;  /* PORRSTF PINRSTF BORRSTF: a power-on */
     m->rcc[0x84 / 4] = 0x24003000;
     m->rcc[0x88 / 4] = 0x24003000;
+    if (!cold) {
+        m->rcc[Z63_RCC_BDCR / 4] = bdcr;
+    }
 }
 
 static uint64_t z63_stm32_rcc_read(void *opaque, hwaddr off, unsigned size)
@@ -696,6 +750,10 @@ static uint16_t z63_stm32_gpio_idr(Z63Stm32Gpio *g)
         }
         v |= level << pin;
     }
+    if (current_cpu && g->mcu && g->mcu->armv7m.cpu &&
+        current_cpu == CPU(g->mcu->armv7m.cpu)) {
+        qatomic_set(&g->idr_reads, g->idr_reads + 1u);
+    }
     return v;
 }
 
@@ -736,6 +794,23 @@ static bool z63_stm32_expander_set(Z63Stm32 *m, uint8_t addr, unsigned bit,
     return false;
 }
 
+static bool z63_stm32_expander_is_active(const Z63Stm32 *m, uint8_t addr,
+                                         unsigned bit)
+{
+    if (!m || bit > 23) {
+        return false;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(m->i2c_dev); i++) {
+        const struct Z63Stm32I2cDev *d = &m->i2c_dev[i];
+
+        if (!d->expander || d->addr != addr) {
+            continue;
+        }
+        return (d->inputs & (1u << bit)) == 0;
+    }
+    return false;
+}
+
 /* "G7=1,C5=0": drive those inputs. */
 static bool z63_stm32_pins(Z63Stm32 *m, const char *spec, Error **errp)
 {
@@ -756,7 +831,9 @@ static bool z63_stm32_pins(Z63Stm32 *m, const char *spec, Error **errp)
         }
         port = c - 'A';
         z63_stm32_gpio_drive(&m->gpio[port], pin, level);
-        error_report("Z63_STM32: P%c%u driven %u", c, pin, level);
+        if (z63_trace_mcu_enabled()) {
+            error_report("Z63_STM32: P%c%u driven %u", c, pin, level);
+        }
     }
     return true;
 }
@@ -782,12 +859,14 @@ static uint64_t z63_stm32_gpio_read(void *opaque, hwaddr off, unsigned size)
             }
             if (i == g->idr_npcs && i < ARRAY_SIZE(g->idr_pcs)) {
                 g->idr_pcs[g->idr_npcs++] = pc;
-                error_report("Z63_STM32: GPIO%c inputs read at pc=0x%08x "
-                             "(lr=0x%08x): 0x%04x, moder 0x%08x pupdr 0x%08x",
-                             'A' + g->port, pc,
-                             current_cpu ? ARM_CPU(current_cpu)->env.regs[14]
-                                         : 0,
-                             z63_stm32_gpio_idr(g), g->moder, g->pupdr);
+                if (z63_trace_mcu_enabled()) {
+                    error_report("Z63_STM32: GPIO%c inputs read at pc=0x%08x "
+                                 "(lr=0x%08x): 0x%04x, moder 0x%08x pupdr 0x%08x",
+                                 'A' + g->port, pc,
+                                 current_cpu ? ARM_CPU(current_cpu)->env.regs[14]
+                                             : 0,
+                                 z63_stm32_gpio_idr(g), g->moder, g->pupdr);
+                }
             }
             return z63_stm32_gpio_idr(g);
         }
@@ -805,21 +884,28 @@ static uint64_t z63_stm32_gpio_read(void *opaque, hwaddr off, unsigned size)
 static void z63_stm32_gpio_set_odr(Z63Stm32Gpio *g, uint32_t odr)
 {
     odr &= 0xffff;
-    if (odr != g->odr && g->odr_named < 64) {
+    if (odr != g->odr && g->odr_named < 64 && z63_trace_mcu_enabled()) {
         g->odr_named++;
-        /* TEMPORARY PROBE (remove): every pin write goes through one HAL
-         * function, so the PC alone does not say who drove the pin; the
-         * return address does. */
-        uint32_t lr = getenv("Z63_STM32_DEBUG") ?
+        static int dbg_env = -1;
+        if (dbg_env < 0) {
+            dbg_env = getenv("Z63_STM32_DEBUG") ? 1 : 0;
+        }
+        uint32_t lr = dbg_env ?
             (uint32_t)g->mcu->armv7m.cpu->env.regs[14] : 0;
 
         error_report("Z63_STM32: GPIO%c outputs 0x%04x -> 0x%04x "
                      "(pc=0x%08x lr=0x%08x)",
                      'A' + g->port, g->odr, odr, z63_stm32_pc(), lr);
     }
-    if (g->mcu->pin_out && g->odr != odr) {
-        uint16_t changed = g->odr ^ odr;
+    uint16_t changed = g->odr ^ odr;
 
+    g->odr = odr;
+    if (g->port == 0 && (changed & (1u << 11)) && (odr & (1u << 11)) &&
+        g->mcu->shutter.timer) {
+        timer_mod(g->mcu->shutter.timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (500 * SCALE_US));
+    }
+    if (g->mcu->pin_out && changed) {
         for (unsigned pin = 0; pin < 16; pin++) {
             if (changed & (1u << pin)) {
                 g->mcu->pin_out(g->mcu->pin_out_opaque, g->port, pin,
@@ -827,7 +913,6 @@ static void z63_stm32_gpio_set_odr(Z63Stm32Gpio *g, uint32_t odr)
             }
         }
     }
-    g->odr = odr;
 }
 
 static void z63_stm32_gpio_write(void *opaque, hwaddr off, uint64_t value,
@@ -893,8 +978,11 @@ static void z63_stm32_gpio_reset(Z63Stm32Gpio *g)
 #define Z63_RTC_DR   0x04
 #define Z63_RTC_CR   0x08
 #define Z63_RTC_ISR  0x0c
-#define Z63_RTC_WPR  0x24
-#define Z63_RTC_SSR  0x28
+#define Z63_RTC_WUTR   0x14
+#define Z63_RTC_ALRMAR 0x1c
+#define Z63_RTC_ALRMBR 0x20
+#define Z63_RTC_WPR    0x24
+#define Z63_RTC_SSR    0x28
 
 static unsigned z63_bcd(unsigned v) { return (v / 10) << 4 | (v % 10); }
 static unsigned z63_unbcd(unsigned v) { return (v >> 4) * 10 + (v & 15); }
@@ -940,6 +1028,183 @@ static int64_t z63_stm32_rtc_now_s(Z63Stm32 *m)
 static bool z63_stm32_rtc_valid(hwaddr off)
 {
     return off <= 0x48 || (off >= 0x50 && off <= 0x9c);
+}
+
+static void z63_stm32_rtc_update_irq(Z63Stm32 *m)
+{
+    uint32_t isr = m->rtc[Z63_RTC_ISR / 4];
+    uint32_t cr  = m->rtc[Z63_RTC_CR / 4];
+    bool alr = ((isr & (1u << 8)) && (cr & (1u << 12))) ||
+               ((isr & (1u << 9)) && (cr & (1u << 13)));
+    bool wut = (isr & (1u << 10)) && (cr & (1u << 14));
+
+    /* STM32F469 RM0386: RTC Alarm routes through EXTI line 17 (rising edge ->
+     * NVIC IRQ 41) and RTC Wakeup routes through EXTI line 22 (rising edge ->
+     * NVIC IRQ 3). Latch EXTI_PR and pulse NVIC on 0->1 transitions so firmware
+     * ISRs checking EXTI_PR observe the pending bit and never storm on a stuck
+     * level. */
+    if (alr && !m->rtc_alarm_line) {
+        if (m->exti.exti_rtsr & (1u << 17)) {
+            m->exti.exti_pr |= (1u << 17);
+            if ((m->exti.exti_imr & (1u << 17)) && m->rtc_alarm_irq) {
+                qemu_irq_pulse(m->rtc_alarm_irq);
+            }
+        }
+    }
+    m->rtc_alarm_line = alr;
+
+    if (wut && !m->rtc_wkup_line) {
+        if (m->exti.exti_rtsr & (1u << 22)) {
+            m->exti.exti_pr |= (1u << 22);
+            if ((m->exti.exti_imr & (1u << 22)) && m->rtc_wkup_irq) {
+                qemu_irq_pulse(m->rtc_wkup_irq);
+            }
+        }
+    }
+    m->rtc_wkup_line = wut;
+}
+
+static bool z63_stm32_rtc_alarm_match(uint32_t alrm, uint32_t tr, uint32_t dr)
+{
+    if (!(alrm & (1u << 7)) && ((alrm & 0x7fu) != (tr & 0x7fu))) {
+        return false;
+    }
+    if (!(alrm & (1u << 15)) && (((alrm >> 8) & 0x7fu) != ((tr >> 8) & 0x7fu))) {
+        return false;
+    }
+    if (!(alrm & (1u << 23)) && (((alrm >> 16) & 0x3fu) != ((tr >> 16) & 0x3fu))) {
+        return false;
+    }
+    if (!(alrm & (1u << 31))) {
+        if (alrm & (1u << 30)) {
+            unsigned wday = (alrm >> 24) & 0x0fu;
+            if (wday != ((dr >> 13) & 0x07u)) {
+                return false;
+            }
+        } else if (((alrm >> 24) & 0x3fu) != (dr & 0x3fu)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int64_t z63_stm32_rtc_next_alarm_s(uint32_t alrm, int64_t now_s)
+{
+    /* All fields masked -> fires every second. */
+    if ((alrm & 0x80808080u) == 0x80808080u) {
+        return 1;
+    }
+    /* Bounded search over next 24h (or 32 days if date/weekday unmasked). */
+    int64_t limit = (alrm & (1u << 31)) ? 86400 : 32 * 86400;
+    int64_t step = 1;
+    for (int64_t dt = 1; dt <= limit; dt += step) {
+        uint32_t tr, dr;
+        z63_stm32_rtc_from_s(now_s + dt, &tr, &dr);
+        if (z63_stm32_rtc_alarm_match(alrm, tr, dr)) {
+            return dt;
+        }
+        /* Fast-forward when seconds match is required and currently mismatched. */
+        if (!(alrm & (1u << 7)) && ((alrm & 0x7fu) == (tr & 0x7fu))) {
+            step = 60;
+        } else {
+            step = 1;
+        }
+    }
+    return 0;
+}
+
+static void z63_stm32_rtc_schedule_alarm(Z63Stm32 *m)
+{
+    if (!m->rtc_alarm_timer) {
+        return;
+    }
+    uint32_t cr = m->rtc[Z63_RTC_CR / 4];
+    bool en_a = (cr & (1u << 8)) != 0;
+    bool en_b = (cr & (1u << 9)) != 0;
+    if ((!en_a && !en_b) || (m->rtc[Z63_RTC_ISR / 4] & (1u << 7))) {
+        timer_del(m->rtc_alarm_timer);
+        return;
+    }
+    int64_t now_s = z63_stm32_rtc_now_s(m);
+    int64_t best = 0;
+    if (en_a) {
+        int64_t da = z63_stm32_rtc_next_alarm_s(m->rtc[Z63_RTC_ALRMAR / 4], now_s);
+        if (da > 0 && (best == 0 || da < best)) {
+            best = da;
+        }
+    }
+    if (en_b) {
+        int64_t db = z63_stm32_rtc_next_alarm_s(m->rtc[Z63_RTC_ALRMBR / 4], now_s);
+        if (db > 0 && (best == 0 || db < best)) {
+            best = db;
+        }
+    }
+    if (best > 0) {
+        timer_mod(m->rtc_alarm_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  best * NANOSECONDS_PER_SECOND);
+    } else {
+        timer_del(m->rtc_alarm_timer);
+    }
+}
+
+static void z63_stm32_rtc_schedule_wut(Z63Stm32 *m)
+{
+    if (!m->rtc_wut_timer) {
+        return;
+    }
+    uint32_t cr = m->rtc[Z63_RTC_CR / 4];
+    if (!(cr & (1u << 10))) {
+        timer_del(m->rtc_wut_timer);
+        return;
+    }
+    uint32_t wutr = m->rtc[Z63_RTC_WUTR / 4] & 0xffffu;
+    uint32_t wucksel = cr & 7u;
+    uint64_t period_ns;
+    if (wucksel < 4) {
+        uint64_t div = 16ULL >> wucksel;
+        period_ns = ((uint64_t)(wutr + 1u) * div * NANOSECONDS_PER_SECOND) / 32768ULL;
+    } else if (wucksel < 6) {
+        period_ns = (uint64_t)(wutr + 1u) * NANOSECONDS_PER_SECOND;
+    } else {
+        period_ns = (uint64_t)(wutr + 1u + 0x10000u) * NANOSECONDS_PER_SECOND;
+    }
+    if (period_ns < 1000000ULL) {
+        period_ns = 1000000ULL;
+    }
+    timer_mod(m->rtc_wut_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)period_ns);
+}
+
+static void z63_stm32_rtc_alarm_cb(void *opaque)
+{
+    Z63Stm32 *m = opaque;
+    uint32_t cr = m->rtc[Z63_RTC_CR / 4];
+    uint32_t tr, dr;
+
+    z63_stm32_rtc_from_s(z63_stm32_rtc_now_s(m), &tr, &dr);
+    if ((cr & (1u << 8)) &&
+        z63_stm32_rtc_alarm_match(m->rtc[Z63_RTC_ALRMAR / 4], tr, dr)) {
+        m->rtc[Z63_RTC_ISR / 4] |= 1u << 8;     /* ALRAF */
+    }
+    if ((cr & (1u << 9)) &&
+        z63_stm32_rtc_alarm_match(m->rtc[Z63_RTC_ALRMBR / 4], tr, dr)) {
+        m->rtc[Z63_RTC_ISR / 4] |= 1u << 9;     /* ALRBF */
+    }
+    z63_stm32_rtc_update_irq(m);
+    z63_stm32_rtc_schedule_alarm(m);
+}
+
+static void z63_stm32_rtc_wut_cb(void *opaque)
+{
+    Z63Stm32 *m = opaque;
+
+    if (!(m->rtc[Z63_RTC_CR / 4] & (1u << 10))) {
+        return;
+    }
+    m->rtc[Z63_RTC_ISR / 4] |= 1u << 10;        /* WUTF */
+    z63_stm32_rtc_update_irq(m);
+    z63_stm32_rtc_schedule_wut(m);
 }
 
 static uint64_t z63_stm32_rtc_read(void *opaque, hwaddr off, unsigned size)
@@ -1013,13 +1278,26 @@ static void z63_stm32_rtc_write(void *opaque, hwaddr off, uint64_t value,
         uint32_t old = m->rtc[off / 4];
         uint32_t keep = (old & ~0x3ff00u) | (value & 0x3ff00u & old);
 
+        /* Entering INIT (0->1): capture current running calendar into TR/DR
+         * so exiting INIT without rewriting all fields does not rewind time. */
+        if (!(old & (1u << 7)) && (value & (1u << 7))) {
+            z63_stm32_rtc_from_s(z63_stm32_rtc_now_s(m),
+                                 &m->rtc[Z63_RTC_TR / 4],
+                                 &m->rtc[Z63_RTC_DR / 4]);
+        }
         /* INIT is read/write; the event flags (8..17) only clear. */
         m->rtc[off / 4] = (keep & ~(1u << 7)) | (value & (1u << 7));
         if ((old & (1u << 7)) && !(value & (1u << 7))) {
             m->rtc_base_s = z63_stm32_rtc_to_s(m->rtc[Z63_RTC_TR / 4],
                                                m->rtc[Z63_RTC_DR / 4]);
             m->rtc_epoch_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            z63_stm32_rtc_schedule_alarm(m);
+        } else if (!(old & (1u << 7)) && (value & (1u << 7))) {
+            if (m->rtc_alarm_timer) {
+                timer_del(m->rtc_alarm_timer);
+            }
         }
+        z63_stm32_rtc_update_irq(m);
         return;
     }
     case Z63_RTC_TR:
@@ -1030,13 +1308,20 @@ static void z63_stm32_rtc_write(void *opaque, hwaddr off, uint64_t value,
         }
         break;
     case Z63_RTC_CR:
-        if ((value & 0xff00) && !m->rtc_named_timer) {
-            m->rtc_named_timer = true;
-            error_report("Z63_STM32: RTC alarm/wake-up enabled (CR=0x%" PRIx64
-                         ", pc=0x%08x) -- stored, no interrupt modelled yet",
-                         value, z63_stm32_pc());
-        }
-        break;
+        m->rtc[off / 4] = value;
+        z63_stm32_rtc_schedule_wut(m);
+        z63_stm32_rtc_schedule_alarm(m);
+        z63_stm32_rtc_update_irq(m);
+        return;
+    case Z63_RTC_WUTR:
+        m->rtc[off / 4] = value;
+        z63_stm32_rtc_schedule_wut(m);
+        return;
+    case Z63_RTC_ALRMAR:
+    case Z63_RTC_ALRMBR:
+        m->rtc[off / 4] = value;
+        z63_stm32_rtc_schedule_alarm(m);
+        return;
     }
     m->rtc[off / 4] = value;
 }
@@ -1126,6 +1411,15 @@ static void z63_stm32_rtc_reset(Z63Stm32 *m)
     }
     m->rtc_epoch_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     m->rtc_wpr = 0;
+    if (m->rtc_alarm_timer) {
+        timer_del(m->rtc_alarm_timer);
+    }
+    if (m->rtc_wut_timer) {
+        timer_del(m->rtc_wut_timer);
+    }
+    m->rtc_alarm_line = false;
+    m->rtc_wkup_line = false;
+    z63_stm32_rtc_update_irq(m);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1222,7 +1516,7 @@ static Z63Stm32I2cDev *z63_stm32_i2c_find(Z63Stm32 *m, unsigned bus,
             return d;
         }
     }
-    if (!(nack_named[addr / 8] & (1u << (addr % 8)))) {
+    if (addr < 128 && !(nack_named[addr / 8] & (1u << (addr % 8)))) {
         nack_named[addr / 8] |= 1u << (addr % 8);
         error_report("Z63_STM32: %s%u address 0x%02x (%s): no device -- NACK "
                      "(pc=0x%08x)", bus == 3 ? "FMPI2C" : "I2C",
@@ -1311,8 +1605,8 @@ static uint8_t z63_stm32_i2c_dev_read(Z63Stm32I2cDev *d)
     if (d->expander && d->ptr < 3) {
         uint8_t v = d->inputs >> (8 * d->ptr);
 
-        /* The first reads, and then every read that sees a change. */
-        if (d->ptr == 0 && (d->reads <= 4 || d->inputs != d->logged)) {
+        /* First read always logged; subsequent changes gated by Z63_TRACE_MCU. */
+        if (d->ptr == 0 && (d->reads == 1 || (z63_trace_mcu_enabled() && (d->reads <= 4 || d->inputs != d->logged)))) {
             error_report("Z63_STM32: button expander 0x%02x inputs read: "
                          "0x%06x (pc=0x%08x, read %" PRIu64 ")", d->addr,
                          d->inputs, z63_stm32_pc(), d->reads);
@@ -1402,7 +1696,7 @@ static uint64_t z63_stm32_i2c_read(void *opaque, hwaddr off, unsigned size)
     Z63Stm32I2c *c = opaque;
     uint32_t v = 0;
 
-    if (size != 4 && size != 2) {
+    if (size != 4 && size != 2 && !(size == 1 && off == 0x10)) {
         goto bad;
     }
     switch (off) {
@@ -1452,7 +1746,7 @@ static void z63_stm32_i2c_write(void *opaque, hwaddr off, uint64_t value,
 {
     Z63Stm32I2c *c = opaque;
 
-    if (size != 4 && size != 2) {
+    if (size != 4 && size != 2 && !(size == 1 && off == 0x10)) {
         goto bad;
     }
     switch (off) {
@@ -1485,11 +1779,11 @@ static void z63_stm32_i2c_write(void *opaque, hwaddr off, uint64_t value,
     case 0x08: c->oar1 = value; break;
     case 0x0c: c->oar2 = value; break;
     case 0x10:
-        c->dr = value;
+        c->dr = value & 0xffu;
         if (c->sb_seen && (c->sr1 & Z63_I2C_SR1_SB)) { /* the address byte */
             c->sb_seen = false;
             c->sr1 &= ~Z63_I2C_SR1_SB;
-            c->addr = value >> 1;
+            c->addr = (value & 0xffu) >> 1;
             c->reading = value & 1;
             c->dev = z63_stm32_i2c_find(c->mcu, c->bus, c->addr, c->reading,
                                         c->nack_named);
@@ -1630,7 +1924,7 @@ static uint64_t z63_stm32_fmpi2c_read(void *opaque, hwaddr off, unsigned size)
 {
     Z63Stm32 *m = opaque;
 
-    if (size == 4) {
+    if (size == 4 || (size == 1 && off == 0x24)) {
         switch (off) {
         case 0x00: return m->fmpi2c.cr1;
         case 0x04: return m->fmpi2c.cr2;
@@ -1658,7 +1952,7 @@ static void z63_stm32_fmpi2c_write(void *opaque, hwaddr off, uint64_t value,
 {
     Z63Stm32 *m = opaque;
 
-    if (size == 4) {
+    if (size == 4 || (size == 1 && off == 0x28)) {
         switch (off) {
         case 0x00:
             m->fmpi2c.cr1 = value;
@@ -1926,15 +2220,33 @@ static void z63_stm32_spi_tx_dma(Z63Stm32Spi *sp)
 {
     uint32_t par = z63_stm32_spi_base[sp->inst] + Z63_SPI_DR;
 
-    if (!sp->sink || sp->tx_owed ||
-        !(sp->r[Z63_SPI_CR1 / 4] & 0x40) ||           /* SPE */
+    if (!sp->sink) {
+        return;
+    }
+    if (sp->tx_owed) {
+        if (sp->tx_gen &&
+            z63_stm32_dma_tx_gen_active(sp->mcu, par, sp->tx_gen) &&
+            (sp->r[Z63_SPI_CR1 / 4] & 0x40) &&
+            (sp->r[Z63_SPI_CR2 / 4] & 0x02)) {
+            return;
+        }
+        /* Bound stream was disabled/rearmed or SPI stopped: drop stale timer. */
+        sp->tx_owed = 0;
+        sp->tx_gen = 0;
+        if (sp->tx_timer) {
+            timer_del(sp->tx_timer);
+        }
+    }
+    if (!(sp->r[Z63_SPI_CR1 / 4] & 0x40) ||           /* SPE */
         !(sp->r[Z63_SPI_CR2 / 4] & 0x02)) {           /* TXDMAEN */
         return;
     }
-    sp->tx_owed = z63_stm32_dma_left(sp->mcu, par, true);
+    sp->tx_owed = z63_stm32_dma_left_gen(sp->mcu, par, &sp->tx_gen);
     if (sp->tx_owed) {
         timer_mod(sp->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   sp->tx_owed * z63_stm32_spi_word_ns(sp));
+    } else {
+        sp->tx_gen = 0;
     }
 }
 
@@ -1944,16 +2256,18 @@ static void z63_stm32_spi_tx_done(void *opaque)
     uint32_t par = z63_stm32_spi_base[sp->inst] + Z63_SPI_DR;
     uint32_t v;
 
-    /* Still enabled? A firmware that stops the stream or the SPI early
-     * gets only the words it let go. */
-    while (sp->tx_owed && (sp->r[Z63_SPI_CR1 / 4] & 0x40) &&
+    /* Still enabled on the same DMA stream & generation? A firmware that
+     * stops or rearms the stream or the SPI early does not cross-consume. */
+    while (sp->tx_owed && sp->tx_gen &&
+           (sp->r[Z63_SPI_CR1 / 4] & 0x40) &&
            (sp->r[Z63_SPI_CR2 / 4] & 0x02) &&
-           z63_stm32_dma_tx(sp->mcu, par, &v)) {
+           z63_stm32_dma_tx_bound(sp->mcu, par, sp->tx_gen, &v)) {
         sp->tx_owed--;
         sp->words_out++;
         sp->sink(sp->sink_opaque, sp->inst, v);
     }
     sp->tx_owed = 0;
+    sp->tx_gen = 0;
     z63_stm32_spi_tx_dma(sp);                       /* a circular stream */
 }
 
@@ -2111,7 +2425,7 @@ static bool z63_stm32_dma_item(Z63Stm32Dma *d, unsigned n, bool to_periph,
     unsigned psize = 1u << ((cr >> 11) & 3), msize = 1u << ((cr >> 13) & 3);
     uint8_t buf[4] = { 0 };
 
-    if (psize != msize) {
+    if (psize > sizeof(buf) || msize > sizeof(buf) || psize != msize) {
         z63_stm32_stop("DMA packing", z63_stm32_dma_base[d->ctrl] + 0x10 +
                        0x18 * n, 4, true, cr);
         return false;
@@ -2173,6 +2487,86 @@ static bool z63_stm32_dma_tx(Z63Stm32 *m, uint32_t par, uint32_t *value)
     return z63_stm32_dma_serve(m, par, true, value);
 }
 
+static uint64_t z63_stm32_dma_tx_gen(Z63Stm32 *m, uint32_t par)
+{
+    for (unsigned c = 0; c < 2; c++) {
+        for (unsigned n = 0; n < 8; n++) {
+            uint32_t cr = m->dma[c].s[n].cr;
+
+            if ((cr & 1) && m->dma[c].s[n].par == par &&
+                m->dma[c].s[n].ndtr && ((cr >> 6) & 3) == 1) {
+                return ((uint64_t)(c * 8u + n + 1u) << 48) |
+                       (m->dma[c].s[n].gen & 0x0000ffffffffffffULL);
+            }
+        }
+    }
+    return 0;
+}
+
+static bool z63_stm32_dma_tx_gen_active(Z63Stm32 *m, uint32_t par,
+                                        uint64_t tx_gen)
+{
+    unsigned tag = (unsigned)(tx_gen >> 48);
+    if (tag < 1 || tag > 16) {
+        return false;
+    }
+    unsigned c = (tag - 1) / 8;
+    unsigned n = (tag - 1) % 8;
+    uint32_t cr = m->dma[c].s[n].cr;
+    return (cr & 1) && m->dma[c].s[n].par == par && m->dma[c].s[n].ndtr &&
+           ((cr >> 6) & 3) == 1 &&
+           (m->dma[c].s[n].gen & 0x0000ffffffffffffULL) ==
+               (tx_gen & 0x0000ffffffffffffULL);
+}
+
+static bool z63_stm32_dma_tx_bound(Z63Stm32 *m, uint32_t par, uint64_t tx_gen,
+                                   uint32_t *value)
+{
+    if (!z63_stm32_dma_tx_gen_active(m, par, tx_gen)) {
+        return false;
+    }
+    unsigned tag = (unsigned)(tx_gen >> 48);
+    unsigned c = (tag - 1) / 8;
+    unsigned n = (tag - 1) % 8;
+    return z63_stm32_dma_item(&m->dma[c], n, true, value);
+}
+
+/* Atomic 16-bit word fetch for SPI-to-SIO bridge: on an 8-bit TX stream,
+ * require >= 2 bytes available on the same stream before consuming either
+ * byte so a lone trailing byte is never dropped without clocking a word. */
+static bool z63_stm32_dma_tx_u16(Z63Stm32 *m, uint32_t par, uint32_t *value)
+{
+    for (unsigned c = 0; c < 2; c++) {
+        for (unsigned n = 0; n < 8; n++) {
+            uint32_t cr = m->dma[c].s[n].cr;
+            unsigned dir = (cr >> 6) & 3;
+
+            if ((cr & 1) && m->dma[c].s[n].par == par &&
+                m->dma[c].s[n].ndtr && dir == 1) {
+                unsigned psize = 1u << ((cr >> 11) & 3);
+
+                if (psize == 1) {
+                    uint32_t avail = m->dma[c].s[n].ndtr;
+                    bool circ = (cr & (1u << 8)) != 0;
+                    uint32_t lo = 0, hi = 0;
+
+                    if (avail < 2 && (!circ || m->dma[c].s[n].ndtr_init < 2)) {
+                        return false;
+                    }
+                    if (!z63_stm32_dma_item(&m->dma[c], n, true, &lo) ||
+                        !z63_stm32_dma_item(&m->dma[c], n, true, &hi)) {
+                        return false;
+                    }
+                    *value = (lo & 0xff) | ((hi & 0xff) << 8);
+                    return true;
+                }
+                return z63_stm32_dma_item(&m->dma[c], n, true, value);
+            }
+        }
+    }
+    return false;
+}
+
 /* How wide the items of the stream armed on this register are, in bytes
  * (0 = nothing armed that way). The link needs it because the two chips
  * count differently: the EXPEED clocks 16-bit words, an 8-bit SPI on this
@@ -2212,6 +2606,31 @@ static uint32_t z63_stm32_dma_left(Z63Stm32 *m, uint32_t par, bool to_periph)
                 return m->dma[c].s[n].ndtr & 0xffff;
             }
         }
+    }
+    return 0;
+}
+
+/* Items still to move on the M->P stream armed on this register (0 = none),
+ * also returning its bound (ctrl, stream, gen) token. */
+static uint32_t z63_stm32_dma_left_gen(Z63Stm32 *m, uint32_t par,
+                                       uint64_t *gen_out)
+{
+    for (unsigned c = 0; c < 2; c++) {
+        for (unsigned n = 0; n < 8; n++) {
+            uint32_t cr = m->dma[c].s[n].cr;
+
+            if ((cr & 1) && m->dma[c].s[n].par == par &&
+                m->dma[c].s[n].ndtr && ((cr >> 6) & 3) == 1) {
+                if (gen_out) {
+                    *gen_out = ((uint64_t)(c * 8u + n + 1u) << 48) |
+                               (m->dma[c].s[n].gen & 0x0000ffffffffffffULL);
+                }
+                return m->dma[c].s[n].ndtr & 0xffff;
+            }
+        }
+    }
+    if (gen_out) {
+        *gen_out = 0;
     }
     return 0;
 }
@@ -2298,6 +2717,7 @@ static void z63_stm32_dma_write(void *opaque, hwaddr off, uint64_t value,
             d->s[n].cur_m = (value & (1u << 19)) ? d->s[n].m1ar : d->s[n].m0ar;
             d->s[n].cur_p = d->s[n].par;
             d->s[n].ndtr_init = d->s[n].ndtr;
+            d->s[n].gen++;
             if (dir == 2) {
                 z63_stm32_dma_m2m(d, n);
             } else if (!d->s[n].named) {
@@ -2315,6 +2735,12 @@ static void z63_stm32_dma_write(void *opaque, hwaddr off, uint64_t value,
                 z63_stm32_dma_irq(d, n);
                 z63_stm32_dma_kick(d->mcu);     /* a request may be pending */
                 return;
+            }
+        } else if (was_on && !(value & 1)) {
+            for (unsigned i = 0; i < Z63_STM32_SPI_N; i++) {
+                if (d->mcu->spi[i].tx_owed) {
+                    z63_stm32_spi_tx_dma(&d->mcu->spi[i]);
+                }
             }
         }
         z63_stm32_dma_irq(d, n);
@@ -2475,12 +2901,16 @@ static const MemoryRegionOps z63_stm32_adc_ops = {
 /* Assembly.                                                           */
 /* ------------------------------------------------------------------ */
 
-static void z63_stm32_reset(void *opaque)
+static void z63_stm32_reset_common(Z63Stm32 *m, bool cold)
 {
-    Z63Stm32 *m = opaque;
-
-    z63_stm32_rcc_reset(m);
-    z63_stm32_rtc_reset(m);
+    z63_stm32_rcc_reset(m, cold);
+    if (cold) {
+        z63_stm32_rtc_reset(m);
+    } else {
+        /* MCU SYSRESETREQ preserves the RTC backup domain (calendar, epoch,
+         * CR/ALRM/WUT, and backup registers), resetting only write-protect. */
+        m->rtc_wpr = 0;
+    }
     m->pwr_cr = 0x0000c000;             /* VOS scale 1 */
     m->pwr_csr = 0;
     m->flash_acr = 0;
@@ -2492,6 +2922,8 @@ static void z63_stm32_reset(void *opaque)
     for (unsigned i = 0; i < Z63_STM32_GPIO_PORTS; i++) {
         z63_stm32_gpio_reset(&m->gpio[i]);
     }
+    m->shutter.saw_cycle_pos1 = false;
+    m->shutter.curtain_done_until_ns = 0;
     for (unsigned i = 0; i < 3; i++) {
         z63_stm32_i2c_reset(&m->i2c[i]);
     }
@@ -2500,9 +2932,24 @@ static void z63_stm32_reset(void *opaque)
     m->adc.ccr = 0;
     z63_stm32_dma_reset(&m->dma[0]);
     z63_stm32_dma_reset(&m->dma[1]);
+    for (unsigned i = 0; i < Z63_STM32_SPI_N; i++) {
+        m->spi[i].tx_owed = 0;
+        m->spi[i].tx_gen = 0;
+        if (m->spi[i].tx_timer) {
+            timer_del(m->spi[i].tx_timer);
+        }
+    }
     m->fmpi2c.cr1 = m->fmpi2c.cr2 = m->fmpi2c.oar1 = m->fmpi2c.oar2 = 0;
     m->fmpi2c.timingr = m->fmpi2c.timeoutr = 0;
     m->fmpi2c.isr = Z63_FMP_ISR_TXE;
+    if (m->on_reset) {
+        m->on_reset(m->on_reset_opaque, cold);
+    }
+}
+
+static void z63_stm32_reset(void *opaque)
+{
+    z63_stm32_reset_common(opaque, true);
 }
 
 static void z63_stm32_map(Z63Stm32 *m, MemoryRegion *mr, Object *owner,
@@ -2524,6 +2971,258 @@ static uint32_t z63_stm32_reg_read(AddressSpace *as, hwaddr addr)
     address_space_read(as, addr, MEMTXATTRS_UNSPECIFIED, &v, 4);
     return v;
 }
+
+
+/* ---- SCB->AIRCR: SYSRESETREQ resets this MCU, not the machine ----------
+ * QEMU's NVIC turns AIRCR.SYSRESETREQ into qemu_system_reset_request(), i.e. a
+ * machine-wide reset: the four A53s are reset too. On the part the request
+ * resets the MCU alone. The M4 firmware's abnormal-restart path ends with
+ * exactly that write (0x08051a54, SCB->AIRCR = 0x05fa0004), and resetting the
+ * A53s underneath itself is what turns it into F-12/F-13: the A53 then runs
+ * from a half-initialised state and dereferences a device window whose base is
+ * still 0 (0x000010000/0x00001000c/0x000010010/0x000010014), which stops the
+ * run. Evidence: work/20261119-插卡启动稳定修复/out/root_cause_cardboot.md.
+ *
+ * The window is four bytes wide, forwards everything else untouched, and the
+ * reset itself runs from a bottom half so no CPU state is changed from inside
+ * an MMIO handler. */
+#define Z63_SCB_AIRCR_ADDR     0xe000ed0cULL
+#define Z63_AIRCR_SYSRESETREQ  0x4u
+
+static MemTxResult z63_stm32_aircr_read(void *opaque, hwaddr off,
+                                        uint64_t *data, unsigned size,
+                                        MemTxAttrs attrs)
+{
+    Z63Stm32 *m = opaque;
+
+    return memory_region_dispatch_read(m->scb_mr, m->scb_off + off, data,
+                                       size_memop(size) | MO_LE, attrs);
+}
+
+/* ---- 0063: read-only fault probe (Z63_KEYPROBE=1) ----------------------
+ * Every access below is a read: no core register, no memory word, no NVIC
+ * bit and no timer is written. The probe exists to answer "what fault made
+ * the M4 ask for a reset, and what was the core doing" without guessing.
+ * The record lives in the MCU's own SRAM, which is a separate AddressSpace
+ * from the A53's, so address_space_read() on the CPU's AS is the only way
+ * to see it. */
+#define Z63_KEYPROBE_FAULT_ADDR  0x2003aa6cULL
+#define Z63_KEYPROBE_FAULT_WORDS 18             /* 0x00..0x47 */
+
+static bool z63_keyprobe_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("Z63_KEYPROBE");
+
+        on = (e && *e && strcmp(e, "0") != 0);
+    }
+    return on;
+}
+
+static void z63_keyprobe_core(const char *when, Z63Stm32 *m)
+{
+    CPUARMState *env = &m->armv7m.cpu->env;
+
+    error_report("Z63_KEYPROBE %-11s pc=%08x lr=%08x sp=%08x xpsr=%08x "
+                 "vtor=%08x exc=%d thumb=%d",
+                 when, env->regs[15], env->regs[14], env->regs[13],
+                 xpsr_read(env), env->v7m.vecbase[M_REG_NS],
+                 env->v7m.exception, env->thumb);
+}
+
+static void z63_keyprobe_fault(const char *when, Z63Stm32 *m)
+{
+    AddressSpace *as = cpu_get_address_space(CPU(m->armv7m.cpu), 0);
+    uint32_t w[Z63_KEYPROBE_FAULT_WORDS];
+    unsigned i;
+
+    memset(w, 0, sizeof(w));
+    address_space_read(as, Z63_KEYPROBE_FAULT_ADDR, MEMTXATTRS_UNSPECIFIED,
+                       w, sizeof(w));
+    error_report("Z63_KEYPROBE %-11s record @%08x (read-only)", when,
+                 (unsigned)Z63_KEYPROBE_FAULT_ADDR);
+    for (i = 0; i < Z63_KEYPROBE_FAULT_WORDS; i += 4) {
+        error_report("Z63_KEYPROBE   +%02x: %08x %08x %08x %08x",
+                     i * 4, w[i], w[i + 1], w[i + 2], w[i + 3]);
+    }
+    /* +0x10..+0x2c is the stacked exception frame in the firmware's own
+     * order: r0,r1,r2,r3,r12,lr,pc,xpsr. +0x40/+0x44 are MMFAR/MMARVALID
+     * per the 2026-11-19 reading; the probe prints them, it does not
+     * assume the layout is right. */
+    error_report("Z63_KEYPROBE   frame r0=%08x r1=%08x r2=%08x r3=%08x "
+                 "r12=%08x lr=%08x pc=%08x xpsr=%08x",
+                 w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
+    error_report("Z63_KEYPROBE   +30=%08x +34=%08x +38=%08x +3c=%08x "
+                 "mmfar(+40)=%08x mmarvalid(+44)=%08x",
+                 w[12], w[13], w[14], w[15], w[16], w[17]);
+}
+
+/* ---- 0064: read-only IoExp probe (Z63_IOEXPPROBE=1) --------------------
+ * Question this answers (work/20261120-MCU按键复原诊断, u2 §5): after an M4
+ * SYSRESETREQ reboot, why does the IoExp module stop polling the button
+ * expanders?  The three candidate explanations all produce the same "no
+ * expander log lines" observation, so they have to be separated by reading the
+ * module's own control block:
+ *
+ *   H-A  the module's start routine never ran again -> ctrl+0x10 stays 0
+ *   H-B  start ran but the event source was never re-armed -> ctrl+0x10 == 1
+ *        while the poll routine is never entered
+ *   H-C  the poll routine ran but the read never reached the I2C part ->
+ *        the expander log stays 0 while the poll counter moves
+ *
+ * The block lives in the MCU's own SRAM (a different AddressSpace from the
+ * A53's), so address_space_read() on the CPU's AS is the only way to see it.
+ * Every access below is a read.  Nothing is written, no state is cached from
+ * the guest, and the firmware cannot observe the difference.
+ *
+ * Offsets are the ones disassembled in work/20261120-按键失活与顶层派发/
+ * out/u2_and_dispatcher.md §2.5; the probe prints the raw words as well, so a
+ * wrong assumption about the layout shows up as odd data instead of a wrong
+ * conclusion. */
+#define Z63_IOEXPPROBE_CTRL  0x20019c70ULL
+#define Z63_IOEXPPROBE_EV    0x20019c90ULL
+#define Z63_IOEXPPROBE_SKIP  0x20019c70ULL + 0x1c4
+#define Z63_IOEXPPROBE_PERIOD_NS 2000000000LL   /* 2 s of virtual time */
+#define Z63_IOEXPPROBE_TAG   "Z63_IOEXPPROBE"
+
+static QEMUTimer *z63_ioexpprobe_timer;
+static unsigned z63_ioexpprobe_n;
+
+static bool z63_ioexpprobe_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("Z63_IOEXPPROBE");
+
+        on = (e && *e && strcmp(e, "0") != 0);
+    }
+    return on;
+}
+
+static void z63_ioexpprobe_dump(const char *when, Z63Stm32 *m)
+{
+    AddressSpace *as;
+    uint32_t c[8] = { 0 };          /* +0x00 .. +0x1c */
+    uint32_t skip[2] = { 0 };       /* +0x1c4, +0x1c8 */
+    uint32_t ev[16] = { 0 };        /* 0x20019c90 .. +0x3f */
+    unsigned i;
+
+    if (!z63_ioexpprobe_on()) {
+        return;
+    }
+    as = cpu_get_address_space(CPU(m->armv7m.cpu), 0);
+    address_space_read(as, Z63_IOEXPPROBE_CTRL, MEMTXATTRS_UNSPECIFIED,
+                       c, sizeof(c));
+    address_space_read(as, Z63_IOEXPPROBE_SKIP, MEMTXATTRS_UNSPECIFIED,
+                       skip, sizeof(skip));
+    address_space_read(as, Z63_IOEXPPROBE_EV, MEMTXATTRS_UNSPECIFIED,
+                       ev, sizeof(ev));
+
+    z63_ioexpprobe_n++;
+    error_report("%s %-11s #%u t=%.3f pc=%08x ctrl @%08x (read-only)",
+                 Z63_IOEXPPROBE_TAG, when, z63_ioexpprobe_n,
+                 (double)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
+                 (unsigned)m->armv7m.cpu->env.regs[15],
+                 (unsigned)Z63_IOEXPPROBE_CTRL);
+    /* +0x00 is a byte (current expander index); the rest are words.  +0x0c is
+     * the busy/skip flag, +0x10 the module enable gate (the H-A bit), +0x08
+     * the completion callback and +0x18 the key-report callback. */
+    error_report("%s   +00 idx=%02x  +04=%08x  +08 cb=%08x  +0c busy=%u  "
+                 "+10 EN=%u  +14=%08x  +18 rpt=%08x  +1c=%08x",
+                 Z63_IOEXPPROBE_TAG, (unsigned)(c[0] & 0xff), c[1], c[2],
+                 (unsigned)(c[3] & 0xff), (unsigned)(c[4] & 0xff),
+                 c[5], c[6], c[7]);
+    error_report("%s   skip +1c4=%08x +1c8=%08x   ev+00=%08x +04=%08x "
+                 "+08=%08x +0c=%08x +10=%08x +14=%08x +18=%08x +1c=%08x",
+                 Z63_IOEXPPROBE_TAG, skip[0], skip[1], ev[0], ev[1], ev[2], ev[3],
+                 ev[4], ev[5], ev[6], ev[7]);
+    for (i = 8; i < 16; i += 4) {
+        error_report("%s   ev+%02x=%08x +%02x=%08x +%02x=%08x +%02x=%08x",
+                     Z63_IOEXPPROBE_TAG, i * 4, ev[i], (i + 1) * 4, ev[i + 1],
+                     (i + 2) * 4, ev[i + 2], (i + 3) * 4, ev[i + 3]);
+    }
+}
+
+static void z63_ioexpprobe_tick(void *opaque)
+{
+    Z63Stm32 *m = opaque;
+
+    z63_ioexpprobe_dump("tick", m);
+    if (z63_ioexpprobe_timer) {
+        timer_mod(z63_ioexpprobe_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  Z63_IOEXPPROBE_PERIOD_NS);
+    }
+}
+
+
+static void z63_stm32_mcu_reset_bh(void *opaque)
+{
+    Z63Stm32 *m = opaque;
+
+    if (z63_keyprobe_on()) {
+        z63_keyprobe_core("pre-reset", m);
+        z63_keyprobe_fault("pre-reset", m);
+    }
+    z63_ioexpprobe_dump("pre-reset", m);
+    z63_stm32_reset_common(m, false);
+    /* 0063: a real M4 SYSRESETREQ resets the core and its system control
+     * block, not just the peripherals.
+     *
+     * device_cold_reset(DEVICE(&m->armv7m)) -- what stood here -- walks qdev
+     * *bus* children only (hw/core/qdev.c:259 -> hw/core/bus.c:96). The CPU,
+     * the NVIC and the SysTick are QOM children of the container with no bus
+     * under it, and armv7m has no reset handler of its own, so that call was
+     * a no-op for all three: the core kept executing the b . at 0x08051a6a
+     * after every reset request. Reset exactly the three pieces the reset
+     * request clears, core last so nothing clobbers its reset SP/PC.
+     *
+     * Deliberate deviation: the SPI/TIM/USART models are left running. 0062
+     * made this reset MCU-local precisely so the A53 side keeps its state;
+     * zeroing the SPI model would desynchronise it from the A53 end of the
+     * link. Revisit only if the reboot misbehaves. */
+    device_cold_reset(DEVICE(&m->armv7m.nvic));
+    device_cold_reset(DEVICE(&m->armv7m.systick[M_REG_NS]));
+    cpu_reset(CPU(m->armv7m.cpu));
+    if (z63_keyprobe_on()) {
+        z63_keyprobe_core("post-reset", m);
+    }
+    z63_ioexpprobe_dump("post-reset", m);
+}
+
+static MemTxResult z63_stm32_aircr_write(void *opaque, hwaddr off,
+                                         uint64_t value, unsigned size,
+                                         MemTxAttrs attrs)
+{
+    Z63Stm32 *m = opaque;
+
+    if ((value & Z63_AIRCR_SYSRESETREQ) && size == 4 && m->mcu_reset_bh) {
+        error_report("Z63_STM32: SYSRESETREQ at pc=0x%08x -> MCU-local reset "
+                     "(not a machine reset)", z63_stm32_pc());
+        if (z63_keyprobe_on()) {
+            z63_keyprobe_core("aircr-write", m);
+        }
+        z63_ioexpprobe_dump("aircr-write", m);
+        value &= ~(uint64_t)Z63_AIRCR_SYSRESETREQ;
+        memory_region_dispatch_write(m->scb_mr, m->scb_off + off, value,
+                                     size_memop(size) | MO_LE, attrs);
+        qemu_bh_schedule(m->mcu_reset_bh);
+        return MEMTX_OK;
+    }
+    return memory_region_dispatch_write(m->scb_mr, m->scb_off + off, value,
+                                        size_memop(size) | MO_LE, attrs);
+}
+
+static const MemoryRegionOps z63_stm32_aircr_ops = {
+    .read_with_attrs = z63_stm32_aircr_read,
+    .write_with_attrs = z63_stm32_aircr_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
 
 static void z63_stm32_debug(void *opaque)
 {
@@ -2769,6 +3468,7 @@ static void z63_stm32_debug(void *opaque)
  * bounce or the brake. A body would replace both numbers.
  */
 #define Z63_SHUTTER_TICK_NS     (500 * SCALE_US)
+#define Z63_SHUTTER_IDLE_NS     (100 * SCALE_MS)
 #define Z63_SHUTTER_STEP_NS     (10 * SCALE_MS)
 #define Z63_SHUTTER_START       2
 #define Z63_SHUTTER_NAMED       24
@@ -2816,12 +3516,49 @@ static void z63_stm32_shutter_tick(void *opaque)
                          pwm->tim_ccr1, pwm->tim_ccr3);
         }
     }
-    if (dir) {
+    if (dir && (m->tim[1].tim_dier & 0x06)) {
         m->shutter.driven_ns += Z63_SHUTTER_TICK_NS;
         if (m->shutter.driven_ns >= Z63_SHUTTER_STEP_NS) {
             m->shutter.driven_ns = 0;
             m->shutter.pos = (m->shutter.pos + dir) & 3;
+            if (m->shutter.pos != 0) {
+                m->shutter.curtain_done_until_ns = 0;
+            }
             m->shutter.steps++;
+            m->shutter.last_ccr1 = pwm->tim_ccr1;
+            m->shutter.last_ccr3 = pwm->tim_ccr3;
+            {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                if (dir > 0 && m->shutter.pos == 3) {
+                    m->shutter.curtain_state = 1; /* FRONT_TRAVEL */
+                    m->shutter.front_curtain_ns = now;
+                } else if (dir > 0 && m->shutter.pos == 1) {
+                    m->shutter.saw_cycle_pos1 = true;
+                } else if (dir > 0 && m->shutter.pos == 0) {
+                    m->shutter.curtain_state = 2; /* EXPOSING */
+                    m->shutter.actuations++;
+                    if (m->shutter.saw_cycle_pos1) {
+                        const char *v03_dis = getenv("Z63_DISABLE_V03_MECH_FIX");
+                        int64_t hold_ms = (v03_dis && v03_dis[0] && v03_dis[0] != '0')
+                            ? 2500LL : 500LL;
+                        m->shutter.saw_cycle_pos1 = false;
+                        m->shutter.curtain_done_until_ns = now + hold_ms * SCALE_MS;
+                    }
+                    if (m->shutter.on_actuate) {
+                        m->shutter.on_actuate(m->shutter.on_actuate_opaque);
+                    }
+                } else if (dir < 0 && m->shutter.pos == 3) {
+                    m->shutter.curtain_state = 3; /* REAR_TRAVEL */
+                    m->shutter.rear_curtain_ns = now;
+                    if (m->shutter.front_curtain_ns > 0 &&
+                        now >= m->shutter.front_curtain_ns) {
+                        m->shutter.last_exposure_ns =
+                            now - m->shutter.front_curtain_ns;
+                    }
+                } else if (m->shutter.pos == 2) {
+                    m->shutter.curtain_state = 0; /* COCKED */
+                }
+            }
             z63_stm32_shutter_pins(m, true);
             if (m->shutter.named < Z63_SHUTTER_NAMED) {
                 m->shutter.named++;
@@ -2832,9 +3569,12 @@ static void z63_stm32_shutter_tick(void *opaque)
                              m->shutter.steps);
             }
         }
+    } else {
+        m->shutter.driven_ns = 0;
     }
     timer_mod(m->shutter.timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + Z63_SHUTTER_TICK_NS);
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (run ? Z63_SHUTTER_TICK_NS : Z63_SHUTTER_IDLE_NS));
 }
 
 static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
@@ -2874,8 +3614,10 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
 
     z63_stm32_map(m, &m->rcc_mr, owner, &z63_stm32_rcc_ops, m, "z63-mcu-rcc",
                 Z63_STM32_RCC_BASE, 0x400);
+    memory_region_enable_lockless_io(&m->rcc_mr);
     z63_stm32_map(m, &m->pwr_mr, owner, &z63_stm32_pwr_ops, m, "z63-mcu-pwr",
                 Z63_STM32_PWR_BASE, 0x400);
+    memory_region_enable_lockless_io(&m->pwr_mr);
     z63_stm32_map(m, &m->rtc_mr, owner, &z63_stm32_rtc_ops, m, "z63-mcu-rtc",
                 Z63_STM32_RTC_BASE, 0x400);
     z63_stm32_map(m, &m->flashif_mr, owner, &z63_stm32_flashif_ops, m,
@@ -2889,8 +3631,16 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
                     name, Z63_STM32_GPIO_BASE + 0x400 * i, 0x400);
     }
 
+    uint64_t sysclk_hz = Z63_STM32_SYSCLK_HZ;
+    const char *sysclk_env = getenv("Z63_MCU_SYSCLK_HZ");
+    if (sysclk_env && *sysclk_env) {
+        unsigned long long v = strtoull(sysclk_env, NULL, 0);
+        if (v >= 1000000ULL && v <= 400000000ULL) {
+            sysclk_hz = (uint64_t)v;
+        }
+    }
     m->sysclk = clock_new(owner, "z63-mcu-sysclk");
-    clock_set_hz(m->sysclk, Z63_STM32_SYSCLK_HZ);
+    clock_set_hz(m->sysclk, sysclk_hz);
     m->refclk = clock_new(owner, "z63-mcu-refclk");
     clock_set_mul_div(m->refclk, 8, 1);             /* HCLK / 8 */
     clock_set_source(m->refclk, m->sysclk);
@@ -2923,7 +3673,8 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
          * service's first snapshot is a TIM10 match beyond ARR. */
         qdev_prop_set_bit(DEVICE(&m->tim[i]), "ccr-wraps", true);
         qdev_prop_set_uint64(DEVICE(&m->tim[i]), "clock-frequency",
-                             Z63_STM32_TIM_HZ);
+                             sysclk_env && *sysclk_env ? sysclk_hz
+                                                       : Z63_STM32_TIM_HZ);
         sbd = SYS_BUS_DEVICE(&m->tim[i]);
         if (!sysbus_realize(sbd, errp)) {
             return;
@@ -2984,7 +3735,8 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
          * service's first snapshot is a TIM10 match beyond ARR. */
         qdev_prop_set_bit(DEVICE(&m->tim_more[i]), "ccr-wraps", true);
         qdev_prop_set_uint64(DEVICE(&m->tim_more[i]), "clock-frequency",
-                             z63_stm32_tim_more[i].hz);
+                             sysclk_env && *sysclk_env
+                             ? sysclk_hz : z63_stm32_tim_more[i].hz);
         sbd = SYS_BUS_DEVICE(&m->tim_more[i]);
         if (!sysbus_realize(sbd, errp)) {
             return;
@@ -3077,6 +3829,12 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
                   Z63_STM32_ADC_BASE, 0x400);
 
     m->flash_irq = qdev_get_gpio_in(armv7m, 4);
+    m->rtc_wkup_irq = qdev_get_gpio_in(armv7m, 3);
+    m->rtc_alarm_irq = qdev_get_gpio_in(armv7m, 41);
+    m->rtc_alarm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                      z63_stm32_rtc_alarm_cb, m);
+    m->rtc_wut_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                    z63_stm32_rtc_wut_cb, m);
     m->fmpi2c.ev_irq = qdev_get_gpio_in(armv7m, 95);
     m->fmpi2c.er_irq = qdev_get_gpio_in(armv7m, 96);
     z63_stm32_map(m, &m->fmpi2c.mr, owner, &z63_stm32_fmpi2c_ops, m,
@@ -3098,10 +3856,63 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
         m->dbg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_stm32_debug, m);
         z63_stm32_debug(m);
     }
+    if (z63_ioexpprobe_on()) {
+        z63_ioexpprobe_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            z63_ioexpprobe_tick, m);
+        z63_ioexpprobe_dump("boot", m);
+        timer_mod(z63_ioexpprobe_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  Z63_IOEXPPROBE_PERIOD_NS);
+    }
+    /* The SCB lives in the CPU cluster's container, not in the MCU's own
+     * region, so find the real region behind 0xE000ED0C and put a four-byte
+     * window in front of it (see z63_stm32_aircr_write). */
+    {
+        MemoryRegion *parent = m->mem.container;
+        MemoryRegionSection sec;
+
+        if (!parent) {
+            error_report("Z63_STM32: MCU memory has no container; the AIRCR "
+                         "window is not installed");
+        } else {
+            sec = memory_region_find(parent, Z63_SCB_AIRCR_ADDR, 4);
+            if (!sec.mr || sec.size < 4) {
+                error_report("Z63_STM32: no SCB region at 0x%08" HWADDR_PRIx
+                             "; the AIRCR window is not installed",
+                             Z63_SCB_AIRCR_ADDR);
+            } else {
+                m->scb_mr = sec.mr;
+                m->scb_off = sec.offset_within_region;
+                m->mcu_reset_bh = qemu_bh_new(z63_stm32_mcu_reset_bh, m);
+                memory_region_init_io(&m->aircr_mr, owner,
+                                      &z63_stm32_aircr_ops, m,
+                                      "z63-mcu-aircr", 4);
+                memory_region_add_subregion_overlap(parent, Z63_SCB_AIRCR_ADDR,
+                                                    &m->aircr_mr, 10);
+                error_report("Z63_STM32: SYSRESETREQ is MCU-local: 4-byte "
+                             "window at 0x%08" HWADDR_PRIx " over %s",
+                             Z63_SCB_AIRCR_ADDR,
+                             memory_region_name(sec.mr));
+            }
+        }
+    }
     armv7m_load_kernel(m->armv7m.cpu, image, Z63_STM32_FLASH_BASE,
                        Z63_STM32_FLASH_SIZE);
-    error_report("Z63_STM32: STM32F469-class MCU running '%s' (fixed 180 MHz, "
-                 "ready bits follow enables; see nikon-z63-stm32.h)", image);
+    error_report("Z63_STM32: STM32F469-class MCU running '%s' (fixed %llu MHz, "
+                 "ready bits follow enables; see nikon-z63-stm32.h)", image,
+                 (unsigned long long)(sysclk_hz / 1000000ULL));
+}
+
+static void z63_stm32_finalize(Z63Stm32 *m)
+{
+    if (m->rtc_alarm_timer) {
+        timer_free(m->rtc_alarm_timer);
+        m->rtc_alarm_timer = NULL;
+    }
+    if (m->rtc_wut_timer) {
+        timer_free(m->rtc_wut_timer);
+        m->rtc_wut_timer = NULL;
+    }
 }
 
 #endif /* HW_ARM_NIKON_Z63_STM32_H */

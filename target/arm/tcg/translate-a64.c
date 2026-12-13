@@ -2043,14 +2043,18 @@ static bool trans_WFI(DisasContext *s, arg_WFI *a)
 
 static bool trans_WFE(DisasContext *s, arg_WFI *a)
 {
-    /*
-     * When running in MTTCG we don't generate jumps to the yield and
-     * WFE helpers as it won't affect the scheduling of other vCPUs.
-     * If we wanted to more completely model WFE/SEV so we don't busy
-     * spin unnecessarily we would need to do something more involved.
-     */
     if (!(tb_cflags(s->base.tb) & CF_PARALLEL)) {
         s->base.is_jmp = DISAS_WFE;
+    } else {
+        reset_btype(s);
+        TCGv_i32 blk = tcg_temp_new_i32();
+        TCGLabel *skip = gen_new_label();
+        tcg_gen_ld8u_i32(blk, tcg_env, offsetof(CPUARMState, wl_event_block_fast));
+        tcg_gen_brcondi_i32(TCG_COND_EQ, blk, 0, skip);
+        TCGv_i64 next_pc = tcg_temp_new_i64();
+        gen_pc_plus_diff(s, next_pc, 4);
+        gen_helper_wfe_block(tcg_env, next_pc);
+        gen_set_label(skip);
     }
     return true;
 }
@@ -2265,6 +2269,17 @@ static bool trans_DSB_DMB(DisasContext *s, arg_DSB_DMB *a)
         break;
     }
     tcg_gen_mb(bar);
+    if (!a->is_dmb) {
+        reset_btype(s);
+        TCGv_i32 pend = tcg_temp_new_i32();
+        TCGLabel *done = gen_new_label();
+        tcg_gen_ld_i32(pend, tcg_env, offsetof(CPUARMState, tlbi_batch_pending));
+        tcg_gen_brcondi_i32(TCG_COND_EQ, pend, 0, done);
+        TCGv_i64 next_pc = tcg_temp_new_i64();
+        gen_pc_plus_diff(s, next_pc, 4);
+        gen_helper_arm_tlbi_sync(tcg_env, next_pc);
+        gen_set_label(done);
+    }
     return true;
 }
 
@@ -2274,6 +2289,17 @@ static bool trans_DSB_nXS(DisasContext *s, arg_DSB_nXS *a)
         return false;
     }
     tcg_gen_mb(TCG_BAR_SC | TCG_MO_ALL);
+    reset_btype(s);
+    {
+        TCGv_i32 pend = tcg_temp_new_i32();
+        TCGLabel *done = gen_new_label();
+        tcg_gen_ld_i32(pend, tcg_env, offsetof(CPUARMState, tlbi_batch_pending));
+        tcg_gen_brcondi_i32(TCG_COND_EQ, pend, 0, done);
+        TCGv_i64 next_pc = tcg_temp_new_i64();
+        gen_pc_plus_diff(s, next_pc, 4);
+        gen_helper_arm_tlbi_sync(tcg_env, next_pc);
+        gen_set_label(done);
+    }
     return true;
 }
 
@@ -2285,6 +2311,16 @@ static bool trans_ISB(DisasContext *s, arg_ISB *a)
      * any pending interrupts immediately.
      */
     reset_btype(s);
+    {
+        TCGv_i32 pend = tcg_temp_new_i32();
+        TCGLabel *done = gen_new_label();
+        tcg_gen_ld_i32(pend, tcg_env, offsetof(CPUARMState, tlbi_batch_pending));
+        tcg_gen_brcondi_i32(TCG_COND_EQ, pend, 0, done);
+        TCGv_i64 next_pc = tcg_temp_new_i64();
+        gen_pc_plus_diff(s, next_pc, 4);
+        gen_helper_arm_tlbi_sync(tcg_env, next_pc);
+        gen_set_label(done);
+    }
     gen_goto_tb(s, 0, 4);
     return true;
 }
@@ -3104,7 +3140,9 @@ static void handle_sys(DisasContext *s, bool isread,
         g_assert_not_reached();
     }
 
-    if (ri->type & ARM_CP_IO) {
+    if ((ri->type & ARM_CP_IO) &&
+        !((ri->type & ARM_CP_NO_BQL) && isread &&
+          !(tb_cflags(s->base.tb) & CF_USE_ICOUNT))) {
         /* I/O operations must end the TB here (whether read or write) */
         need_exit_tb = translator_io_start(&s->base);
     }

@@ -51,14 +51,23 @@ static uint8_t *primary_d980_pack12(const NikonRawPixels *p,
                                   unsigned width, unsigned height, unsigned stride)
 {
     uint8_t *pixels = g_malloc0((size_t)stride * height);
+    g_autofree uint32_t *sx_lut = g_malloc((size_t)(width / 2) * sizeof(uint32_t));
+    for (unsigned x = 0; x < width; x += 2) {
+        sx_lut[x / 2] = ((uint64_t)(x / 2) * (p->width / 2) / (width / 2)) * 2;
+    }
+    g_autofree uint16_t *scale_lut = g_malloc(65536 * sizeof(uint16_t));
+    for (unsigned v = 0; v < 65536; v++) {
+        scale_lut[v] = (uint16_t)MIN(4095u, ((uint64_t)v * 4095u + p->white / 2) / p->white);
+    }
     for (unsigned y = 0; y < height; y++) {
         unsigned sy = ((uint64_t)(y / 2) * (p->height / 2) / (height / 2)) * 2 + (y & 1);
+        const uint16_t *srow = p->samples + (size_t)sy * p->width;
         uint8_t *row = pixels + (size_t)y * stride;
-        for (unsigned x = 0; x < width; x += 2) {
-            unsigned sx = ((uint64_t)(x / 2) * (p->width / 2) / (width / 2)) * 2;
-            uint16_t a = MIN(4095, ((uint64_t)p->samples[(size_t)sy * p->width + sx] * 4095 + p->white / 2) / p->white);
-            uint16_t b = MIN(4095, ((uint64_t)p->samples[(size_t)sy * p->width + sx + 1] * 4095 + p->white / 2) / p->white);
-            unsigned off = x * 3 / 2;
+        for (unsigned x = 0, pair = 0; x < width; x += 2, pair++) {
+            unsigned sx = sx_lut[pair];
+            uint16_t a = scale_lut[srow[sx]];
+            uint16_t b = scale_lut[srow[sx + 1]];
+            unsigned off = pair * 3;
             row[off] = a;
             row[off + 1] = (a >> 8) | ((b & 15) << 4);
             row[off + 2] = b >> 4;
@@ -73,16 +82,39 @@ static uint8_t *primary_d980_pack14(const NikonRawPixels *p,
                                   unsigned width, unsigned height, unsigned stride)
 {
     uint8_t *pixels = g_malloc0((size_t)stride * height);
+    g_autofree uint32_t *sx_lut = g_malloc((size_t)width * sizeof(uint32_t));
+    for (unsigned x = 0; x < width; x++) {
+        sx_lut[x] = ((uint64_t)(x / 2) * (p->width / 2) / (width / 2)) * 2 + (x & 1);
+    }
+    g_autofree uint16_t *scale_lut = g_malloc(65536 * sizeof(uint16_t));
+    for (unsigned v = 0; v < 65536; v++) {
+        scale_lut[v] = (uint16_t)MIN(16383u, ((uint64_t)v * 16383u + p->white / 2) / p->white);
+    }
     for (unsigned y = 0; y < height; y++) {
         unsigned sy = ((uint64_t)(y / 2) * (p->height / 2) / (height / 2)) * 2 + (y & 1);
+        const uint16_t *srow = p->samples + (size_t)sy * p->width;
         uint8_t *row = pixels + (size_t)y * stride;
-        for (unsigned x = 0; x < width; x += 4) {
-            unsigned count = MIN(4, width - x);
+        unsigned x = 0;
+        for (; x + 4 <= width; x += 4) {
+            uint64_t v0 = scale_lut[srow[sx_lut[x]]];
+            uint64_t v1 = scale_lut[srow[sx_lut[x + 1]]];
+            uint64_t v2 = scale_lut[srow[sx_lut[x + 2]]];
+            uint64_t v3 = scale_lut[srow[sx_lut[x + 3]]];
+            uint64_t packed = v0 | (v1 << 14) | (v2 << 28) | (v3 << 42);
+            uint8_t *dst = row + (x / 4) * 7;
+            dst[0] = packed;
+            dst[1] = packed >> 8;
+            dst[2] = packed >> 16;
+            dst[3] = packed >> 24;
+            dst[4] = packed >> 32;
+            dst[5] = packed >> 40;
+            dst[6] = packed >> 48;
+        }
+        if (x < width) {
+            unsigned count = width - x;
             uint64_t packed = 0;
             for (unsigned j = 0; j < count; j++) {
-                unsigned sx = ((uint64_t)((x + j) / 2) * (p->width / 2) / (width / 2)) * 2 + ((x + j) & 1);
-                uint16_t value = MIN(16383, ((uint64_t)p->samples[(size_t)sy * p->width + sx] * 16383 + p->white / 2) / p->white);
-                packed |= (uint64_t)value << (j * 14);
+                packed |= (uint64_t)scale_lut[srow[sx_lut[x + j]]] << (j * 14);
             }
             for (unsigned byte = 0; byte < (count * 14 + 7) / 8; byte++) {
                 row[x * 14 / 8 + byte] = packed >> (byte * 8);
@@ -92,10 +124,23 @@ static uint8_t *primary_d980_pack14(const NikonRawPixels *p,
     return pixels;
 }
 
+static void primary_d980_complete_inputs(NikonZ9State *s, bool continuous_dma)
+{
+    if (s->primary_d980_frame_completion_model) {
+        s->primary_d980_frame_completions++;
+        s->primary_d980_frame_completed_epoch = s->primary_d980_input_epoch;
+        s->engine150c_bit6_inputs++;
+        s->engine150c_bit6_pending |= 0x40;
+        engine150c_stop_irq_update(s);
+    }
+    (void)continuous_dma;
+}
+
 static bool primary_d980_receive(NikonZ9State *s, bool single_input)
 {
     if (video_raw_descriptor(s)) {
         if (single_input) { return false; }
+        if (!z63_video_geom_guard_check(s)) { return false; }
         if (s->video_secondary_parallel_model) {
             /* Both configured consumers see this source-clock input. Neither
              * admission retires or overwrites the other's pending output. */
@@ -147,6 +192,7 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
     s->primary_d980_bytes += bytes;
     s->primary_d980_last_encoded = encoded;
     s->primary_d980_last_physical = physical;
+    z63_d980_hist_record(s, physical, s->primary_d980_frames);
     s->primary_d980_slot = (slot + 1) & 3;
     engine153_deferred_try(s);
     /* Z9 original40caf3ec and ZR40eb8e18 map logical4000 to
@@ -158,7 +204,7 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
 
 static void primary_d980_tick(NikonZ9State *s)
 {
-    if (!primary_d980_finite_input_owned(s)) { primary_d980_receive(s, false); }
+    if (!primary_d980_finite_input_owned(s)) { if (primary_d980_receive(s, false)) { primary_d980_complete_inputs(s, true); } }
 }
 
 /* Admission diagnostics describe real device ownership, never a completion.
@@ -190,8 +236,11 @@ static void primary_d980_single_cancel(NikonZ9State *s)
     s->primary_capture_deferred = false;
     s->primary_d980_prepare_cancelled += s->primary_d980_prepared;
     s->primary_d980_prepared = false;
+    s->z63_still_source200_seen = false;
     s->primary_d980_single_cancelled += s->primary_d980_single_armed;
     s->primary_d980_single_armed = false;
+    s->primary_d980_single_source200_latched = false;
+    s->primary_d980_single_settle = 0;
     if (s->primary_d980_single_timer) { timer_del(s->primary_d980_single_timer); }
 }
 
@@ -199,9 +248,14 @@ static void primary_d980_single_tick(void *opaque)
 {
     NikonZ9State *s = opaque;
     if (!s->primary_d980_single_armed) { return; }
+    const bool fast_pacing = !z63_wave5_fastpath_disabled();
+    const uint32_t max_attempts = fast_pacing ? 213u : 64u;
+    const uint32_t cap_attempts = fast_pacing ? 133u : 40u;
+    const uint32_t floor_attempts = fast_pacing ? 16u : 8u;
+    const int64_t tick_ns = fast_pacing ? 10000000LL : 33333333LL;
     if (s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
         (s->event_timing_active && !s->primary_d980_live_single_model) ||
-        ++s->primary_d980_single_attempts > 64) {
+        ++s->primary_d980_single_attempts > max_attempts) {
         primary_d980_single_cancel(s);
         return;
     }
@@ -210,9 +264,58 @@ static void primary_d980_single_tick(void *opaque)
      * input pacing are hypotheses, not physical exposure/readout timing.
      * A later mode0 may release preparation; only actual stop/reset cancels
      * this separate input. Never fabricate a front/status result. */
-    if ((s->event_control_1508[3] & 0x201) == 0x201 &&
+    /* Electronic shutter still sets 0x1508 group3 bit9+bit0 (0x201, e.g. 0x7249);
+     * mechanical/AUTO shutter still sets bit5+bit4+bit0 (0x31, e.g. 0x7039) while
+     * normal LiveView holds 0x7009 (neither 0x200 nor 0x30). */
+    bool source_ready = (s->event_control_1508[3] & 0x201) == 0x201 ||
+        (s->z63_still && (s->event_control_1508[3] & 1) &&
+         (s->primary_d980_single_source200_latched ||
+          (s->event_control_1508[3] & 0x30) == 0x30));
+    /* Pace Z6III still-capture DMA until firmware drains its LiveView frame
+     * queue (_DAT_a03d7cc78 -> 0) so FUN_40f5d414 naturally transitions
+     * 0xe -> 0xf -> 8 and clears inhibit 0x44. Check _DAT_a03d7cc78 directly
+     * after a short 8-tick (~266ms) floor, keeping 40 ticks (~1.33s) as upper
+     * bound fallback to avoid unnecessary 1.3s+ post-shot blackout. */
+    bool z63_pacing_ready = !s->z63_still ||
+        s->primary_d980_single_attempts >= cap_attempts;
+    if (s->z63_still && !z63_pacing_ready &&
+        s->primary_d980_single_attempts >= floor_attempts) {
+        uint32_t lv_q = 1, cap_st = 0;
+        if (address_space_read(&address_space_memory, 0xa03d7cc78ULL,
+                               MEMTXATTRS_UNSPECIFIED, &lv_q,
+                               sizeof(lv_q)) == MEMTX_OK &&
+            lv_q == 0 &&
+            address_space_read(&address_space_memory, 0xa03d7c4acULL,
+                               MEMTXATTRS_UNSPECIFIED, &cap_st,
+                               sizeof(cap_st)) == MEMTX_OK &&
+            cap_st == 14u) {
+            /* Wait until FUN_40f5d414 exits LV-stop state 0xd (13) into
+             * capture wait 0xe (14) so bit6 is never delivered early. */
+            if (!fast_pacing || ++s->primary_d980_single_settle >= 3u) {
+                z63_pacing_ready = true;
+            }
+        } else {
+            s->primary_d980_single_settle = 0;
+        }
+    }
+    if (z63_v03_mech_fix_enabled() && s->z63_still && source_ready &&
+        (s->event_control_1508[3] & 0x30u) == 0x30u) {
+        if (s->z63_v03_ms_stage == 1 && s->event1508_channel_model) {
+            uint32_t front_bit = s->event_control_1508[3] & s->event_mask_1508 & 0x10u;
+            s->z63_v03_ms_stage = 2;
+            if (front_bit) {
+                s->event_pending_1508 |= front_bit;
+                s->event_channel_inputs++;
+                event_channel_update_irq(s);
+            }
+            multi_cap_expire_idx(s, 0);
+        }
+    }
+    if (source_ready && z63_pacing_ready &&
         primary_d980_receive(s, true)) {
         s->primary_d980_single_armed = false;
+        s->primary_d980_single_source200_latched = false;
+        s->primary_d980_single_settle = 0;
         s->primary_d980_single_epoch = s->primary_d980_input_epoch;
         s->primary_d980_single_frames++;
         if (s->z63_still) {
@@ -223,6 +326,8 @@ static void primary_d980_single_tick(void *opaque)
             s->engine_150c_primary[0x14 / 4] |= 1;
             s->z63_still_ends++;
             engine150c_stop_irq_update(s);
+        } else {
+            primary_d980_complete_inputs(s, false);
         }
         primary_d980_input_trace(s, "dma", 0, 0);
         if (s->primary_d980_source_notify_model) {
@@ -243,6 +348,22 @@ static void primary_d980_single_tick(void *opaque)
             s->event_channel_inputs++;
             event_channel_update_irq(s);
         }
+        if (z63_v03_mech_fix_enabled() && s->z63_still &&
+            s->z63_v03_ms_stage != 0 && s->event1508_channel_model) {
+            uint32_t want = (s->z63_v03_ms_stage == 1) ? 0x30u : 0x20u;
+            if ((s->event_control_1508[3] & want) == want) {
+                uint32_t ms_bits = s->event_control_1508[3] & s->event_mask_1508 & want;
+                s->z63_v03_ms_stage = 0;
+                s->z63_v03_post_curtain = true;
+                if (ms_bits) {
+                    s->event_pending_1508 |= ms_bits;
+                    s->event_channel_inputs++;
+                    event_channel_update_irq(s);
+                }
+                multi_cap_expire_idx(s, 1);
+                multi_cap_expire_idx(s, 2);
+            }
+        }
         /* The finite input can finish with the preview clock stopped.
          * Complete every actual pixel/source/channel write first, then
          * latch only bit6's finite-frame notification. The original mask,
@@ -252,17 +373,20 @@ static void primary_d980_single_tick(void *opaque)
         return;
     }
     timer_mod(s->primary_d980_single_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + tick_ns);
 }
 
 static void primary_d980_single_arm(NikonZ9State *s)
 {
+    int64_t tick_ns = z63_wave5_fastpath_disabled() ? 33333333LL : 10000000LL;
     s->primary_d980_single_armed = true;
+    s->z63_chp_arm_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->primary_d980_single_attempts = 0;
+    s->primary_d980_single_settle = 0;
     s->primary_d980_single_requests++;
     primary_d980_input_trace(s, "arm", 0, 0);
     timer_mod(s->primary_d980_single_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + tick_ns);
 }
 
 static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,
@@ -280,6 +404,12 @@ static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,
             !s->primary_d980_prepared && !s->primary_d980_single_armed) {
             s->primary_d980_prepared = true;
             s->primary_d980_prepare_requests++;
+        }
+        if (s->z63_still && s->primary_d980_prepared &&
+            (((s->event_control_1508[3] & 0x201) == 0x201) ||
+             ((s->event_control_1508[3] & 0x31) == 0x31)) &&
+            !s->z63_still_window_consumed) {
+            s->z63_still_source200_seen = true;
         }
         return;
     }

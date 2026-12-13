@@ -1,87 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/*
- * Nikon Z 6III (EXPEED 7) research machine -- HDMI transmitter,
- * 0x15496000 / 0x15497000 / 0x15498000.
- *
- * Reversed from the decrypted factory RTOS image eg2010_0200i1.bi
- * (sha256 736ceaac...1c47fda). Every behaviour below cites the firmware VA
- * that establishes it; file offset = VA - 0x40160000, and .data VAs map to
- * file offset 0x5099000 + (VA - 0xA02808000). The full register map, the
- * evidence for the identification, the reachability analysis and everything
- * this file deliberately refuses are in docs/hdmi-registers.md -- read that
- * before extending this.
- *
- * WHAT THE BLOCK IS
- *
- * The HDMI transmitter, source side. The identification is protocol-level:
- *
- *  - 0x15497A80 is a DDC/I2C master whose address field carries the 8-bit
- *    I2C slave address in [7:0]. The firmware's static request table at
- *    .data 0xA0280FDF8 (19 entries of {u32 op; u8 slave; u8 offset; u16 len;
- *    void *buf}, consumed at 0x402C36CC) uses slave 0xA8 -- the HDMI SCDC --
- *    with offsets 0x01 Sink Version, 0x02 Source Version, 0x10 Update_0,
- *    0x20 TMDS_Config, 0x21 Scrambler_Status, 0x30 Config_0, 0x31 Config_1,
- *    0x40 Status_Flags_0, 0x41 (2 bytes), 0x50 (9 bytes, the CED block).
- *    That is the HDMI 2.0/2.1 SCDC map verbatim. It writes Source Version
- *    and reads Sink Version, so it is the source.
- *  - 0x402C1940 reads EDID block n with segment = n >> 1, offset =
- *    (n << 7) & 0xff, length 128, through command 0x48 -- E-DDC segmented
- *    addressing -- and the read-back window at 0x15497C00 is 256 bytes,
- *    two EDID blocks (0x402B706C).
- *  - the 0x20-stride slots are HDMI packet slots: +0x00 holds HB0 [7:0],
- *    HB1 [15:8], HB2/length [23:16], and +0x04..+0x1F holds exactly 28
- *    body bytes -- four subpackets of seven. 0x402B8660 writes PB1..PB3 and
- *    never PB0, the checksum the hardware computes.
- *  - the RTOS objects this driver creates are DisSvH00..DisSvH10
- *    (0x402C3EE4); the display controller's are DisSvD00/DisSvD01.
- *
- * It is NOT the Synopsys DesignWare HDMI TX register map, despite the
- * DISP_DWCH entry in the SoC interrupt-source table at rodata 0x41847000:
- * DWC has four separate byte id registers at 0x0000-0x0003 and its frame
- * composer at 0x1000+, while this block has one packed id word at +0x000
- * (0x402B6D14) and fits in three pages of 32-bit registers. Which SoC
- * interrupt line it raises -- SPI 70 DISP_DWCH, 71 HDMI_MASTER or 72
- * HDMI_CEC -- is NOT established; see "the interrupt" below.
- *
- * The SoC's own physical-region table at .data 0xA02BD2380 calls
- * 0x15000000-0x15800000 "ISP_APB". That is an aperture name, not a block
- * name: the same window holds the two DISP units at 0x15480000/0x15484000,
- * the DesignWare MIPI DSI host at 0x1548D000 and the three main DMA banks.
- * This transmitter is reached over the ISP APB bus.
- *
- * WHAT IS MODELLED
- *
- *   - the DDC / E-DDC master and its 256-byte payload window, with the
- *     command byte's self-clear and the status register the client polls;
- *   - the write-1-to-clear interrupt status registers;
- *   - 0x15497008 bits [4:0] as read-only hardware status;
- *   - everything else in the 526-word whitelist as a plain register file,
- *     which is the correct answer for the ~380 registers the driver only
- *     ever read-modify-writes.
- *
- * WHAT IS REFUSED
- *
- *   - every offset outside the whitelist, and every access that is not an
- *     aligned 32-bit one: they stop the VM with the address and the PC.
- *     The driver names addresses only through MOVZ/MOVK immediates and
- *     computes no runtime offset into these pages, so the whitelist is
- *     complete for this firmware and a stop is a genuine lead.
- *   - the interrupt. See below.
- *
- * NOT MEASURED, AND LABELLED WHERE IT APPEARS BELOW: any reset value (every
- * register starts at 0 because nothing establishes otherwise), the DDC
- * result code for a sink-less transfer, which of bits 6 and 5 of 0x15497094
- * means "done" rather than "error", and the contents of the six read-only
- * registers listed in z63_hdmi_tx_read().
- *
- * This header must be included by hw/arm/nikon-z63.c; see the wiring note at
- * the end, which also says what must be removed from nikon-z63-display.h.
+/* Z63 HDMI TX plus opt-in synthetic sink (device_model=synthetic).
+ * Register/command evidence: docs/hdmi-registers.md in the base tree.
+ * S2_D12: EDID/DDC and basic SCDC control only; no video, PHY lock, HDCP,
+ * FRL training or audio reception. No successful DDC implies a picture.
+ * DECLARED timing: synchronous DDC, zero HPD debounce/delay. No clock lock
+ * or scrambler lock is fabricated. Defaults preserve disconnected HPD=0.
+ * DECLARED experimental wiring: SPI71 and STAT0 bit0 for HPD changes,
+ * enabled ONLY by hdmi-experimental-irq=on. Neither is measured; firmware
+ * may read HPD from another driver. This is a draft, not a board fix.
  */
 #ifndef HW_ARM_NIKON_Z63_HDMI_H
 #define HW_ARM_NIKON_Z63_HDMI_H
 
 #include "qemu/osdep.h"
 #include "qom/object.h"
+#include "hw/irq.h"
 #include "system/memory.h"
 
 /* Defined by the board, below the device models. Forward-declared so this
@@ -227,21 +160,7 @@ static void z63_stop_write(const char *block, hwaddr addr, unsigned size,
  * (0x402C37C8). */
 #define Z63_HDMI_DDC_STATE_BUSY 0x01
 
-/* DECLARED STAND-IN, not measured. There is no HDMI sink in this machine,
- * so a DDC transfer has nothing to talk to and must fail; 0x40 is one of
- * the only two failure codes the firmware recognises, and WHICH PHYSICAL
- * CONDITION EACH OF 0x20 AND 0x40 MEANS IS NOT ESTABLISHED.
- *
- * As shipped the client never reads this: with no interrupt it gives up at
- * the 1000 ms event timeout (0x402C390C) and 0x402C37BC returns 0 without
- * looking. The value is set correctly anyway so that wiring the interrupt
- * is a one-line change. Replay of 0x402C36CC / 0x402C3870 / 0x402C392C with
- * the interrupt hypothetically wired: the client issues the recovery
- * command 0x49, gets 0x40 again, restores the original command, gets 0x40
- * again, and 0x402C36CC returns 0 -- "no device", in finite time. Setting this to 0 would instead make the client
- * accept the transfer and copy 256 zero bytes out of the payload window as
- * if they were an EDID, which is exactly the invented device response this
- * project refuses. */
+/* DECLARED 0x40: recognized failure, physical NACK/error mapping unmeasured. */
 #define Z63_HDMI_DDC_RESULT_NO_SINK 0x40
 
 /* ------------------------------------------------------------------ */
@@ -266,21 +185,20 @@ typedef struct Z63Hdmi {
      * payload window lives in it at page 1 + 0xc00. */
     uint32_t regs[Z63_HDMI_SIZE / 4];
 
-    /* The one hardware input in the block: 0x15497008 bit 3, the
-     * cable-present line the HDMI service debounces at 0x402C13E4.
-     *
-     * DECLARED false, and left false: there is no sink model here, and the
-     * DDC engine answers "no sink" regardless (see
-     * Z63_HDMI_DDC_RESULT_NO_SINK). Setting it true without also giving the
-     * DDC engine something to talk to would only make the firmware spend
-     * the 1000 ms twai_flg timeout at 0x402C390C on every EDID attempt.
-     *
-     * It costs nothing either way in this build: the branch that reads this
-     * bit is dead. 0x402C13E4 consults it only when MEMORY[0xA0280FDF0] is
-     * not 1, that word is 1 in .data (file offset 0x50A0DF0), and nothing
-     * in the image writes it -- so cable presence actually comes from
-     * sub_40C15BFC, another driver. */
     bool hpd;
+    bool connected;           /* QOM configuration, preserved over reset */
+    bool edid_extension;      /* false = 128 bytes, true = 256 */
+    bool initialized;
+    qemu_irq irq;            /* NULL unless explicit experimental opt-in */
+    uint8_t edid[256];
+    unsigned edid_len;
+    uint8_t scdc[256];
+    bool trace;               /* Z63_HDMI_TRACE=1 logs HPD/DDC/SCDC events */
+    uint64_t mmio_reads, mmio_writes;
+    uint64_t hpd_reads, hpd_edges;
+    uint64_t ddc_cmds, ddc_ok, ddc_fail;
+    uint64_t edid_reads, scdc_reads, scdc_writes;
+    uint64_t irq_asserts;
 } Z63Hdmi;
 
 /* ------------------------------------------------------------------ */
@@ -375,65 +293,246 @@ static bool z63_hdmi_phy_read_only(hwaddr off)
 /* The DDC engine                                                      */
 /* ------------------------------------------------------------------ */
 
-/* Run one transfer, synchronously, inside the store to the command
- * register. Synchronous completion is a declared choice: it is the only
- * timing that cannot leave the client's 201-iteration busy pre-loop at
- * 0x402C38AC spinning, and the firmware cannot tell the difference, because
- * it never reads the state field between the write and the event wait.
- *
- * What this does NOT do is signal completion -- see "the interrupt" at the
- * bottom of this file. The caller at 0x402C390C waits on an event flag for
- * 1000 ms and then gives up.
- */
-static void z63_hdmi_ddc_start(Z63Hdmi *h, uint32_t cmd_word)
-{
-    uint32_t *tx = &h->regs[(Z63_HDMI_PAGE_TX * 0x1000) / 4];
-    uint32_t cmd = cmd_word >> Z63_HDMI_DDC_CMD_SHIFT;
+/* DECLARED HPD event assignment. Do not treat it as a measured TX bit. */
+#define Z63_HDMI_IRQ_A0_HPD (1u << 0)
 
+static void z63_hdmi_update_irq(Z63Hdmi *h)
+{
+    uint32_t *tx = &h->regs[0x1000 / 4];
+    bool pending = (tx[Z63_HDMI_IRQ_A_STAT0 / 4] &
+                    tx[Z63_HDMI_IRQ_A_EN0 / 4]) ||
+                   (tx[Z63_HDMI_IRQ_A_STAT1 / 4] &
+                    tx[Z63_HDMI_IRQ_A_EN1 / 4]);
+
+    /* Level remains asserted until W1C or masking, never a blind pulse. */
+    if (pending) {
+        h->irq_asserts++;
+    }
+    if (h->irq) {
+        qemu_set_irq(h->irq, pending);
+    }
+}
+
+static void z63_hdmi_edid_checksum(uint8_t *block)
+{
+    uint8_t sum = 0;
+    unsigned i;
+
+    for (i = 0; i < 127; i++) {
+        sum += block[i];
+    }
+    block[127] = -sum;
+}
+
+static void z63_hdmi_build_edid(Z63Hdmi *h)
+{
+    /* DECLARED virtual display, EDID 1.4, RGB digital, 1920x1080p60.
+     * DTD uses CTA 148.5MHz, 2200x1125, positive sync. These are sink
+     * capabilities, not measured Nikon transmitter timings. */
+    static const uint8_t dtd[18] = {
+        0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40,
+        0x58, 0x2c, 0x45, 0x00, 0xfd, 0x1e, 0x11, 0x00, 0x00, 0x1e,
+    };
+    static const uint8_t header[8] = {0, 255, 255, 255, 255, 255, 255, 0};
+    static const uint8_t cta[] = {
+        0x02, 0x03, 0x1a, 0x00,
+        0x41, 0x90,                   /* video block: native VIC16 */
+        0x67, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x1e,
+        0x67, 0xd8, 0x5d, 0xc4, 0x01, 0x1e, 0x80, 0x00,
+        /* HDMI VSDB: PA 1.0.0.0, 150MHz; HF VSDB: SCDC present,
+         * no RR, no low-rate scrambling, no FRL or deep colour. */
+        0, 0, 0, 0,
+    };
+    uint8_t *e = h->edid;
+    unsigned i;
+
+    memset(e, 0, sizeof(h->edid));
+    memcpy(e, header, sizeof(header));
+    e[8] = 0x4a; e[9] = 0x29;     /* manufacturer RQI (virtual) */
+    e[10] = 0x63; e[11] = 0x0d;
+    e[16] = 1; e[17] = 36;        /* DECLARED week 1 / 2026 */
+    e[18] = 1; e[19] = 4;
+    e[20] = 0x82;                 /* undefined depth, HDMI-a */
+    e[21] = 51; e[22] = 29; e[23] = 120; e[24] = 0x06;
+    /* sRGB chromaticities, 10-bit values packed per EDID 1.4. */
+    e[25] = 0xee; e[26] = 0x91;
+    e[27] = 0xa3; e[28] = 0x54; e[29] = 0x4c; e[30] = 0x99;
+    e[31] = 0x26; e[32] = 0x0f; e[33] = 0x50; e[34] = 0x54;
+    for (i = 38; i < 54; i += 2) {
+        e[i] = e[i + 1] = 1;     /* unused standard timings */
+    }
+    memcpy(e + 54, dtd, sizeof(dtd));
+    e[75] = 0xfc; memcpy(e + 77, "Z63 SYNTH\n   ", 13);
+    e[93] = 0xfd; e[95] = 50; e[96] = 75;
+    e[97] = 30; e[98] = 85; e[99] = 17;
+    e[100] = 0; e[101] = 0x0a;
+    memset(e + 102, 0x20, 6);
+    e[111] = 0x10;               /* unused descriptor */
+    e[126] = h->edid_extension ? 1 : 0;
+    h->edid_len = h->edid_extension ? 256 : 128;
+    z63_hdmi_edid_checksum(e);
+    if (h->edid_extension) {
+        memcpy(e + 128, cta, sizeof(cta));
+        z63_hdmi_edid_checksum(e + 128);
+    }
+}
+
+static void z63_hdmi_sink_reset(Z63Hdmi *h)
+{
+    memset(h->scdc, 0, sizeof(h->scdc));
+    h->scdc[0x01] = 1;          /* supported SCDC version */
+    /* Status, lock and CED validity bits stay clear: no TMDS receiver. */
+}
+
+static void z63_hdmi_set_connected(Z63Hdmi *h, bool connected)
+{
+    uint32_t *tx = &h->regs[0x1000 / 4];
+
+    h->connected = connected;
+    if (!h->initialized || h->hpd == connected) {
+        return;
+    }
+    h->hpd = connected;
+    h->hpd_edges++;
+    z63_hdmi_sink_reset(h);    /* unplug/replug starts a new sink session */
+    tx[Z63_HDMI_IRQ_A_STAT0 / 4] |= Z63_HDMI_IRQ_A0_HPD;
+    if (h->trace) {
+        error_report("Z63_HDMI: HPD %s (edges=%" PRIu64 " edid_len=%u)",
+                     connected ? "PLUG" : "UNPLUG", h->hpd_edges, h->edid_len);
+    }
+    z63_hdmi_update_irq(h);
+}
+
+static bool z63_hdmi_scdc_readable(unsigned off)
+{
+    return off == 0x01 || off == 0x02 || off == 0x10 || off == 0x11 ||
+           off == 0x20 || off == 0x21 || off == 0x30 || off == 0x31 ||
+           (off >= 0x40 && off <= 0x42) ||
+           (off >= 0x50 && off <= 0x5a);
+}
+
+static bool z63_hdmi_scdc_writable(unsigned off, uint8_t v)
+{
+    switch (off) {
+    case 0x02: return v <= 1;           /* source version */
+    case 0x10: return !(v & ~0x03);     /* W1C status/CED update only */
+    case 0x20: return !(v & ~0x03);     /* TMDS config, no lock implied */
+    case 0x30: return v == 0;           /* read requests not supported */
+    case 0x31: return v == 0;           /* no FRL advertised */
+    default: return false;
+    }
+}
+
+/* Real bytes over the existing TX DDC master, not a fake I2C success.
+ * Addresses in the TX descriptor are 8-bit wire addresses (A0/A8), not
+ * QEMU I2C bus 7-bit addresses (50/54). SEGRD low byte is a segment.
+ * DECLARED: immediate completion, fail 0x40 for NACK/bounds/unsupported,
+ * bit6 completion for either result; measured done/error split unknown.
+ */
+static void z63_hdmi_ddc_start(Z63Hdmi *h, uint32_t word)
+{
+    uint32_t *tx = &h->regs[0x1000 / 4];
+    uint8_t payload[256] = {0};
+    unsigned cmd = word >> 24, off = (word >> 8) & 255;
+    unsigned len = ((word >> 16) & 255) + 1, slave = word & 255;
+    unsigned i, index;
+    bool ok = false, read = cmd == Z63_HDMI_DDC_CMD_READ ||
+                            cmd == Z63_HDMI_DDC_CMD_SEGRD;
+
+    /* Explicit LE packing: do not depend on host byte order. */
+    for (i = 0; i < len; i++) {
+        payload[i] = tx[(Z63_HDMI_DDC_DATA + (i & ~3u)) / 4] >>
+                     ((i & 3) * 8);
+    }
     switch (cmd) {
     case Z63_HDMI_DDC_CMD_READ:
     case Z63_HDMI_DDC_CMD_SEGRD:
-        /* Nothing answered, so nothing came back. The window is cleared
-         * rather than left holding the previous transfer's bytes: on a
-         * failed EDID read 0x402B706C copies the window out regardless
-         * (0x402C3848 runs on the recovery path too), and handing the
-         * firmware a stale SCDC write buffer and calling it an EDID would
-         * be worse than handing it zeros. Declared, not measured. */
-        memset(&tx[Z63_HDMI_DDC_DATA / 4], 0, Z63_HDMI_DDC_DATA_LEN);
+        memset(payload, 0, sizeof(payload));
+        if (!h->hpd) {
+            break;
+        }
+        if (cmd == Z63_HDMI_DDC_CMD_SEGRD || slave == 0xa0) {
+            index = cmd == Z63_HDMI_DDC_CMD_SEGRD ? slave * 256 + off : off;
+            if (index + len <= h->edid_len) {
+                memcpy(payload, h->edid + index, len);
+                ok = true;
+            }
+        } else if (slave == 0xa8 && h->edid_extension && off + len <= 256) {
+            ok = true;
+            for (i = 0; i < len; i++) {
+                if (!z63_hdmi_scdc_readable(off + i)) {
+                    ok = false;
+                    break;
+                }
+                payload[i] = h->scdc[off + i];
+            }
+        }
         break;
-
     case Z63_HDMI_DDC_CMD_WRITE:
-        /* The payload is already in the window: 0x402B7284 fills it with
-         * the walking-pointer loop at 0x402B72E8 before the command is
-         * issued (0x402C3768 precedes 0x402C38F8). Nothing consumes it. */
+        if (h->hpd && h->edid_extension && slave == 0xa8 &&
+            off + len <= 256) {
+            /* Validate whole transfer first: rejected writes are atomic. */
+            ok = true;
+            for (i = 0; i < len; i++) {
+                if (!z63_hdmi_scdc_writable(off + i, payload[i])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                for (i = 0; i < len; i++) {
+                    if (off + i == 0x10) {
+                        h->scdc[0x10] &= ~payload[i];
+                    } else {
+                        h->scdc[off + i] = payload[i];
+                    }
+                }
+            }
+        }
         break;
-
     case Z63_HDMI_DDC_CMD_RECOV1:
     case Z63_HDMI_DDC_CMD_RECOV2:
-        /* Bus recovery. What the hardware does is not established; the
-         * model does nothing and reports the same failure, which is what
-         * makes 0x402C392C give up (see Z63_HDMI_DDC_RESULT_NO_SINK). */
+        /* DECLARED: controller bus recovery has no slave side effects. */
+        ok = h->hpd;
         break;
-
     default:
-        z63_stop_write("HDMI-DDC-CMD",
-                       Z63_HDMI_BASE + Z63_HDMI_PAGE_TX * 0x1000 +
-                       Z63_HDMI_DDC_CMD, 4, cmd_word);
+        z63_stop_write("HDMI-DDC-CMD", Z63_HDMI_BASE + 0x1000 +
+                       Z63_HDMI_DDC_CMD, 4, word);
         return;
     }
-
-    /* The go bit self-clears: 0x402B7010 treats [31:24] == 0 as idle. */
-    tx[Z63_HDMI_DDC_CMD / 4] = cmd_word & 0x00ffffffu;
-
-    /* State [7:0] = 0, i.e. not busy (0x402C38A0 tests == 1); result
-     * [15:8] (0x402B7458 is UBFX #8,#8). */
-    tx[Z63_HDMI_DDC_STAT / 4] =
-        (uint32_t)Z63_HDMI_DDC_RESULT_NO_SINK << 8;
-
-    /* The bit the ISR path turns into the completion event. Nothing in the
-     * model clears it, because the only reader, 0x402BA2D8, is unreachable
-     * in this build. */
+    if (read) {
+        if (!ok) {
+            memset(payload, 0, sizeof(payload));
+        }
+        for (i = 0; i < 256; i += 4) {
+            tx[(Z63_HDMI_DDC_DATA + i) / 4] =
+                (uint32_t)payload[i] | ((uint32_t)payload[i + 1] << 8) |
+                ((uint32_t)payload[i + 2] << 16) |
+                ((uint32_t)payload[i + 3] << 24);
+        }
+    }
+    h->ddc_cmds++;
+    if (ok) {
+        h->ddc_ok++;
+        if (cmd == Z63_HDMI_DDC_CMD_SEGRD ||
+            (cmd == Z63_HDMI_DDC_CMD_READ && slave == 0xa0)) {
+            h->edid_reads++;
+        } else if (cmd == Z63_HDMI_DDC_CMD_READ && slave == 0xa8) {
+            h->scdc_reads++;
+        } else if (cmd == Z63_HDMI_DDC_CMD_WRITE && slave == 0xa8) {
+            h->scdc_writes++;
+        }
+    } else {
+        h->ddc_fail++;
+    }
+    if (h->trace) {
+        error_report("Z63_HDMI: DDC cmd=0x%02x slave=0x%02x off=0x%02x len=%u -> %s",
+                     cmd, slave, off, len, ok ? "OK" : "NO_SINK/ERR");
+    }
+    tx[Z63_HDMI_DDC_CMD / 4] = word & 0x00ffffff;
+    tx[Z63_HDMI_DDC_STAT / 4] = ok ? 0 : Z63_HDMI_DDC_RESULT_NO_SINK << 8;
     tx[Z63_HDMI_IRQ_A_STAT1 / 4] |= Z63_HDMI_IRQ_A1_DDC_DONE;
+    z63_hdmi_update_irq(h);
 }
 
 /* ------------------------------------------------------------------ */
@@ -454,6 +553,7 @@ static uint64_t z63_hdmi_tx_read(Z63Hdmi *h, hwaddr off, unsigned size)
     case Z63_HDMI_STAT_CTRL:
         /* Bits [4:0] are hardware status and are not stored; bit 3 is
          * cable presence. The rest reads back what the driver wrote. */
+        h->hpd_reads++;
         return (tx[off / 4] & ~(uint32_t)Z63_HDMI_STAT_RO_MASK) |
                (h->hpd ? Z63_HDMI_STAT_HPD : 0);
 
@@ -521,6 +621,12 @@ static void z63_hdmi_tx_write(Z63Hdmi *h, hwaddr off, uint64_t value,
         tx[off / 4] = v & ~(uint32_t)Z63_HDMI_STAT_RO_MASK;
         return;
 
+    case Z63_HDMI_IRQ_A_EN0:
+    case Z63_HDMI_IRQ_A_EN1:
+        tx[off / 4] = v;
+        z63_hdmi_update_irq(h);
+        return;
+
     case Z63_HDMI_IRQ_B:
         w1c = Z63_HDMI_IRQ_B_W1C;
         break;
@@ -544,6 +650,7 @@ static void z63_hdmi_tx_write(Z63Hdmi *h, hwaddr off, uint64_t value,
      * driver always arrives here through a read-modify-write, so the
      * non-w1c bits of `v` are the ones it just read back. */
     tx[off / 4] = (v & ~w1c) | (tx[off / 4] & w1c & ~v);
+    z63_hdmi_update_irq(h);
 }
 
 /* ------------------------------------------------------------------ */
@@ -603,6 +710,7 @@ static uint64_t z63_hdmi_read(void *opaque, hwaddr addr, unsigned size)
         z63_stop_read("HDMI", Z63_HDMI_BASE + addr, size);
         return 0;
     }
+    h->mmio_reads++;
     page = addr >> 12;
     off = addr & 0xfff;
 
@@ -623,6 +731,7 @@ static void z63_hdmi_write(void *opaque, hwaddr addr, uint64_t value,
         z63_stop_write("HDMI", Z63_HDMI_BASE + addr, size, value);
         return;
     }
+    h->mmio_writes++;
     page = addr >> 12;
     off = addr & 0xfff;
 
@@ -650,22 +759,27 @@ static const MemoryRegionOps z63_hdmi_ops = {
 /* Reset and wiring                                                    */
 /* ------------------------------------------------------------------ */
 
-/* Reset clears the whole register file and drops the cable-present line.
- *
- * NO NON-ZERO RESET VALUE IS SET ANYWHERE IN THIS MODEL, because none was
- * measured. In particular the packed id at 0x15497000 reads 0, the six
- * read-only registers read 0, and the DDC status reads 0 -- which happens
- * to be the state the client's pre-check at 0x402C38A0 wants to see (not
- * busy) before the first transfer. */
+/* Reset preserves configuration and rebuilds read-only sink capability.
+ * DECLARED: no reset-induced HPD edge, synchronous ready, IRQ deasserted. */
 static void z63_hdmi_reset(Z63Hdmi *h)
 {
     memset(h->regs, 0, sizeof(h->regs));
-    h->hpd = false;
+    h->mmio_reads = h->mmio_writes = 0;
+    h->hpd_reads = h->hpd_edges = 0;
+    h->ddc_cmds = h->ddc_ok = h->ddc_fail = 0;
+    h->edid_reads = h->scdc_reads = h->scdc_writes = 0;
+    h->irq_asserts = 0;
+    z63_hdmi_build_edid(h);
+    z63_hdmi_sink_reset(h);
+    h->hpd = h->connected;
+    z63_hdmi_update_irq(h);
 }
 
 static void z63_hdmi_init(Object *owner, MemoryRegion *sysmem, Z63Hdmi *h)
 {
+    h->trace = getenv("Z63_HDMI_TRACE") != NULL;
     z63_hdmi_reset(h);
+    h->initialized = true;
 
     /* One region over all three pages, so that an address in a page's
      * unenumerated space still reaches this model and stops with the block
@@ -676,101 +790,3 @@ static void z63_hdmi_init(Object *owner, MemoryRegion *sysmem, Z63Hdmi *h)
 }
 
 #endif /* HW_ARM_NIKON_Z63_HDMI_H */
-
-/* ------------------------------------------------------------------ */
-/* The interrupt: what is missing, and where to add it                 */
-/*                                                                     */
-/* 0x402B6BE8 is the status-dispatch routine. It calls 0x402BA2D8, which   */
-/* reads and clears 0x15497090 / 0x15497094 into a 104-byte struct, and    */
-/* hands that struct to MEMORY[0xA028084B0](103, ...). That callback chain */
-/* reaches 0x402C34D4, which sets the event flag the DDC wait at           */
-/* 0x402C390C is blocked on when struct+96 (0x15497094 bit 6) or           */
-/* struct+100 (bit 5) is 1.                                                */
-/*                                                                     */
-/* 0x402B6BE8 has no code xref, and no 4- or 8-byte pointer to it exists   */
-/* anywhere in text, rodata or .data, so it is installed from a table      */
-/* built at run time that this pass could not locate. THE SoC INTERRUPT    */
-/* LINE THIS BLOCK RAISES IS THEREFORE NOT ESTABLISHED. The candidates     */
-/* from rodata 0x41847000 are SPI 70 DISP_DWCH, 71 HDMI_MASTER and 72      */
-/* HDMI_CEC, and the board already uses that table's index as its SPI      */
-/* number (SPI 173 UART_0_RX, 176 UART_0_TX).                              */
-/*                                                                     */
-/* Consequence: every DDC transfer costs the guest the firmware's full     */
-/* 1000 ms twai_flg timeout and then reports failure. It cannot hang --    */
-/* both loops in this block's call graph are bounded (201 ms at            */
-/* 0x402C38AC, 501 ms at 0x402D0434).                                      */
-/*                                                                     */
-/* To add it once the number is known: give Z63Hdmi a `qemu_irq irq;`,     */
-/* take it as a parameter of z63_hdmi_init(), and at the end of            */
-/* z63_hdmi_ddc_start() raise it when the enable bit is set:               */
-/*                                                                     */
-/*     if (tx[Z63_HDMI_IRQ_A_EN1 / 4] & Z63_HDMI_IRQ_A1_DDC_DONE) {        */
-/*         qemu_irq_pulse(h->irq);                                         */
-/*     }                                                                   */
-/*                                                                     */
-/* That the enable for 0x15497094 is 0x1549709C is established             */
-/* (0x402B6D78 writes bit collections at exactly the positions 0x402BA2D8  */
-/* reads); that bit 6 is gated by bit 6 of the enable is an inference.     */
-/* ------------------------------------------------------------------ */
-
-/* ------------------------------------------------------------------ */
-/* How to wire this into hw/arm/nikon-z63.c                            */
-/*                                                                     */
-/* Four edits, located by text anchor rather than line number because    */
-/* other agents are editing the same file.                               */
-/*                                                                     */
-/* 0. FIRST, in hw/arm/nikon-z63-display.h, remove its refuse-only       */
-/*    mapping of this same span, or the two models fight over            */
-/*    0x15496000+0x3000. Delete the three lines in z63_display_init()    */
-/*    that begin                                                         */
-/*                                                                     */
-/*        d->refuse[0].name = "DISP-TXQ";                                */
-/*                                                                     */
-/*    through the memory_region_add_subregion() call for &d->txq, and    */
-/*    the `MemoryRegion txq;` field in struct Z63Display. Its            */
-/*    Z63_DISP_TXQ_BASE / Z63_DISP_TXQ_SIZE defines can stay; nothing    */
-/*    else uses them. If that header has already dropped the block,      */
-/*    there is nothing to do here.                                       */
-/*                                                                     */
-/* 1. After the last #include (the `#include <libfdt.h>` line), add:     */
-/*                                                                     */
-/*        #include "hw/arm/nikon-z63-hdmi.h"                             */
-/*                                                                     */
-/*    It has to come before NikonZ63State so the state field below       */
-/*    resolves. Order relative to nikon-z63-display.h and                */
-/*    nikon-z63-storage.h does not matter: all three forward-declare     */
-/*    z63_stop_read / z63_stop_write behind Z63_STOP_HELPERS_DECLARED.   */
-/*                                                                     */
-/* 2. In `typedef struct NikonZ63State { ... }`, next to the other       */
-/*    device groups -- e.g. immediately after the line                   */
-/*                                                                     */
-/*        Z63Display display;                                           */
-/*                                                                     */
-/*    that nikon-z63-display.h's own wiring note adds -- add:            */
-/*                                                                     */
-/*        Z63Hdmi hdmi;                                                 */
-/*                                                                     */
-/* 3. In machine init, immediately after the line                        */
-/*                                                                     */
-/*        z63_display_init(OBJECT(machine), sysmem, &s->display);       */
-/*                                                                     */
-/*    (or, if the display model is not wired yet, next to the other      */
-/*    memory_region_add_subregion calls, after the "Driver upload        */
-/*    window" block) add:                                                */
-/*                                                                     */
-/*        /+ HDMI transmitter: DDC/E-DDC master, packet slots, PHY page. */
-/*         + See docs/hdmi-registers.md. +/                              */
-/*        z63_hdmi_init(OBJECT(machine), sysmem, &s->hdmi);             */
-/*                                                                     */
-/*    (replace `/+ ... +/` with a real comment; written this way so      */
-/*    this note does not close the comment it lives in)                  */
-/*                                                                     */
-/* z63_hdmi_init() calls z63_hdmi_reset() itself, so there is no fifth   */
-/* edit unless the board later grows a machine-level reset hook that     */
-/* should also re-zero this register file; in that case call             */
-/* z63_hdmi_reset(&s->hdmi) from it.                                     */
-/*                                                                     */
-/* The span 0x15496000+0x3000 does not overlap anything else the board   */
-/* maps, including the main DMA banks at 0x155C0000 / 0x15600000 /       */
-/* 0x15680000 and the display complex at 0x1548C000+0x7000.              */
-/* ------------------------------------------------------------------ */

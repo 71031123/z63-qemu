@@ -149,6 +149,8 @@ enum {
      * should not trap to EL2 when HCR_EL2.NV is set.
      */
     ARM_CP_NV_NO_TRAP            = 1 << 22,
+    /* Flag: readfn is thread-safe without BQL when !icount_enabled(). */
+    ARM_CP_NO_BQL                = 1 << 23,
 };
 
 /*

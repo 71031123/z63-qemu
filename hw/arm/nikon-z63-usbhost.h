@@ -47,6 +47,10 @@
 #define Z63_USBHOST_RESET_NS    (20 * SCALE_MS)
 #define Z63_USBHOST_BULK_MAXP   512     /* high speed bulk */
 #define Z63_USBHOST_MAX_LEN     (16 * MiB)
+#define Z63_USBIP_MAX_URBS      64
+#define Z63_USBIP_MAX_QUEUED    (32 * MiB)
+#define Z63_USBIP_MAX_OUT       (32 * MiB)
+#define Z63_USBIP_OUT_HIGHWATER (16 * MiB)
 
 #define Z63_USBIP_VERSION       0x0111
 #define Z63_USBIP_REQ_IMPORT    0x8003
@@ -78,8 +82,11 @@ struct Z63UsbXfer {
     int phase;
     int status;                 /* 0, or a negative errno (USB/IP's) */
     Z63UsbDone done;
-    uint32_t seqnum;            /* USB/IP; 0 for the host's own */
+    uint32_t seqnum;            /* USB/IP sequence number (0 is valid) */
+    uint64_t conn_gen;          /* USB/IP connection generation */
+    bool from_usbip;            /* owned by a USB/IP client (not internal) */
     bool orphan;                /* its client is gone or unlinked it */
+    bool accounted;             /* counted in queued_urbs / queued_bytes */
 };
 
 typedef struct Z63UsbPipe {
@@ -106,6 +113,9 @@ struct Z63UsbHost {
     QEMUTimer *retry_timer;
     QEMUBH *kick_bh;
     Z63UsbPipe pipe[Z63_USBHOST_PIPES];
+    uint32_t queued_urbs;
+    uint64_t queued_bytes;
+    uint64_t conn_gen;
     /* what the device said about itself after the last reset */
     uint8_t dev_desc[18];
     uint8_t cfg_desc[1024];
@@ -116,6 +126,9 @@ struct Z63UsbHost {
     int listen_fd;
     Z63UsbIpConn *conn;
     uint64_t submits;
+    bool trace;                 /* Z63_USB_TRACE: log every USB/IP transfer */
+    uint64_t bytes_in, bytes_out;
+    Z63Uvc *uvc;
 };
 
 static unsigned z63_usbhost_pipe_of(uint8_t ep)
@@ -196,7 +209,7 @@ static bool z63_usbhost_step(Z63UsbHost *h, Z63UsbXfer *x, bool *finished)
         return false;
     }
     if (st != Z63_TOK_OK) {
-        x->status = -EPIPE;
+        x->status = (st == Z63_TOK_ERR) ? -EIO : -EPIPE;
         *finished = true;
     }
     return true;
@@ -394,6 +407,10 @@ static void z63_usbhost_detached(void *opaque)
     h->ready = false;
     h->desc_valid = false;
     timer_del(h->reset_timer);
+    if (h->conn) {
+        error_report("Z63_USB: tether interrupted -- device left the bus "
+                     "(run bit clear); pending transfers end -ESHUTDOWN");
+    }
     z63_usbhost_fail_all(h, -ESHUTDOWN);
 }
 
@@ -405,15 +422,34 @@ static void z63_usbip_close(Z63UsbHost *h);
 
 static void z63_usbip_flush(void *opaque);
 
-static void z63_usbip_send(Z63UsbHost *h, const void *buf, size_t len)
+static bool z63_usbip_send2(Z63UsbHost *h, const void *buf1, size_t len1,
+                            const void *buf2, size_t len2)
 {
     Z63UsbIpConn *c = h->conn;
 
     if (!c) {
-        return;
+        return false;
     }
-    g_byte_array_append(c->out, buf, len);
+    if (len1 > Z63_USBIP_MAX_OUT || len2 > Z63_USBIP_MAX_OUT - len1 ||
+        c->out->len > Z63_USBIP_MAX_OUT - (len1 + len2)) {
+        error_report("Z63_USB: USB/IP output backlog exceeded %u bytes, "
+                     "closing client", (unsigned)Z63_USBIP_MAX_OUT);
+        z63_usbip_close(h);
+        return false;
+    }
+    if (len1) {
+        g_byte_array_append(c->out, buf1, len1);
+    }
+    if (len2) {
+        g_byte_array_append(c->out, buf2, len2);
+    }
     z63_usbip_flush(h);
+    return h->conn != NULL;
+}
+
+static bool z63_usbip_send(Z63UsbHost *h, const void *buf, size_t len)
+{
+    return z63_usbip_send2(h, buf, len, NULL, 0);
 }
 
 static void z63_usbip_read(void *opaque);
@@ -436,9 +472,68 @@ static void z63_usbip_flush(void *opaque)
         g_byte_array_remove_range(c->out, 0, n);
     }
     if (c) {
-        qemu_set_fd_handler(c->fd, z63_usbip_read,
+        bool pause_read = c->out->len >= Z63_USBIP_OUT_HIGHWATER;
+        qemu_set_fd_handler(c->fd, pause_read ? NULL : z63_usbip_read,
                             c->out->len ? z63_usbip_flush : NULL, h);
     }
+}
+
+static void z63_usbip_uvc_ret_submit(void *opaque, uint32_t seqnum,
+                                     int status, const uint8_t *data,
+                                     uint32_t actual, bool is_in)
+{
+    Z63UsbHost *h = opaque;
+    if (!h->conn || h->conn->state < Z63IP_URB) {
+        return;
+    }
+    uint8_t r[48] = { 0 };
+    uint32_t send_len = (is_in && !status && data) ? actual : 0;
+    stl_be_p(r, Z63_USBIP_RET_SUBMIT);
+    stl_be_p(r + 4, seqnum);
+    stl_be_p(r + 20, (uint32_t)status);
+    stl_be_p(r + 24, status ? 0 : actual);
+    if (!status && actual) {
+        if (is_in) {
+            h->bytes_in += actual;
+        } else {
+            h->bytes_out += actual;
+        }
+    }
+    z63_usbip_send2(h, r, sizeof(r), send_len ? data : NULL, send_len);
+}
+
+static void z63_usbip_uvc_ret_unlink(void *opaque, uint32_t seqnum,
+                                     int status)
+{
+    Z63UsbHost *h = opaque;
+    if (!h->conn || h->conn->state < Z63IP_URB) {
+        return;
+    }
+    uint8_t r[48] = { 0 };
+    stl_be_p(r, Z63_USBIP_RET_UNLINK);
+    stl_be_p(r + 4, seqnum);
+    stl_be_p(r + 20, (uint32_t)status);
+    z63_usbip_send(h, r, sizeof(r));
+}
+
+static void z63_usbip_device_from(const uint8_t *dev_desc,
+                                  const uint8_t *cfg_desc, uint8_t *d)
+{
+    memset(d, 0, Z63_USBIP_DEVICE_SIZE);
+    pstrcpy((char *)d, 256, "/sys/devices/platform/nikon-z63/usb1/1-1");
+    pstrcpy((char *)d + 256, 32, Z63_USBIP_BUSID);
+    stl_be_p(d + 288, 1);
+    stl_be_p(d + 292, 2);
+    stl_be_p(d + 296, 3);
+    stw_be_p(d + 300, lduw_le_p(dev_desc + 8));
+    stw_be_p(d + 302, lduw_le_p(dev_desc + 10));
+    stw_be_p(d + 304, lduw_le_p(dev_desc + 12));
+    d[306] = dev_desc[4];
+    d[307] = dev_desc[5];
+    d[308] = dev_desc[6];
+    d[309] = 0;
+    d[310] = dev_desc[17];
+    d[311] = cfg_desc[4];
 }
 
 /* The usbip_usb_device record: 312 bytes, big-endian. */
@@ -461,43 +556,50 @@ static void z63_usbip_device(Z63UsbHost *h, uint8_t *d)
     d[311] = h->cfg_desc[4];
 }
 
-static void z63_usbip_devlist(Z63UsbHost *h)
+static bool z63_usbip_devlist(Z63UsbHost *h)
 {
     g_autoptr(GByteArray) r = g_byte_array_new();
     uint8_t hdr[12], dev[Z63_USBIP_DEVICE_SIZE];
+    bool uvc_mode = h->uvc && h->uvc->enabled;
+    bool avail = uvc_mode ? z63_uvc_ready(h->uvc) : h->desc_valid;
+    const uint8_t *dd = uvc_mode ? z63_uvc_dev_desc : h->dev_desc;
+    const uint8_t *cd = uvc_mode ? z63_uvc_cfg_desc : h->cfg_desc;
+    unsigned clen = uvc_mode ? sizeof(z63_uvc_cfg_desc) : h->cfg_len;
 
     stw_be_p(hdr, Z63_USBIP_VERSION);
     stw_be_p(hdr + 2, Z63_USBIP_REP_DEVLIST);
     stl_be_p(hdr + 4, 0);
-    stl_be_p(hdr + 8, h->desc_valid ? 1 : 0);
+    stl_be_p(hdr + 8, avail ? 1 : 0);
     g_byte_array_append(r, hdr, sizeof(hdr));
-    if (h->desc_valid) {
-        z63_usbip_device(h, dev);
+    if (avail) {
+        z63_usbip_device_from(dd, cd, dev);
         g_byte_array_append(r, dev, sizeof(dev));
-        /* each interface, alternate setting 0: class, subclass, protocol */
-        for (unsigned o = 0; o + 9 <= h->cfg_len && h->cfg_desc[o];
-             o += h->cfg_desc[o]) {
-            if (h->cfg_desc[o + 1] == 4 && h->cfg_desc[o + 3] == 0) {
-                uint8_t i[4] = { h->cfg_desc[o + 5], h->cfg_desc[o + 6],
-                                 h->cfg_desc[o + 7], 0 };
-
-                g_byte_array_append(r, i, 4);
+        for (unsigned o = 0; o + 9 <= clen && cd[o]; o += cd[o]) {
+            if (cd[o + 1] == 4 && cd[o + 3] == 0) {
+                uint8_t iface[4] = { cd[o + 5], cd[o + 6], cd[o + 7], 0 };
+                g_byte_array_append(r, iface, 4);
             }
         }
     }
-    z63_usbip_send(h, r->data, r->len);
+    return z63_usbip_send(h, r->data, r->len);
 }
 
 static void z63_usbip_import(Z63UsbHost *h, const char *busid)
 {
     uint8_t r[8 + Z63_USBIP_DEVICE_SIZE];
-    bool ok = h->desc_valid && !strncmp(busid, Z63_USBIP_BUSID, 32);
+    bool uvc_mode = h->uvc && h->uvc->enabled;
+    bool avail = uvc_mode ? z63_uvc_ready(h->uvc) : h->desc_valid;
+    bool ok = avail && !strncmp(busid, Z63_USBIP_BUSID, 32);
 
     stw_be_p(r, Z63_USBIP_VERSION);
     stw_be_p(r + 2, Z63_USBIP_REP_IMPORT);
     stl_be_p(r + 4, ok ? 0 : 1);
     if (ok) {
-        z63_usbip_device(h, r + 8);
+        if (uvc_mode) {
+            z63_usbip_device_from(z63_uvc_dev_desc, z63_uvc_cfg_desc, r + 8);
+        } else {
+            z63_usbip_device(h, r + 8);
+        }
         h->conn->state = Z63IP_URB;
         error_report("Z63_USB: USB/IP client attached the camera");
     } else {
@@ -508,9 +610,26 @@ static void z63_usbip_import(Z63UsbHost *h, const char *busid)
     z63_usbip_send(h, r, ok ? sizeof(r) : 8);
 }
 
+static void z63_usbip_unaccount(Z63UsbHost *h, Z63UsbXfer *x)
+{
+    if (!x->accounted) {
+        return;
+    }
+    x->accounted = false;
+    if (h->queued_urbs > 0) {
+        h->queued_urbs--;
+    }
+    if (h->queued_bytes >= x->len) {
+        h->queued_bytes -= x->len;
+    } else {
+        h->queued_bytes = 0;
+    }
+}
+
 static void z63_usbip_ret_submit(Z63UsbHost *h, Z63UsbXfer *x)
 {
-    if (!x->orphan && h->conn && h->conn->state >= Z63IP_URB) {
+    if (!x->orphan && x->conn_gen == h->conn_gen &&
+        h->conn && h->conn->state >= Z63IP_URB) {
         uint8_t r[48] = { 0 };
         bool in = x->control ? x->in : (x->ep & 0x80);
         uint32_t data = in && !x->status ? x->actual : 0;
@@ -519,21 +638,49 @@ static void z63_usbip_ret_submit(Z63UsbHost *h, Z63UsbXfer *x)
         stl_be_p(r + 4, x->seqnum);
         stl_be_p(r + 20, (uint32_t)x->status);
         stl_be_p(r + 24, x->status ? 0 : x->actual);
-        g_byte_array_append(h->conn->out, r, sizeof(r));
-        if (data) {
-            g_byte_array_append(h->conn->out, x->data, data);
+        if (!x->status && x->actual) {
+            if (in) {
+                h->bytes_in += x->actual;
+            } else {
+                h->bytes_out += x->actual;
+            }
         }
-        z63_usbip_flush(h);
+        if (h->trace) {
+            error_report("Z63_USB: xfer ep=%02x %s status=%d actual=%u",
+                         x->ep, in ? "in" : "out", x->status, x->actual);
+        }
+        z63_usbip_send2(h, r, sizeof(r), data ? x->data : NULL, data);
     }
+    z63_usbip_unaccount(h, x);
     z63_usbhost_free(x);
 }
 
 static void z63_usbip_submit(Z63UsbHost *h, const uint8_t *hdr,
                              uint8_t *data, uint32_t len)
 {
+    if (h->uvc && h->uvc->enabled) {
+        h->submits++;
+        z63_uvc_usbip_submit(h->uvc, hdr, data, len);
+        return;
+    }
+    if (h->queued_urbs >= Z63_USBIP_MAX_URBS ||
+        (uint64_t)len > Z63_USBIP_MAX_QUEUED ||
+        h->queued_bytes > Z63_USBIP_MAX_QUEUED - (uint64_t)len) {
+        error_report("Z63_USB: USB/IP queued URB limit exceeded "
+                     "(%u urbs, %" PRIu64 " bytes), closing client",
+                     h->queued_urbs, h->queued_bytes);
+        g_free(data);
+        z63_usbip_close(h);
+        return;
+    }
     Z63UsbXfer *x = g_new0(Z63UsbXfer, 1);
     uint32_t dir = ldl_be_p(hdr + 12), ep = ldl_be_p(hdr + 16);
 
+    x->accounted = true;
+    x->from_usbip = true;
+    x->conn_gen = h->conn_gen;
+    h->queued_urbs++;
+    h->queued_bytes += len;
     x->seqnum = ldl_be_p(hdr + 4);
     x->control = (ep & 0x0f) == 0;
     x->len = len;
@@ -548,11 +695,19 @@ static void z63_usbip_submit(Z63UsbHost *h, const uint8_t *hdr,
     }
     x->done = z63_usbip_ret_submit;
     h->submits++;
+    if (h->trace) {
+        error_report("Z63_USB: submit ep=%02x %s len=%u", x->ep,
+                     x->in ? "in" : "out", x->len);
+    }
     z63_usbhost_submit(h, x);
 }
 
 static void z63_usbip_unlink(Z63UsbHost *h, const uint8_t *hdr)
 {
+    if (h->uvc && h->uvc->enabled) {
+        z63_uvc_usbip_unlink(h->uvc, hdr);
+        return;
+    }
     uint32_t seq = ldl_be_p(hdr + 4), victim = ldl_be_p(hdr + 20);
     uint8_t r[48] = { 0 };
     int status = 0;
@@ -561,7 +716,7 @@ static void z63_usbip_unlink(Z63UsbHost *h, const uint8_t *hdr)
         Z63UsbXfer *x, *head = QTAILQ_FIRST(&h->pipe[i].q);
 
         QTAILQ_FOREACH(x, &h->pipe[i].q, link) {
-            if (x->seqnum != victim || x->orphan) {
+            if (!x->from_usbip || x->seqnum != victim || x->orphan) {
                 continue;
             }
             status = -ECONNRESET;
@@ -572,7 +727,8 @@ static void z63_usbip_unlink(Z63UsbHost *h, const uint8_t *hdr)
                 bool was_head = x == head;
 
                 QTAILQ_REMOVE(&h->pipe[i].q, x, link);
-                    z63_usbhost_free(x);
+                z63_usbip_unaccount(h, x);
+                z63_usbhost_free(x);
                 if (was_head) {
                     h->pipe[i].waiting = !QTAILQ_EMPTY(&h->pipe[i].q);
                     qemu_bh_schedule(h->kick_bh);
@@ -602,13 +758,33 @@ static void z63_usbip_close(Z63UsbHost *h)
     g_free(c->body);
     g_free(c);
     h->conn = NULL;
+    h->conn_gen++;
+    if (h->uvc) {
+        z63_uvc_usbip_close(h->uvc);
+    }
     for (unsigned i = 0; i < Z63_USBHOST_PIPES; i++) {
-        Z63UsbXfer *x;
+        Z63UsbXfer *x, *next, *head = QTAILQ_FIRST(&h->pipe[i].q);
+        bool removed_head = false;
 
-        QTAILQ_FOREACH(x, &h->pipe[i].q, link) {
-            if (x->seqnum) {
+        QTAILQ_FOREACH_SAFE(x, &h->pipe[i].q, link, next) {
+            if (!x->from_usbip) {
+                continue;
+            }
+            if (x != head || x->phase == Z63X_SETUP ||
+                (x->phase == Z63X_BULK && !x->actual)) {
+                if (x == head) {
+                    removed_head = true;
+                }
+                QTAILQ_REMOVE(&h->pipe[i].q, x, link);
+                z63_usbip_unaccount(h, x);
+                z63_usbhost_free(x);
+            } else {
                 x->orphan = true;
             }
+        }
+        if (removed_head) {
+            h->pipe[i].waiting = !QTAILQ_EMPTY(&h->pipe[i].q);
+            qemu_bh_schedule(h->kick_bh);
         }
     }
     error_report("Z63_USB: USB/IP client gone");
@@ -619,9 +795,9 @@ static void z63_usbip_close(Z63UsbHost *h)
 static void z63_usbip_read(void *opaque)
 {
     Z63UsbHost *h = opaque;
-    Z63UsbIpConn *c = h->conn;
+    Z63UsbIpConn *c;
 
-    while (c) {
+    while ((c = h->conn) != NULL) {
         uint8_t *dst = c->state == Z63IP_DATA ? c->body + c->have
                                               : c->hdr + c->have;
         ssize_t n = recv(c->fd, dst, c->need - c->have, 0);
@@ -643,8 +819,10 @@ static void z63_usbip_read(void *opaque)
             uint16_t code = lduw_be_p(c->hdr + 2);
 
             if (code == Z63_USBIP_REQ_DEVLIST) {
-                z63_usbip_devlist(h);
                 c->need = 8;
+                if (!z63_usbip_devlist(h)) {
+                    return;
+                }
             } else if (code == Z63_USBIP_REQ_IMPORT) {
                 c->state = Z63IP_BUSID;
                 c->need = 32;
@@ -680,6 +858,15 @@ static void z63_usbip_read(void *opaque)
                     return;
                 }
                 if (dir == 0 && len > 0) {
+                    if (!(h->uvc && h->uvc->enabled) &&
+                        (h->queued_urbs >= Z63_USBIP_MAX_URBS ||
+                         (uint64_t)len > Z63_USBIP_MAX_QUEUED ||
+                         h->queued_bytes > Z63_USBIP_MAX_QUEUED - (uint64_t)len)) {
+                        error_report("Z63_USB: USB/IP OUT payload exceeds "
+                                     "queued budget, closing client");
+                        z63_usbip_close(h);
+                        return;
+                    }
                     c->body = g_malloc(len);
                     c->body_len = len;
                     c->need = len;
@@ -771,6 +958,7 @@ static void z63_usbhost_init(Z63UsbHost *h, Z63Dwc3 *ctl, const char *addr,
                              Error **errp)
 {
     h->ctl = ctl;
+    h->trace = getenv("Z63_USB_TRACE") != NULL;
     for (unsigned i = 0; i < Z63_USBHOST_PIPES; i++) {
         QTAILQ_INIT(&h->pipe[i].q);
     }

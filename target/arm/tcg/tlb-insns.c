@@ -314,13 +314,157 @@ static int vae2_tlbbits(CPUARMState *env, uint64_t addr)
     return tlbbits_for_regime(env, mmu_idx, addr);
 }
 
+typedef struct ARMTlbiPeerCtx {
+    bool has_va;
+    uint64_t pageaddr;
+} ARMTlbiPeerCtx;
+
+static bool arm_tlbi_peer_needs_flush(CPUState *src, CPUState *dst, void *opaque)
+{
+    const ARMTlbiPeerCtx *ctx = opaque;
+    ARMCPU *dcpu = ARM_CPU(dst);
+    CPUARMState *denv = &dcpu->env;
+
+    if (dst == src) {
+        return false;
+    }
+    if (!arm_feature(denv, ARM_FEATURE_AARCH64)) {
+        return false;
+    }
+    if (qatomic_read(&dcpu->power_state) == PSCI_OFF) {
+        return false;
+    }
+    /* ARMv8 D5.10.2: EL1&0 TLBI only affects peers in the same Security state
+     * (SCR_EL3.{NS,NSE}); scr_write() flushes EL1&0 TLBs on state transition. */
+    {
+        CPUARMState *senv = &ARM_CPU(src)->env;
+        if (arm_feature(senv, ARM_FEATURE_EL3) && arm_feature(denv, ARM_FEATURE_EL3)) {
+            uint64_t s_sec = qatomic_read(&senv->cp15.scr_el3) & (SCR_NS | SCR_NSE);
+            uint64_t d_sec = qatomic_read(&denv->cp15.scr_el3) & (SCR_NS | SCR_NSE);
+            if (s_sec != d_sec) {
+                return false;
+            }
+        }
+    }
+    uint64_t hcr = qatomic_read(&denv->cp15.hcr_el2);
+    if (!(qatomic_read(&denv->cp15.sctlr_el[1]) & SCTLR_M) &&
+        !(qatomic_read(&denv->cp15.sctlr_el[2]) & SCTLR_M) &&
+        !(hcr & HCR_VM)) {
+        return false;
+    }
+    if (ctx && ctx->has_va && !(hcr & HCR_E2H)) {
+        uint64_t tcr = qatomic_read(&denv->cp15.tcr_el[1]);
+        if ((ctx->pageaddr >> 55) & 1) {
+            if (tcr & (1ULL << 23)) { /* TCR_EL1.EPD1 */
+                return false;
+            }
+        } else {
+            if (tcr & (1ULL << 7)) { /* TCR_EL1.EPD0 */
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool arm_tlbi_has_eligible_peer(CPUState *src, const ARMTlbiPeerCtx *ctx)
+{
+    CPUState *dst;
+
+    smp_mb();
+    CPU_FOREACH(dst) {
+        if (arm_tlbi_peer_needs_flush(src, dst, (void *)ctx)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * env->tlbi_batch_pending bitmask:
+ *   bit 0 (1U): buffered TLBI *E1IS entries waiting to be dispatched to peers
+ *   bit 1 (2U): async peer flushes already queued, still awaiting DSB/ISB/ERET sync
+ */
+bool arm_tlbi_flush_batch(CPUARMState *env, bool want_sync)
+{
+    CPUState *cs = env_cpu(env);
+    uint32_t pending = env->tlbi_batch_pending;
+    uint32_t count = env->tlbi_batch_count;
+    uint16_t full_mask = env->tlbi_batch_full_mask;
+    bool prior_async = (pending & 2U) != 0;
+    bool queued_peer = false;
+
+    if (!pending) {
+        return false;
+    }
+    env->tlbi_batch_count = 0;
+    env->tlbi_batch_full_mask = 0;
+
+    if (full_mask || count > 0) {
+        smp_mb();
+        if (full_mask) {
+            ARMTlbiPeerCtx ctx = { .has_va = false, .pageaddr = 0 };
+            if (want_sync && !prior_async) {
+                env->tlbi_batch_pending = 0;
+                return tlb_flush_by_mmuidx_filtered_synced(
+                    cs, full_mask, arm_tlbi_peer_needs_flush, &ctx, false);
+            }
+            queued_peer = tlb_flush_range_by_mmuidx_filtered_async(
+                cs, 0, TARGET_PAGE_SIZE, full_mask, 0,
+                arm_tlbi_peer_needs_flush, &ctx);
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                ARMTlbiPeerCtx ctx = {
+                    .has_va = true,
+                    .pageaddr = env->tlbi_batch[i].addr,
+                };
+                if (tlb_flush_range_by_mmuidx_filtered_async(
+                        cs, env->tlbi_batch[i].addr, env->tlbi_batch[i].len,
+                        env->tlbi_batch[i].mask, env->tlbi_batch[i].bits,
+                        arm_tlbi_peer_needs_flush, &ctx)) {
+                    queued_peer = true;
+                }
+            }
+        }
+    }
+
+    if (want_sync) {
+        env->tlbi_batch_pending = 0;
+        if (queued_peer || prior_async) {
+            tlb_flush_sync_barrier(cs);
+            return true;
+        }
+        return false;
+    }
+
+    env->tlbi_batch_pending = (queued_peer || prior_async) ? 2U : 0;
+    return false;
+}
+
 static void tlbi_aa64_vmalle1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                       uint64_t value)
 {
     CPUState *cs = env_cpu(env);
     int mask = vae1_tlbmask(env);
+    ARMTlbiPeerCtx ctx = { .has_va = false, .pageaddr = 0 };
+    bool prior_async = (env->tlbi_batch_pending & 2U) != 0;
 
-    tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
+    if (env->tlbi_batch_pending) {
+        mask |= env->tlbi_batch_full_mask;
+        for (uint32_t i = 0; i < env->tlbi_batch_count; i++) {
+            mask |= env->tlbi_batch[i].mask;
+        }
+        env->tlbi_batch_pending = 0;
+        env->tlbi_batch_count = 0;
+        env->tlbi_batch_full_mask = 0;
+    }
+    smp_mb();
+    bool synced = tlb_flush_by_mmuidx_filtered_synced(
+        cs, mask, arm_tlbi_peer_needs_flush, &ctx, true);
+    if (prior_async && !synced) {
+        /* Earlier async peer flushes still need a DSB/ISB/ERET sync barrier. */
+        env->tlbi_batch_pending = 2U;
+    }
 }
 
 static void tlbi_aa64_vmalle1_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -438,8 +582,59 @@ static void tlbi_aa64_vae1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     int mask = vae1_tlbmask(env);
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
     int bits = vae1_tlbbits(env, pageaddr);
+    ARMTlbiPeerCtx ctx = { .has_va = true, .pageaddr = pageaddr };
 
-    tlb_flush_page_bits_by_mmuidx_all_cpus_synced(cs, pageaddr, mask, bits);
+    /* Always invalidate the issuing CPU's TLB immediately. */
+    tlb_flush_page_bits_by_mmuidx(cs, pageaddr, mask, bits);
+
+    /* Skip cross-CPU broadcast entirely when no peer can hold this mapping. */
+    if (!arm_tlbi_has_eligible_peer(cs, &ctx)) {
+        return;
+    }
+
+    /* Per ARMv8 D5.10.2, remote TLBI completion is guaranteed at DSB.
+     * Coalesce contiguous pages so loop flushes emit a single range sync. */
+    if (env->tlbi_batch_full_mask) {
+        env->tlbi_batch_full_mask |= mask;
+        env->tlbi_batch_pending |= 1U;
+        return;
+    }
+    uint64_t aligned = pageaddr & TARGET_PAGE_MASK;
+    uint32_t count = env->tlbi_batch_count;
+    if (count > 0) {
+        typeof(env->tlbi_batch[0]) *last = &env->tlbi_batch[count - 1];
+        if (last->mask == mask && last->bits == bits &&
+            ((last->addr ^ aligned) >> 55) == 0 &&
+            last->len <= (1ULL << 30)) {
+            if (last->addr <= UINT64_MAX - last->len &&
+                last->addr + last->len == aligned) {
+                last->len += TARGET_PAGE_SIZE;
+                env->tlbi_batch_pending |= 1U;
+                return;
+            }
+            if (aligned <= UINT64_MAX - TARGET_PAGE_SIZE &&
+                aligned + TARGET_PAGE_SIZE == last->addr) {
+                last->addr = aligned;
+                last->len += TARGET_PAGE_SIZE;
+                env->tlbi_batch_pending |= 1U;
+                return;
+            }
+        }
+    }
+    if (count < ARRAY_SIZE(env->tlbi_batch)) {
+        env->tlbi_batch[count].addr = aligned;
+        env->tlbi_batch[count].len = TARGET_PAGE_SIZE;
+        env->tlbi_batch[count].mask = mask;
+        env->tlbi_batch[count].bits = bits;
+        env->tlbi_batch_count = count + 1;
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            env->tlbi_batch_full_mask |= env->tlbi_batch[i].mask;
+        }
+        env->tlbi_batch_full_mask |= mask;
+        env->tlbi_batch_count = 0;
+    }
+    env->tlbi_batch_pending |= 1U;
 }
 
 static void tlbi_aa64_vae1_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -640,7 +835,7 @@ static const ARMCPRegInfo tlbi_v8_cp_reginfo[] = {
     { .name = "TLBI_VAE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 1,
       .access = PL1_W, .accessfn = access_ttlbis,
-      .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+      .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS | ARM_CP_SUPPRESS_TB_END,
       .fgt = FGT_TLBIVAE1IS,
       .writefn = tlbi_aa64_vae1is_write },
     { .name = "TLBI_ASIDE1IS", .state = ARM_CP_STATE_AA64,
@@ -652,19 +847,19 @@ static const ARMCPRegInfo tlbi_v8_cp_reginfo[] = {
     { .name = "TLBI_VAAE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 3,
       .access = PL1_W, .accessfn = access_ttlbis,
-      .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+      .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS | ARM_CP_SUPPRESS_TB_END,
       .fgt = FGT_TLBIVAAE1IS,
       .writefn = tlbi_aa64_vae1is_write },
     { .name = "TLBI_VALE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 5,
       .access = PL1_W, .accessfn = access_ttlbis,
-      .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+      .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS | ARM_CP_SUPPRESS_TB_END,
       .fgt = FGT_TLBIVALE1IS,
       .writefn = tlbi_aa64_vae1is_write },
     { .name = "TLBI_VAALE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 7,
       .access = PL1_W, .accessfn = access_ttlbis,
-      .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+      .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS | ARM_CP_SUPPRESS_TB_END,
       .fgt = FGT_TLBIVAALE1IS,
       .writefn = tlbi_aa64_vae1is_write },
     { .name = "TLBI_VMALLE1", .state = ARM_CP_STATE_AA64,

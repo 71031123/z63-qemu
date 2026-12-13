@@ -143,21 +143,31 @@ static void z63_sio_dma_pump(Z63Sio *s, unsigned inst)
     Z63SioPio *p = &s->pio[inst];
     unsigned received = p->received, sent = p->sent;
 
-    while (p->rx_queued && p->received < p->units) {
-        uint8_t b[2] = { p->rx[p->rx_head], p->rx[p->rx_head] >> 8 };
-
-        cpu_physical_memory_write(p->dst + 2 * p->received, b, 2);
-        p->rx_head = (p->rx_head + 1) % Z63_SIO_FIFO;
-        p->rx_queued--;
-        p->received++;
+    if (p->rx_queued && p->received < p->units) {
+        uint8_t buf[Z63_SIO_FIFO * 2];
+        unsigned n = MIN(p->rx_queued, p->units - p->received);
+        hwaddr dst_addr = p->dst + (hwaddr)p->received * 2;
+        for (unsigned i = 0; i < n; i++) {
+            uint16_t v = p->rx[p->rx_head];
+            buf[i * 2] = (uint8_t)(v & 0xffu);
+            buf[i * 2 + 1] = (uint8_t)(v >> 8);
+            p->rx_head = (p->rx_head + 1) % Z63_SIO_FIFO;
+        }
+        cpu_physical_memory_write(dst_addr, buf, (size_t)n * 2);
+        p->rx_queued -= n;
+        p->received += n;
     }
-    while (p->tx_queued < Z63_SIO_FIFO && p->sent < p->units) {
-        uint8_t b[2];
-
-        cpu_physical_memory_read(p->src + 2 * p->sent, b, 2);
-        p->tx[(p->tx_head + p->tx_queued) % Z63_SIO_FIFO] = b[0] | (b[1] << 8);
-        p->tx_queued++;
-        p->sent++;
+    if (p->tx_queued < Z63_SIO_FIFO && p->sent < p->units) {
+        uint8_t buf[Z63_SIO_FIFO * 2];
+        unsigned n = MIN((unsigned)(Z63_SIO_FIFO - p->tx_queued),
+                         p->units - p->sent);
+        cpu_physical_memory_read(p->src + (hwaddr)p->sent * 2, buf, (size_t)n * 2);
+        for (unsigned i = 0; i < n; i++) {
+            p->tx[(p->tx_head + p->tx_queued) % Z63_SIO_FIFO] =
+                (uint16_t)buf[i * 2] | ((uint16_t)buf[i * 2 + 1] << 8);
+            p->tx_queued++;
+        }
+        p->sent += n;
     }
     if (p->sent != sent) {
         z63_hdmac_progress(s->hdmac, p->txch, p->units - p->sent);
@@ -208,10 +218,16 @@ static void z63_sio_kick(Z63Sio *s, unsigned inst)
         s->kick[inst](s->kick_opaque[inst], inst);
     } else if (!s->idle_reported[inst]) {
         s->idle_reported[inst] = true;
+        /* DECLARED: an instance with no peer keeps its words -- that is what
+         * an unclocked slave does -- and says so once per instance. The vCPU
+         * is part of the report because the pc is not self-explanatory:
+         * this image's Linux runs at 0xffff... and its RTOS at 0x40..., and
+         * an instance can be reached from either. */
         error_report("Z63_SIO: instance %u has TX words and no peer to clock "
                      "them; the transfer waits (first word 0x%x, pc=0x%"
-                     PRIx64 "); see nikon-z63-sio.h", inst,
-                     s->pio[inst].tx[s->pio[inst].tx_head], z63_current_pc());
+                     PRIx64 ", cpu=%u); see nikon-z63-sio.h", inst,
+                     s->pio[inst].tx[s->pio[inst].tx_head], z63_current_pc(),
+                     z63_current_cpu_index());
     }
 }
 
@@ -341,10 +357,17 @@ static uint16_t z63_sio_sink_word(void *opaque, unsigned inst, uint16_t out)
     Z63Sio *s = opaque;
     unsigned n = s->sink_words[inst]++;
 
-    if (n < Z63_SIO_SINK_LOG) {
-        error_report("Z63_SIO: sink %u word %u: 0x%03x", inst, n, out);
-    } else if (n == Z63_SIO_SINK_LOG) {
-        error_report("Z63_SIO: sink %u: further words not logged", inst);
+    static int sio_trace = -1;
+    if (sio_trace < 0) {
+        const char *e = getenv("Z63_TRACE_MCU");
+        sio_trace = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    if (sio_trace) {
+        if (n < Z63_SIO_SINK_LOG) {
+            error_report("Z63_SIO: sink %u word %u: 0x%03x", inst, n, out);
+        } else if (n == Z63_SIO_SINK_LOG) {
+            error_report("Z63_SIO: sink %u: further words not logged", inst);
+        }
     }
     return 0;
 }

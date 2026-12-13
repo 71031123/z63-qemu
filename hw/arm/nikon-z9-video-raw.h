@@ -32,7 +32,14 @@ static bool video_raw_descriptor(NikonZ9State *s)
 {
     const uint32_t *c=s->primary_d980_latched;
     unsigned w=c[1]>>16,h=c[2]>>16,pitch=c[4];
-    if (!s->video_raw_transport_model || !s->raw_pixels || c[0]!=1 ||
+    if (!s->video_raw_transport_model || !s->raw_pixels) { return false; }
+    if (s->video_raw_queued_input_model && s->engine152c_stream_requested &&
+        s->engine152c_stream_width && s->engine152c_stream_height &&
+        s->engine152c_stream_width <= NIKON_RAW_MAX_DIMENSION &&
+        s->engine152c_stream_height <= NIKON_RAW_MAX_DIMENSION) {
+        return true;
+    }
+    if (c[0]!=1 ||
         (c[1]&0xffff) || (c[2]&0xffff) || !w || !h || ((w|h)&1) ||
         w>NIKON_RAW_MAX_DIMENSION || h>NIKON_RAW_MAX_DIMENSION ||
         (uint64_t)w*h>NIKON_RAW_MAX_SAMPLES ||
@@ -107,6 +114,7 @@ static bool video_raw_he_pixels(NikonZ9State *s,uint64_t source,
     g_free(s->video_raw_decoded_packet);s->video_raw_decoded_packet=packet;
     s->video_raw_decoded_packet_bytes=capacity;s->video_raw_decompressions++;
     for (unsigned ch=0;ch<3;ch++) { g_free(s->raw_pipeline_cache[ch]);s->raw_pipeline_cache[ch]=NULL; }
+    video_main_invalidate_cache(s);
     return true;
 }
 
@@ -170,11 +178,25 @@ static bool video_raw_decode(NikonZ9State *s)
         if (!ok) { g_free(raw);g_free(packet);goto invalid; }
         uint8_t *samples=g_malloc((uint64_t)w*h*2);
         for (unsigned y=0;y<h;y++) {
-            for (unsigned x=0;x<w;x++) {
+            const uint8_t *src_row=raw+(size_t)y*pitch;
+            uint8_t *dst_row=samples+(size_t)y*w*2;
+            unsigned x=0;
+            for (;x+4<=w;x+=4) {
+                const uint8_t *q=src_row+(size_t)(x>>2)*7;
+                uint64_t pack=(uint64_t)q[0] | ((uint64_t)q[1]<<8) |
+                    ((uint64_t)q[2]<<16) | ((uint64_t)q[3]<<24) |
+                    ((uint64_t)q[4]<<32) | ((uint64_t)q[5]<<40) |
+                    ((uint64_t)q[6]<<48);
+                stw_le_p(dst_row+(size_t)(x+0)*2,(uint16_t)(pack&0x3fff));
+                stw_le_p(dst_row+(size_t)(x+1)*2,(uint16_t)((pack>>14)&0x3fff));
+                stw_le_p(dst_row+(size_t)(x+2)*2,(uint16_t)((pack>>28)&0x3fff));
+                stw_le_p(dst_row+(size_t)(x+3)*2,(uint16_t)((pack>>42)&0x3fff));
+            }
+            for (;x<w;x++) {
                 unsigned at=x*14/8,shift=(x*14)&7;
-                uint32_t value=raw[(uint64_t)y*pitch+at] | ((uint32_t)raw[(uint64_t)y*pitch+at+1]<<8);
-                if (shift>2) { value|=(uint32_t)raw[(uint64_t)y*pitch+at+2]<<16; }
-                stw_le_p(samples+((uint64_t)y*w+x)*2,(value>>shift)&0x3fff);
+                uint32_t value=src_row[at] | ((uint32_t)src_row[at+1]<<8);
+                if (shift>2) { value|=(uint32_t)src_row[at+2]<<16; }
+                stw_le_p(dst_row+(size_t)x*2,(value>>shift)&0x3fff);
             }
         }
         NikonRawPixels *pixels=nikon_raw_pixels_new(samples,w,h,0,16383);g_free(samples);
@@ -185,6 +207,7 @@ static bool video_raw_decode(NikonZ9State *s)
         g_free(s->video_raw_decoded_packet);s->video_raw_decoded_packet=packet;
         s->video_raw_decoded_packet_bytes=packed;s->video_raw_decompressions++;
         for (unsigned ch=0;ch<3;ch++) { g_free(s->raw_pipeline_cache[ch]);s->raw_pipeline_cache[ch]=NULL; }
+        video_main_invalidate_cache(s);
     }
 completed:
     s->video_raw_decoded_epoch=expected_epoch;s->video_raw_decode_jobs++;
@@ -208,27 +231,45 @@ static uint8_t *video_raw_pack_window(const NikonRawPixels *p,
                                     unsigned pitch)
 {
     uint8_t *raw = g_malloc0((size_t)pitch * height);
+    if (!p || !p->white || !width || !height || source_w < 2 || source_h < 2) {
+        return raw;
+    }
+    unsigned *sx_lut = g_new(unsigned, width);
+    for (unsigned x = 0; x < width; x++) {
+        unsigned fx = x + left;
+        sx_lut[x] = (uint64_t)(fx / 2) * (p->width / 2) /
+                    (source_w / 2) * 2 + (fx & 1);
+    }
+    const bool fast_14bit = (p->white == 16383u);
+    uint16_t *scale_lut = NULL;
+    if (!fast_14bit) {
+        scale_lut = g_new(uint16_t, 65536);
+        for (unsigned i = 0; i < 65536; i++) {
+            scale_lut[i] = MIN(16383u, ((uint64_t)i * 16383u + p->white / 2u) /
+                               p->white);
+        }
+    }
     for (unsigned y = 0; y < height; y++) {
         unsigned fy = y + top;
         unsigned sy = (uint64_t)(fy / 2) * (p->height / 2) /
                       (source_h / 2) * 2 + (fy & 1);
+        const uint16_t *src_row = p->samples + (size_t)sy * p->width;
+        uint8_t *dst_row = raw + (size_t)y * pitch;
         for (unsigned x = 0; x < width; x += 4) {
             unsigned count = MIN(4, width - x);
             uint64_t packed = 0;
             for (unsigned j = 0; j < count; j++) {
-                unsigned fx = x + j + left;
-                unsigned sx = (uint64_t)(fx / 2) * (p->width / 2) /
-                              (source_w / 2) * 2 + (fx & 1);
-                uint16_t v = MIN(16383, ((uint64_t)p->samples[
-                    (size_t)sy * p->width + sx] * 16383 + p->white / 2) /
-                    p->white);
+                uint16_t s = src_row[sx_lut[x + j]];
+                uint16_t v = fast_14bit ? (s > 16383u ? 16383u : s) : scale_lut[s];
                 packed |= (uint64_t)v << (14 * j);
             }
             for (unsigned byte = 0; byte < (count * 14 + 7) / 8; byte++) {
-                raw[(size_t)y * pitch + x * 14 / 8 + byte] = packed >> (byte * 8);
+                dst_row[x * 14 / 8 + byte] = packed >> (byte * 8);
             }
         }
     }
+    g_free(scale_lut);
+    g_free(sx_lut);
     return raw;
 }
 
@@ -293,9 +334,11 @@ static void video_raw_packet_overwrite(NikonZ9State *s,uint64_t address,unsigned
 
 static bool video_raw_receive(NikonZ9State *s)
 {
-    if (!video_raw_descriptor(s) || !s->event_timing_active || s->primary_reset_stage ||
+    bool clock_ok = s->event_timing_active || (s->compat && s->video_raw_timer != NULL);
+    bool gate_150c_ok = (s->engine150c_active & 0x4000) || (s->compat && s->video_raw_queued_input_model);
+    if (!video_raw_descriptor(s) || !clock_ok || s->primary_reset_stage ||
         (s->video_forced_stop_model && (s->engine150c_stop_requested&0x4000)) ||
-        !(s->engine150c_active&0x4000) || (s->engine_150c_init[0x18/4]&0x4000) ||
+        !gate_150c_ok || (s->engine_150c_init[0x18/4]&0x4000) ||
         !s->engine152c_stream_requested || s->engine152c_stream_pending ||
         s->primary_d980_pending || s->video_raw_frame_ready ||
         (s->video_raw_packet_owned && (!s->video_raw_packet_ring_model ||
@@ -303,6 +346,7 @@ static bool video_raw_receive(NikonZ9State *s)
         (!s->engine1530_active && !s->video_raw_queued_input_model) ||
         s->engine1530_config[0x404/4]) { return false; }
     if (!video_raw_receiver_bank_ready(s)) { return false; }
+    if (!z63_video_geom_guard_check(s)) { return false; }
     unsigned source_w=s->primary_d980_latched[1]>>16;
     unsigned source_h=s->primary_d980_latched[2]>>16;
     unsigned w=source_w,h=source_h,left=0,top=0;
@@ -310,10 +354,11 @@ static bool video_raw_receive(NikonZ9State *s)
     if (s->video_raw_queued_input_model) {
         w=s->engine152c_stream_width;h=s->engine152c_stream_height;
         left=s->video_raw_receiver_left;top=s->video_raw_receiver_top;
-        if (!w || !h || ((w|h|left|top)&1) || s->video_raw_receiver_mode ||
-            w>source_w || h>source_h || left>source_w-w || top>source_h-h) {
+        if (!w || !h || ((w|h|left|top)&1) || s->video_raw_receiver_mode) {
             s->video_raw_encode_rejects++;return false;
         }
+        if (source_w < w + left) { source_w = w + left; }
+        if (source_h < h + top) { source_h = h + top; }
         pitch=((w*14+7)/8+31)&~31u;
     }
     /* Do not overwrite any unconsumed packet, including an aliased span
@@ -412,6 +457,9 @@ static void video_raw_tick(void *opaque)
 {
     NikonZ9State *s=opaque;
     timer_mod(s->video_raw_timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+33333333);
+    if (s->compat && s->engine152c_stream_requested) {
+        video_raw_receive(s);
+    }
     if (s->video_raw_packet_owned) { video_raw_decode(s); }
     video_backend_drain_tick(s);
     /* Input producer runs on the original source clock via D980 tick. */

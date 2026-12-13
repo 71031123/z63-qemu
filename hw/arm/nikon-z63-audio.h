@@ -68,10 +68,13 @@ typedef struct Z63Audio {
     QEMUTimer *timer;
     bool attached;
     bool selected;                   /* chip select low */
+    bool trace;                      /* Z63_AUDIO_TRACE=1 logs all accesses */
     Z63AudioState state;
     uint16_t reg;
+    uint16_t last_reg;
+    uint16_t last_val;
     uint16_t regs[Z63_AUDIO_REGS];
-    uint64_t writes, reads, stray;
+    uint64_t cs_edges, writes, reads, stray;
 } Z63Audio;
 
 static void z63_audio_log(Z63Audio *a, const char *what, uint16_t reg,
@@ -79,10 +82,11 @@ static void z63_audio_log(Z63Audio *a, const char *what, uint16_t reg,
 {
     uint64_t n = a->writes + a->reads;
 
-    if (n <= Z63_AUDIO_LOG) {
+    if (a->trace || n <= Z63_AUDIO_LOG) {
         error_report("Z63_AUDIO: %s reg 0x%04x = 0x%04x%s", what, reg, value,
-                     n == Z63_AUDIO_LOG ? " (further accesses not logged)"
-                                        : "");
+                     (!a->trace && n == Z63_AUDIO_LOG)
+                         ? " (further accesses not logged)"
+                         : "");
     }
 }
 
@@ -102,12 +106,16 @@ static uint16_t z63_audio_word(void *opaque, unsigned inst, uint16_t out)
         break;
     case Z63_AUDIO_WRITE:
         a->regs[a->reg] = out;
+        a->last_reg = a->reg;
+        a->last_val = out;
         a->writes++;
         z63_audio_log(a, "write", a->reg, out);
         a->state = Z63_AUDIO_DONE;
         break;
     case Z63_AUDIO_READ:
         in = a->regs[a->reg];
+        a->last_reg = a->reg;
+        a->last_val = in;
         a->reads++;
         z63_audio_log(a, "read", a->reg, in);
         a->state = Z63_AUDIO_DONE;
@@ -154,6 +162,7 @@ static void z63_audio_cs(Z63Audio *a, uint16_t port_word)
     }
     a->selected = selected;
     if (selected) {
+        a->cs_edges++;
         a->state = Z63_AUDIO_ADDR;
     }
 }
@@ -170,6 +179,7 @@ static void z63_audio_init(Z63Audio *a, Z63Sio *sio, bool attach)
         exit(1);
     }
     a->attached = true;
+    a->trace = getenv("Z63_AUDIO_TRACE") != NULL;
     a->state = Z63_AUDIO_DONE;          /* until the first chip select */
     a->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_audio_clock, a);
     sio->kick[Z63_AUDIO_SIO_INST] = z63_audio_kick;
@@ -178,6 +188,23 @@ static void z63_audio_init(Z63Audio *a, Z63Sio *sio, bool attach)
                  "chip select GPIO port %u bit %u (declared: starts at zero; "
                  "see nikon-z63-audio.h, -machine audio-codec=)",
                  Z63_AUDIO_SIO_INST, Z63_AUDIO_CS_PORT, Z63_AUDIO_CS_BIT);
+}
+
+static void z63_audio_reset(Z63Audio *a)
+{
+    if (!a || !a->attached) {
+        return;
+    }
+    if (a->timer) {
+        timer_del(a->timer);
+    }
+    memset(a->regs, 0, sizeof(a->regs));
+    a->selected = false;
+    a->state = Z63_AUDIO_DONE;
+    a->reg = 0;
+    a->last_reg = 0;
+    a->last_val = 0;
+    a->cs_edges = a->writes = a->reads = a->stray = 0;
 }
 
 #endif /* HW_ARM_NIKON_Z63_AUDIO_H */

@@ -852,6 +852,101 @@ void tlb_flush_page_bits_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
                                               idxmap, bits);
 }
 
+static void tlb_flush_noop_sync_cb(CPUState *cpu, run_on_cpu_data data)
+{
+    (void)cpu;
+    (void)data;
+}
+
+void tlb_flush_sync_barrier(CPUState *src_cpu)
+{
+    async_safe_run_on_cpu(src_cpu, tlb_flush_noop_sync_cb, RUN_ON_CPU_NULL);
+}
+
+bool tlb_flush_by_mmuidx_filtered_synced(CPUState *src_cpu,
+                                         MMUIdxMap idxmap,
+                                         TLBFlushPeerFilter filter,
+                                         void *opaque,
+                                         bool flush_src)
+{
+    const run_on_cpu_func fn = tlb_flush_by_mmuidx_async_work;
+    CPUState *dst_cpu;
+    bool queued_peer = false;
+
+    CPU_FOREACH(dst_cpu) {
+        if (dst_cpu != src_cpu && (!filter || filter(src_cpu, dst_cpu, opaque))) {
+            async_run_on_cpu(dst_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+            queued_peer = true;
+        }
+    }
+
+    if (!queued_peer) {
+        if (flush_src) {
+            tlb_flush_by_mmuidx(src_cpu, idxmap);
+        }
+        return false;
+    }
+
+    if (flush_src) {
+        async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+    } else {
+        tlb_flush_sync_barrier(src_cpu);
+    }
+    return true;
+}
+
+bool tlb_flush_range_by_mmuidx_filtered_async(CPUState *src_cpu,
+                                              vaddr addr,
+                                              vaddr len,
+                                              MMUIdxMap idxmap,
+                                              unsigned bits,
+                                              TLBFlushPeerFilter filter,
+                                              void *opaque)
+{
+    CPUState *dst_cpu;
+    bool queued_peer = false;
+
+    if (bits < TARGET_PAGE_BITS) {
+        CPU_FOREACH(dst_cpu) {
+            if (dst_cpu != src_cpu && (!filter || filter(src_cpu, dst_cpu, opaque))) {
+                async_run_on_cpu(dst_cpu, tlb_flush_by_mmuidx_async_work,
+                                 RUN_ON_CPU_HOST_INT(idxmap));
+                queued_peer = true;
+            }
+        }
+        return queued_peer;
+    }
+
+    if (len <= TARGET_PAGE_SIZE && bits >= target_long_bits() &&
+        idxmap < TARGET_PAGE_SIZE) {
+        vaddr page = addr & TARGET_PAGE_MASK;
+        CPU_FOREACH(dst_cpu) {
+            if (dst_cpu != src_cpu && (!filter || filter(src_cpu, dst_cpu, opaque))) {
+                async_run_on_cpu(dst_cpu, tlb_flush_page_by_mmuidx_async_1,
+                                 RUN_ON_CPU_TARGET_PTR(page | idxmap));
+                queued_peer = true;
+            }
+        }
+        return queued_peer;
+    }
+
+    TLBFlushRangeData d;
+    d.addr = addr & TARGET_PAGE_MASK;
+    d.len = len;
+    d.idxmap = idxmap;
+    d.bits = bits;
+
+    CPU_FOREACH(dst_cpu) {
+        if (dst_cpu != src_cpu && (!filter || filter(src_cpu, dst_cpu, opaque))) {
+            TLBFlushRangeData *p = g_memdup(&d, sizeof(d));
+            async_run_on_cpu(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
+                             RUN_ON_CPU_HOST_PTR(p));
+            queued_peer = true;
+        }
+    }
+    return queued_peer;
+}
+
 /* update the TLBs so that writes to code in the virtual page 'addr'
    can be detected */
 void tlb_protect_code(ram_addr_t ram_addr)
@@ -885,14 +980,19 @@ void tlb_unprotect_code(ram_addr_t ram_addr)
  *
  * Called with tlb_c.lock held.
  */
-static void tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent,
-                                         uintptr_t start, uintptr_t length)
+static inline void tlb_reset_dirty_range_locked(CPUTLBEntryFull *full,
+                                                CPUTLBEntry *ent,
+                                                uintptr_t start,
+                                                uintptr_t length)
 {
     const uintptr_t addr = ent->addr_write;
-    int flags = addr | full->slow_flags[MMU_DATA_STORE];
+    const uintptr_t mask = TLB_INVALID_MASK | TLB_MMIO | TLB_DISCARD_WRITE |
+                           TLB_NOTDIRTY;
 
-    flags &= TLB_INVALID_MASK | TLB_MMIO | TLB_DISCARD_WRITE | TLB_NOTDIRTY;
-    if (flags == 0) {
+    if (likely(addr & mask)) {
+        return;
+    }
+    if (likely((full->slow_flags[MMU_DATA_STORE] & mask) == 0)) {
         uintptr_t host = (addr & TARGET_PAGE_MASK) + ent->addend;
         if ((host - start) < length) {
             qatomic_set(&ent->addr_write, addr | TLB_NOTDIRTY);
@@ -925,9 +1025,11 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
         unsigned int n = tlb_n_entries(fast);
         unsigned int i;
 
-        for (i = 0; i < n; i++) {
-            tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
-                                         start, length);
+        if (desc->n_used_entries > 0) {
+            for (i = 0; i < n; i++) {
+                tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
+                                             start, length);
+            }
         }
 
         for (i = 0; i < CPU_VTLB_SIZE; i++) {

@@ -175,12 +175,16 @@ static const uint16_t z63_nand_offsets[] = {
 
 typedef struct Z63Nand {
     MemoryRegion mr;
+    MemoryRegion *dram;
     uint32_t regs[Z63_NAND_SIZE / 4];
     qemu_irq irq;
     uint8_t *block[Z63_NAND_BLOCKS];   /* NULL is an erased block */
     int fd;                            /* -1: not backed by a file */
     uint8_t features[256];             /* SET FEATURES, by address */
     uint32_t reported[8];              /* first use of each operation */
+    int64_t last_read_ns;              /* last virtual time of NAND READ DMA */
+    uint64_t read_count;               /* total NAND READ page transfers */
+    hwaddr last_read_pa;               /* last DMA PA written by NAND READ */
 } Z63Nand;
 
 static bool z63_nand_known(hwaddr off)
@@ -261,7 +265,9 @@ static bool z63_nand_transfer(Z63Nand *n, uint32_t row, bool program)
     unsigned ctrl, len;
     hwaddr pa;
     uint8_t *page;
-    g_autofree uint8_t *buf = NULL;
+    uint8_t stack_buf[Z63_NAND_PAGE];
+    uint8_t *dram_ptr = NULL;
+    hwaddr dram_off = 0;
 
     /* sub_40C5E738: two 1024-byte sectors, the last one longer by the
      * control data. Anything else is a layout this model has not seen. */
@@ -275,28 +281,64 @@ static bool z63_nand_transfer(Z63Nand *n, uint32_t row, bool program)
     if (!z63_nand_bus(r[Z63_NAND_CMD_REG2 / 4], len, &pa)) {
         return false;
     }
-    buf = g_malloc(len);
+    if (n->dram && pa >= Z63_DRAM_BASE &&
+        len <= Z63_DRAM_SIZE &&
+        pa - Z63_DRAM_BASE <= Z63_DRAM_SIZE - len &&
+        (pa + len <= 0xa03f1c000ULL ||
+         pa >= 0xa03f1d000ULL)) { /* keep ae_cstore MMIO page on slow path */
+        dram_off = pa - Z63_DRAM_BASE;
+        dram_ptr = (uint8_t *)memory_region_get_ram_ptr(n->dram) + dram_off;
+    }
     if (program) {
+        const uint8_t *src = dram_ptr;
         page = z63_nand_page(n, row, true);
-        cpu_physical_memory_read(pa, buf, len);
+        if (!src) {
+            cpu_physical_memory_read(pa, stack_buf, len);
+            src = stack_buf;
+        }
         /* Programming only clears bits; a page is set back to 1s by erase. */
         for (unsigned i = 0; i < Z63_NAND_MAIN; i++) {
-            page[i] &= buf[i];
+            page[i] &= src[i];
         }
         for (unsigned i = 0; i < ctrl; i++) {
-            page[Z63_NAND_MAIN + Z63_NAND_MARKER + i] &= buf[Z63_NAND_MAIN + i];
+            page[Z63_NAND_MAIN + Z63_NAND_MARKER + i] &= src[Z63_NAND_MAIN + i];
         }
         z63_nand_writeback(n, row);
     } else {
         page = z63_nand_page(n, row, false);
-        if (page) {
-            memcpy(buf, page, Z63_NAND_MAIN);
-            memcpy(buf + Z63_NAND_MAIN, page + Z63_NAND_MAIN + Z63_NAND_MARKER,
-                   ctrl);
+        if (dram_ptr) {
+            if (page) {
+                memcpy(dram_ptr, page, Z63_NAND_MAIN);
+                memcpy(dram_ptr + Z63_NAND_MAIN,
+                       page + Z63_NAND_MAIN + Z63_NAND_MARKER, ctrl);
+            } else {
+                memset(dram_ptr, 0xff, len);
+            }
+            uint8_t dirty_log_mask = memory_region_get_dirty_log_mask(n->dram);
+            ram_addr_t raddr = memory_region_get_ram_addr(n->dram) + dram_off;
+            if (dirty_log_mask) {
+                dirty_log_mask =
+                    physical_memory_range_includes_clean(raddr, len, dirty_log_mask);
+            }
+            if (dirty_log_mask & (1 << DIRTY_MEMORY_CODE)) {
+                assert(tcg_enabled());
+                tb_invalidate_phys_range(NULL, raddr, raddr + len - 1);
+                dirty_log_mask &= ~(1 << DIRTY_MEMORY_CODE);
+            }
+            physical_memory_set_dirty_range(raddr, len, dirty_log_mask);
         } else {
-            memset(buf, 0xff, len);
+            if (page) {
+                memcpy(stack_buf, page, Z63_NAND_MAIN);
+                memcpy(stack_buf + Z63_NAND_MAIN,
+                       page + Z63_NAND_MAIN + Z63_NAND_MARKER, ctrl);
+            } else {
+                memset(stack_buf, 0xff, len);
+            }
+            cpu_physical_memory_write(pa, stack_buf, len);
         }
-        cpu_physical_memory_write(pa, buf, len);
+        n->last_read_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        n->read_count++;
+        n->last_read_pa = pa;
     }
     return true;
 }
@@ -481,24 +523,44 @@ static void z63_nand_open(Z63Nand *n, const char *path)
                      path, (int64_t)st.st_size, Z63_NAND_CHIP);
         exit(1);
     } else {
-        g_autofree uint8_t *buf = g_malloc(Z63_NAND_BLOCK);
         unsigned used = 0;
-
-        for (unsigned b = 0; b < Z63_NAND_BLOCKS; b++) {
-            bool erased = true;
-
-            if (pread(fd, buf, Z63_NAND_BLOCK,
-                      (off_t)b * Z63_NAND_BLOCK) != Z63_NAND_BLOCK) {
-                error_report("Z63: cannot read NAND image '%s': %s", path,
-                             strerror(errno));
-                exit(1);
+        void *mapped = mmap(NULL, Z63_NAND_CHIP, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped != MAP_FAILED) {
+            const uint8_t *base = mapped;
+            for (unsigned b = 0; b < Z63_NAND_BLOCKS; b++) {
+                const uint8_t *blk = base + (size_t)b * Z63_NAND_BLOCK;
+                const uint64_t *w = (const uint64_t *)blk;
+                const size_t nw = Z63_NAND_BLOCK / sizeof(uint64_t);
+                bool erased = true;
+                for (size_t i = 0; i < nw; i++) {
+                    if (w[i] != UINT64_MAX) {
+                        erased = false;
+                        break;
+                    }
+                }
+                if (!erased) {
+                    n->block[b] = g_memdup2(blk, Z63_NAND_BLOCK);
+                    used++;
+                }
             }
-            for (unsigned i = 0; i < Z63_NAND_BLOCK && erased; i++) {
-                erased = buf[i] == 0xff;
-            }
-            if (!erased) {
-                n->block[b] = g_memdup2(buf, Z63_NAND_BLOCK);
-                used++;
+            munmap(mapped, Z63_NAND_CHIP);
+        } else {
+            g_autofree uint8_t *buf = g_malloc(Z63_NAND_BLOCK);
+            for (unsigned b = 0; b < Z63_NAND_BLOCKS; b++) {
+                bool erased = true;
+                if (pread(fd, buf, Z63_NAND_BLOCK,
+                          (off_t)b * Z63_NAND_BLOCK) != Z63_NAND_BLOCK) {
+                    error_report("Z63: cannot read NAND image '%s': %s", path,
+                                 strerror(errno));
+                    exit(1);
+                }
+                for (unsigned i = 0; i < Z63_NAND_BLOCK && erased; i++) {
+                    erased = buf[i] == 0xff;
+                }
+                if (!erased) {
+                    n->block[b] = g_memdup2(buf, Z63_NAND_BLOCK);
+                    used++;
+                }
             }
         }
         error_report("Z63: NAND image '%s': %u of %u blocks hold data", path,
@@ -508,9 +570,11 @@ static void z63_nand_open(Z63Nand *n, const char *path)
 }
 
 static void z63_nand_init(Object *owner, MemoryRegion *sysmem,
-                          DeviceState *gic, Z63Nand *n, const char *path)
+                          DeviceState *gic, Z63Nand *n, const char *path,
+                          MemoryRegion *dram)
 {
     n->fd = -1;
+    n->dram = dram;
     n->irq = qdev_get_gpio_in(gic, Z63_GIC_SPI(Z63_SPI_EXS_NF));
     /* Discovered geometry, writable (sub_40C5E028 would override it):
      * [15:0] pages per block, [23:20] LUNs; [15:0] main, [31:16] spare. */

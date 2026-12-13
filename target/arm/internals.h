@@ -1937,4 +1937,8 @@ int compare_u64(const void *a, const void *b);
 /* Used in FEAT_MEC to set the MECIDWidthm1 field in the MECIDR_EL2 register. */
 #define MECID_WIDTH 16
 
+#ifndef CONFIG_USER_ONLY
+bool arm_tlbi_flush_batch(CPUARMState *env, bool want_sync);
+#endif
+
 #endif

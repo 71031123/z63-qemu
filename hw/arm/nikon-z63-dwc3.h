@@ -138,7 +138,7 @@ typedef struct Z63Dwc3Ep {
 typedef struct Z63Dwc3 Z63Dwc3;
 
 /* A token's outcome. */
-enum { Z63_TOK_OK, Z63_TOK_NAK, Z63_TOK_STALL };
+enum { Z63_TOK_OK, Z63_TOK_NAK, Z63_TOK_STALL, Z63_TOK_ERR };
 #define Z63_TOK_SETUP   0x2d
 #define Z63_TOK_IN      0x69
 #define Z63_TOK_OUT     0xe1
@@ -197,11 +197,11 @@ static void z63_dwc3_update_irq(Z63Dwc3 *s, unsigned n)
 static void z63_dwc3_push(Z63Dwc3 *s, unsigned n, uint32_t word)
 {
     uint64_t base = ((uint64_t)s->evt[n].adrhi << 32) | s->evt[n].adrlo;
-    uint32_t size = s->evt[n].size & Z63_DWC3_GEVNTSIZ_MASK;
+    uint32_t size = (s->evt[n].size & Z63_DWC3_GEVNTSIZ_MASK) & ~3u;
     uint32_t put;
 
-    if (size < sizeof(word) || !base) {
-        Z63_DWC3_LOG(s, "event 0x%08x dropped: no event buffer", word);
+    if (size < sizeof(word) || !base || (base & 3u)) {
+        Z63_DWC3_LOG(s, "event 0x%08x dropped: invalid event buffer", word);
         return;
     }
     if (s->evt[n].count + sizeof(word) > size) {
@@ -209,7 +209,10 @@ static void z63_dwc3_push(Z63Dwc3 *s, unsigned n, uint32_t word)
                      word);
         return;
     }
-    put = s->evt[n].put % size;
+    put = (s->evt[n].put % size) & ~3u;
+    if (put + sizeof(word) > size) {
+        put = 0;
+    }
     word = cpu_to_le32(word);
     if (dma_memory_write(&address_space_memory, base + put, &word,
                          sizeof(word), MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
@@ -298,7 +301,7 @@ static bool z63_dwc3_read_trb(uint64_t at, Z63Trb *trb)
     return true;
 }
 
-static void z63_dwc3_write_trb(uint64_t at, const Z63Trb *trb)
+static bool z63_dwc3_write_trb(uint64_t at, const Z63Trb *trb)
 {
     Z63Trb w = {
         cpu_to_le32(trb->bpl), cpu_to_le32(trb->bph),
@@ -306,8 +309,8 @@ static void z63_dwc3_write_trb(uint64_t at, const Z63Trb *trb)
     };
 
     smp_wmb();
-    dma_memory_write(&address_space_memory, at, &w, sizeof(w),
-                     MEMTXATTRS_UNSPECIFIED);
+    return dma_memory_write(&address_space_memory, at, &w, sizeof(w),
+                            MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
 }
 
 /* Links are followed at the command, while they are valid (hardware
@@ -320,7 +323,12 @@ static void z63_dwc3_follow_links(Z63Dwc3 *s, unsigned phys)
                              steps < Z63_TRB_WALK_LIMIT; steps++) {
         Z63Trb trb;
 
-        if (!z63_dwc3_read_trb(ep->trb, &trb) || !(trb.ctrl & Z63_TRB_HWO) ||
+        if (!z63_dwc3_read_trb(ep->trb, &trb)) {
+            error_report("Z63_DWC3: ep %u link TRB DMA read failed at 0x%" PRIx64,
+                         phys, ep->trb);
+            break;
+        }
+        if (!(trb.ctrl & Z63_TRB_HWO) ||
             Z63_TRB_TYPE(trb.ctrl) != Z63_TRBCTL_LINK ||
             !z63_dwc3_trb_plausible(&trb)) {
             break;
@@ -419,19 +427,27 @@ static void z63_dwc3_depcmd(Z63Dwc3 *s, unsigned phys, uint32_t cmd)
 static bool z63_dwc3_run_trbs(Z63Dwc3 *s, unsigned phys, bool in,
                               uint8_t *buf, uint32_t total,
                               unsigned *moved, unsigned *status,
-                              bool *complete)
+                              bool *complete, bool *dma_err)
 {
     Z63Dwc3Ep *ep = &s->ep[phys];
     unsigned done = 0, steps = 0;
     uint64_t at = ep->trb;
     bool ours = false;
+    *dma_err = false;
 
     while ((done < total || !ours) && steps++ < Z63_TRB_WALK_LIMIT) {
         Z63Trb trb;
         uint64_t buffer;
         uint32_t room, take;
 
-        if (!z63_dwc3_read_trb(at, &trb) || !(trb.ctrl & Z63_TRB_HWO)) {
+        if (!z63_dwc3_read_trb(at, &trb)) {
+            error_report("Z63_DWC3: ep %u TRB descriptor DMA read failed at "
+                         "0x%" PRIx64, phys, at);
+            *dma_err = true;
+            *moved = done;
+            return true;
+        }
+        if (!(trb.ctrl & Z63_TRB_HWO)) {
             break;
         }
         smp_rmb();
@@ -454,11 +470,21 @@ static bool z63_dwc3_run_trbs(Z63Dwc3 *s, unsigned phys, bool in,
             if (take && dma_memory_read(&address_space_memory, buffer,
                                         buf + done, take,
                                         MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-                take = 0;
+                error_report("Z63_DWC3: ep %u IN payload DMA read failed at "
+                             "0x%" PRIx64, phys, buffer);
+                *dma_err = true;
+                *moved = done;
+                return true;
             }
         } else if (take) {
-            dma_memory_write(&address_space_memory, buffer, buf + done, take,
-                             MEMTXATTRS_UNSPECIFIED);
+            if (dma_memory_write(&address_space_memory, buffer, buf + done,
+                                 take, MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                error_report("Z63_DWC3: ep %u OUT payload DMA write failed at "
+                             "0x%" PRIx64, phys, buffer);
+                *dma_err = true;
+                *moved = done;
+                return true;
+            }
         }
         done += take;
         if (in && take < room) {
@@ -472,7 +498,13 @@ static bool z63_dwc3_run_trbs(Z63Dwc3 *s, unsigned phys, bool in,
         trb.size = (trb.size & ~(Z63_TRB_SIZE_MASK | Z63_TRB_STS_MASK)) |
                    (room - take);
         trb.ctrl &= ~Z63_TRB_HWO;
-        z63_dwc3_write_trb(at, &trb);
+        if (!z63_dwc3_write_trb(at, &trb)) {
+            error_report("Z63_DWC3: ep %u TRB writeback failed at 0x%" PRIx64,
+                         phys, at);
+            *dma_err = true;
+            *moved = done;
+            return true;
+        }
         at += sizeof(trb);
         ep->trb = at;
         if (!in && take < room) {
@@ -544,13 +576,19 @@ static int z63_dwc3_token(Z63Dwc3 *s, int pid, unsigned nr, uint8_t *buf,
         }
         return Z63_TOK_NAK;
     }
+    bool dma_err = false;
     if (!z63_dwc3_run_trbs(s, phys, in, buf, len, &moved, &status,
-                           &complete)) {
+                           &complete, &dma_err)) {
         if (nr == 0 && !ep->asked) {
             ep->asked = true;
             z63_dwc3_depevt(s, phys, Z63_DEPEVT_XFERNOTREADY, 0, 0);
         }
         return Z63_TOK_NAK;
+    }
+    if (dma_err) {
+        ep->asked = false;
+        *moved_out = 0;
+        return Z63_TOK_ERR;
     }
     ep->asked = false;
     s->transfers++;
@@ -640,10 +678,12 @@ static void z63_dwc3_write(void *opaque, hwaddr off, uint64_t value,
              * the ring while the driver read on from where it was, and
              * enumeration stopped at the first status stage.)
              */
-            if ((v ^ s->evt[0].size) & Z63_DWC3_GEVNTSIZ_MASK) {
+            uint32_t aligned = (v & ~Z63_DWC3_GEVNTSIZ_MASK) |
+                               ((v & Z63_DWC3_GEVNTSIZ_MASK) & ~3u);
+            if ((aligned ^ s->evt[0].size) & Z63_DWC3_GEVNTSIZ_MASK) {
                 s->evt[0].put = 0;
             }
-            s->evt[0].size = v;
+            s->evt[0].size = aligned;
             break;
         default:
             Z63_DWC3_LOG(s, "driver took %u of %u byte(s)",

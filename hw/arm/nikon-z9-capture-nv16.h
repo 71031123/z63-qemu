@@ -104,10 +104,12 @@ static void capture_nv16_try(NikonZ9State *s)
     unsigned w = src[0x80 / 4] & 0x7fff, h = src[0x80 / 4] >> 16;
     unsigned stride = src[0x88 / 4];
     uint64_t y = capture_nv16_address(src, 0x100), uv = capture_nv16_address(src, 0x108);
-    if (!s->engine151_capture_jobs || s->capture_nv16_consumed151 == s->engine151_capture_jobs ||
-        y != s->engine151_capture_y || uv != s->engine151_capture_uv ||
-        w != s->engine151_capture_width || h != s->engine151_capture_height ||
-        stride != s->engine151_capture_stride) { return; }
+    int hist151_nv = z63_151_hist_find(s, y, uv, w, h, stride);
+    if (hist151_nv < 0 &&
+        (!s->engine151_capture_jobs || s->capture_nv16_consumed151 == s->engine151_capture_jobs ||
+         y != s->engine151_capture_y || uv != s->engine151_capture_uv ||
+         w != s->engine151_capture_width || h != s->engine151_capture_height ||
+         stride != s->engine151_capture_stride)) { return; }
     uint64_t dp[6],dn[6];
     for (unsigned j=0;j<3;j++) {
         const uint32_t *b=s->capture_nv16_output[j],*f=s->capture_nv16_geometry[j];
@@ -116,42 +118,114 @@ static void capture_nv16_try(NikonZ9State *s)
     }
     if (!capture_pool_writable(s,dp,dn,6,3)) { s->capture_nv16_failed=true;return; }
     size_t plane = (size_t)stride * h;
-    uint8_t *input = g_malloc(plane * 2), *outputs[3] = {0};
-    bool ok = address_space_read(&address_space_memory, y, MEMTXATTRS_UNSPECIFIED, input, plane) == MEMTX_OK &&
-        address_space_read(&address_space_memory, uv, MEMTXATTRS_UNSPECIFIED, input + plane, plane) == MEMTX_OK;
-    /* Build every output before any write. Pointers/complete spans were
-     * validated and latched together. No internal port is aliased to RAM. */
+    const uint8_t *in_y = z9_dma_ram_ptr(s, y, plane, NULL, NULL);
+    const uint8_t *in_uv = z9_dma_ram_ptr(s, uv, plane, NULL, NULL);
+    uint8_t *out_y_ptr[3] = {0}, *out_uv_ptr[3] = {0};
+    MemoryRegion *out_y_mr[3] = {0}, *out_uv_mr[3] = {0};
+    hwaddr out_y_off[3] = {0}, out_uv_off[3] = {0};
+    bool direct = (in_y != NULL && in_uv != NULL);
+    for (unsigned j = 0; direct && j < 3; j++) {
+        const uint32_t *b = s->capture_nv16_output[j], *f = s->capture_nv16_geometry[j];
+        size_t amount = (size_t)b[0x38 / 4] * f[0x30 / 4];
+        out_y_ptr[j] = z9_dma_ram_ptr(s, capture_nv16_address(b, 0x20), amount,
+                                      &out_y_mr[j], &out_y_off[j]);
+        out_uv_ptr[j] = z9_dma_ram_ptr(s, capture_nv16_address(b, 0x28), amount,
+                                       &out_uv_mr[j], &out_uv_off[j]);
+        if (!out_y_ptr[j] || !out_uv_ptr[j]) {
+            direct = false;
+        }
+    }
+    bool ok = true;
+    uint8_t *input = NULL;
+    uint8_t *outputs[3] = {0};
+    if (!direct) {
+        input = g_malloc(plane * 2);
+        ok = address_space_read(&address_space_memory, y, MEMTXATTRS_UNSPECIFIED, input, plane) == MEMTX_OK &&
+            address_space_read(&address_space_memory, uv, MEMTXATTRS_UNSPECIFIED, input + plane, plane) == MEMTX_OK;
+        in_y = input;
+        in_uv = input + plane;
+    }
+    uint16_t *xmap = g_malloc(16384 * sizeof(uint16_t));
     for (unsigned j = 0; ok && j < 3; j++) {
         const uint32_t *b = s->capture_nv16_output[j], *f = s->capture_nv16_geometry[j];
         unsigned ow = f[0x2c / 4], oh = f[0x30 / 4], pitch = b[0x38 / 4];
         size_t amount = (size_t)pitch * oh;
-        outputs[j] = g_malloc(amount * 2);
-        memset(outputs[j], 0, amount); memset(outputs[j] + amount, 128, amount);
-        for (unsigned r = 0; r < oh; r++) {
-            unsigned sy = capture_nv16_coordinate(f, r, true);
-            for (unsigned x = 0; x < ow; x++) {
-                unsigned sx = capture_nv16_coordinate(f, x, false);
-                outputs[j][(size_t)r * pitch + x] = input[(size_t)sy * stride + sx];
+        uint8_t *dy, *duv;
+        if (direct) {
+            dy = out_y_ptr[j];
+            duv = out_uv_ptr[j];
+        } else {
+            outputs[j] = g_malloc(amount * 2);
+            dy = outputs[j];
+            duv = outputs[j] + amount;
+        }
+        bool identity = (f[0x8 / 4] == 0 && f[0xc / 4] == 0 &&
+                         ow <= w && oh <= h &&
+                         ((uint64_t)f[0x10 / 4] << f[0x20 / 4]) == 16384ULL &&
+                         ((uint64_t)f[0x14 / 4] << f[0x20 / 4]) == 16384ULL);
+        if (identity && pitch == stride && ow == stride && oh <= h) {
+            memcpy(dy, in_y, amount);
+            memcpy(duv, in_uv, amount);
+        } else if (identity) {
+            for (unsigned r = 0; r < oh; r++) {
+                memcpy(dy + (size_t)r * pitch, in_y + (size_t)r * stride, ow);
+                memcpy(duv + (size_t)r * pitch, in_uv + (size_t)r * stride, ow);
+                if (pitch > ow) {
+                    memset(dy + (size_t)r * pitch + ow, 0, pitch - ow);
+                    memset(duv + (size_t)r * pitch + ow, 128, pitch - ow);
+                }
             }
-            for (unsigned x = 0; x < ow; x += 2) {
-                unsigned sx = capture_nv16_coordinate(f, x, false) & ~1u;
-                outputs[j][amount + (size_t)r * pitch + x] = input[plane + (size_t)sy * stride + sx];
-                outputs[j][amount + (size_t)r * pitch + x + 1] = input[plane + (size_t)sy * stride + sx + 1];
+        } else {
+            for (unsigned x = 0; x < ow; x++) {
+                xmap[x] = (uint16_t)capture_nv16_coordinate(f, x, false);
+            }
+            for (unsigned r = 0; r < oh; r++) {
+                unsigned sy = capture_nv16_coordinate(f, r, true);
+                const uint8_t *sy_row = in_y + (size_t)sy * stride;
+                const uint8_t *suv_row = in_uv + (size_t)sy * stride;
+                uint8_t *dy_row = dy + (size_t)r * pitch;
+                uint8_t *duv_row = duv + (size_t)r * pitch;
+                for (unsigned x = 0; x < ow; x++) {
+                    dy_row[x] = sy_row[xmap[x]];
+                }
+                for (unsigned x = 0; x < ow; x += 2) {
+                    unsigned sx = xmap[x] & ~1u;
+                    duv_row[x] = suv_row[sx];
+                    duv_row[x + 1] = suv_row[sx + 1];
+                }
+                if (pitch > ow) {
+                    memset(dy_row + ow, 0, pitch - ow);
+                    memset(duv_row + ow, 128, pitch - ow);
+                }
             }
         }
+        if (direct) {
+            z9_dma_ram_dirty(out_y_mr[j], out_y_off[j], amount);
+            z9_dma_ram_dirty(out_uv_mr[j], out_uv_off[j], amount);
+        }
     }
-    for (unsigned j = 0; ok && j < 3; j++) {
-        const uint32_t *b = s->capture_nv16_output[j], *f = s->capture_nv16_geometry[j];
-        size_t amount = (size_t)b[0x38 / 4] * f[0x30 / 4];
-        uint64_t py = capture_nv16_address(b, 0x20), puv = capture_nv16_address(b, 0x28);
-        ok = address_space_write(&address_space_memory, py, MEMTXATTRS_UNSPECIFIED, outputs[j], amount) == MEMTX_OK &&
-            address_space_write(&address_space_memory, puv, MEMTXATTRS_UNSPECIFIED, outputs[j] + amount, amount) == MEMTX_OK;
+    g_free(xmap);
+    if (!direct) {
+        for (unsigned j = 0; ok && j < 3; j++) {
+            const uint32_t *b = s->capture_nv16_output[j], *f = s->capture_nv16_geometry[j];
+            size_t amount = (size_t)b[0x38 / 4] * f[0x30 / 4];
+            uint64_t py = capture_nv16_address(b, 0x20), puv = capture_nv16_address(b, 0x28);
+            ok = address_space_write(&address_space_memory, py, MEMTXATTRS_UNSPECIFIED, outputs[j], amount) == MEMTX_OK &&
+                address_space_write(&address_space_memory, puv, MEMTXATTRS_UNSPECIFIED, outputs[j] + amount, amount) == MEMTX_OK;
+        }
+        g_free(input);
+        for (unsigned j = 0; j < 3; j++) { g_free(outputs[j]); }
     }
-    g_free(input);
-    for (unsigned j = 0; j < 3; j++) { g_free(outputs[j]); }
     if (!ok) { s->capture_nv16_failed = true; return; }
     s->capture_nv16_jobs++; s->capture_nv16_input_bytes += plane * 2;
-    s->capture_nv16_consumed151 = s->engine151_capture_jobs;
+    if (hist151_nv >= 0) {
+        s->z63_151_hist_done[hist151_nv] = true;
+        if (y == s->engine151_capture_y && uv == s->engine151_capture_uv) {
+            s->capture_nv16_consumed151 = s->engine151_capture_jobs;
+        }
+    } else {
+        s->capture_nv16_consumed151 = s->engine151_capture_jobs;
+    }
     for (unsigned j = 0; j < 3; j++) {
         const uint32_t *b = s->capture_nv16_output[j], *f = s->capture_nv16_geometry[j];
         s->capture_nv16_y[j] = capture_nv16_address(b, 0x20);

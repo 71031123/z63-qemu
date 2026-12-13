@@ -75,4 +75,320 @@ static const uint16_t z63_tdec2_offsets[] = {
     0x0120,
 };
 
+
+
+/*
+ * Z63-MOV-TDEC command/W1C draft (separate from TENC).
+ *
+ * TDEC has its own device/secondary maps and its own completion state. The
+ * +0x400/+0x414 primary words are status reads in this image, while the
+ * secondary +0x3c/+0x4c/+0x58/+0x84 fields are decoder configuration; there
+ * is no TENC-style +0x50 FIFO here. No decode result is synthesized.
+ */
+typedef struct Z63MovTdec Z63MovTdec;
+typedef struct Z63MovTdecWindow {
+    Z63MovTdec *dev;
+    bool secondary;
+    MemoryRegion mr;
+} Z63MovTdecWindow;
+
+struct Z63MovTdec {
+    Z63MovTdecWindow primary, secondary;
+    uint32_t words[Z63_TDEC_SIZE / 4];
+    uint32_t secondary_words[Z63_TDEC2_SIZE / 4];
+    uint32_t pending, interrupt_mask;
+    bool gate, core_enabled, reset_asserted, start_armed, stream_armed;
+    bool secondary_started, command_active, completion_owned;
+    uint64_t writes, commands, completions, reset_pulses;
+    bool synth_complete;        /* declared opt-in: complete a start at once */
+    uint64_t synth_completions;
+    bool (*complete)(Z63MovTdec *, uint32_t);
+    qemu_irq irq;
+};
+
+static bool z63_mov_tdec_known(const uint16_t *set, size_t n, unsigned off)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (set[i] == off) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool z63_mov_tdec_status(unsigned off)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(z63_tdec_status_offsets); i++) {
+        if (z63_tdec_status_offsets[i] == off) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t z63_mov_tdec_mask(unsigned off)
+{
+    if ((off >= 0x120 && off < 0x160) ||
+        (off >= 0x220 && off < 0x260) ||
+        (off >= 0x320 && off < 0x360)) {
+        return (off & 4) ? 0xf : UINT32_MAX;
+    }
+    switch (off) {
+    case 0x100: case 0x10c: case 0x110: case 0x114: case 0x118:
+        return 0xff;
+    case 0x104: case 0x108:
+        return 1;
+    case 0x500: case 0x508: case 0x50c: case 0x514: case 0x51c:
+    case 0x520: case 0x534:
+        return UINT32_MAX;
+    case 0x504: case 0x518:
+        return 0xfff;
+    case 0x510: case 0x524:
+        return 3;
+    case 0x528:
+        return 7;
+    case 0x52c: case 0x530:
+        return 0x7f;
+    case 0x544: case 0x550:
+        return 0xffff;
+    case 0x548: case 0x54c:
+        return 0x3fff;
+    case 0x554:
+        return 0xf;
+    case 0x558:
+        return 0x7ff;
+    default:
+        return 0;
+    }
+}
+
+static uint32_t z63_mov_tdec_secondary_mask(unsigned off)
+{
+    switch (off) {
+    case 0x2c:
+        return 0xff;
+    case 0x38: case 0x4c:
+        return 1;
+    case 0x3c: case 0x84:
+        return UINT32_MAX;
+    case 0xa0:
+        return 0x7fff;
+    case 0xa4: case 0xa8: case 0xac:
+        return 0xffff;
+    case 0x14: case 0x1c:
+        return 0xffff;
+    default:
+        return 0;
+    }
+}
+
+static void z63_mov_tdec_irq_update(Z63MovTdec *d)
+{
+    bool asserted = (d->pending & d->interrupt_mask & 0x700) != 0;
+    if (d->irq) {
+        qemu_set_irq(d->irq, asserted);
+    }
+}
+
+/* Future decoder owner hook; status is never raised by a config write. */
+static bool z63_mov_tdec_complete(Z63MovTdec *d, uint32_t reason)
+{
+    reason &= 0x7ff;
+    if (!d->command_active || d->completion_owned || !(reason & 0x700)) {
+        return false;
+    }
+    d->pending |= reason;
+    d->command_active = false;
+    d->completion_owned = true;
+    d->completions++;
+    z63_mov_tdec_irq_update(d);
+    return true;
+}
+
+static uint64_t z63_mov_tdec_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Z63MovTdecWindow *w = opaque;
+    Z63MovTdec *d = w->dev;
+    uint64_t value;
+    hwaddr base = w->secondary ? Z63_TDEC2_BASE : Z63_TDEC_BASE;
+    const uint16_t *set = w->secondary ? z63_tdec2_offsets : z63_tdec_offsets;
+    size_t n = w->secondary ? ARRAY_SIZE(z63_tdec2_offsets) : ARRAY_SIZE(z63_tdec_offsets);
+    uint32_t *words = w->secondary ? d->secondary_words : d->words;
+    unsigned off = addr;
+
+    if (z63_front_read(base + addr, size, &value)) {
+        return value;
+    }
+    if (size != 4 || (addr & 3) || addr >= 0x1000 ||
+        !z63_mov_tdec_known(set, n, off)) {
+        z63_stop_read(w->secondary ? "TDEC-2" : "TDEC", base + addr, size);
+        return 0;
+    }
+    if (!w->secondary && off == 0x1c) {
+        return d->pending;
+    }
+    if (!w->secondary && off == 0x18) {
+        return d->interrupt_mask;
+    }
+    return words[off / 4];
+}
+
+static void z63_mov_tdec_write(void *opaque, hwaddr addr, uint64_t value,
+                               unsigned size)
+{
+    Z63MovTdecWindow *w = opaque;
+    Z63MovTdec *d = w->dev;
+    hwaddr base = w->secondary ? Z63_TDEC2_BASE : Z63_TDEC_BASE;
+    const uint16_t *set = w->secondary ? z63_tdec2_offsets : z63_tdec_offsets;
+    size_t n = w->secondary ? ARRAY_SIZE(z63_tdec2_offsets) : ARRAY_SIZE(z63_tdec_offsets);
+    uint32_t *words = w->secondary ? d->secondary_words : d->words;
+    unsigned off = addr;
+    bool taken = z63_front_write(base + addr, value, size);
+
+    if (taken) {
+        return;
+    }
+    if (size != 4 || (addr & 3) || addr >= 0x1000 ||
+        !z63_mov_tdec_known(set, n, off)) {
+        z63_stop_write(w->secondary ? "TDEC-2" : "TDEC", base + addr,
+                       size, value);
+        return;
+    }
+    if (w->secondary) {
+        if (off == 0x38) {
+            if (value > 1 || (value && (d->command_active || d->pending))) {
+                z63_stop_write("TDEC-2", base + addr, size, value);
+                return;
+            }
+            d->secondary_started = value != 0;
+            words[off / 4] = value;
+            d->writes++;
+            return;
+        }
+        uint32_t mask = z63_mov_tdec_secondary_mask(off);
+        if (!mask || (value & ~(uint64_t)mask)) {
+            z63_stop_write("TDEC-2", base + addr, size, value);
+            return;
+        }
+        words[off / 4] = value;
+        d->writes++;
+        return;
+    }
+
+    if (off == 0x1c) {
+        if (value & ~0x7ffu) {
+            z63_stop_write("TDEC", base + addr, size, value);
+            return;
+        }
+        d->pending &= ~(uint32_t)value;
+        if (!d->pending) {
+            d->completion_owned = false;
+        }
+        d->writes++;
+        z63_mov_tdec_irq_update(d);
+        return;
+    }
+    if (off == 0x18) {
+        if (value & ~0x7ffu) {
+            z63_stop_write("TDEC", base + addr, size, value);
+            return;
+        }
+        d->interrupt_mask = value;
+        words[off / 4] = value;
+        d->writes++;
+        z63_mov_tdec_irq_update(d);
+        return;
+    }
+    if (z63_mov_tdec_status(off)) {
+        z63_stop_write("TDEC", base + addr, size, value);
+        return;
+    }
+    if (off == 0x404) {
+        if (value > 1 || (d->command_active && value != d->gate)) {
+            z63_stop_write("TDEC", base + addr, size, value);
+            return;
+        }
+        d->gate = value != 0;
+        words[off / 4] = value;
+        d->writes++;
+        return;
+    }
+    if (off == 0x0 || off == 0x4 || off == 0x8 || off == 0xc || off == 0x14) {
+        if (value > 1) {
+            z63_stop_write("TDEC", base + addr, size, value);
+            return;
+        }
+        if (off == 0x0 && value) {
+            if (d->command_active || d->pending) {
+                z63_stop_write("TDEC", base + addr, size, value);
+                return;
+            }
+            d->reset_asserted = true;
+            d->core_enabled = false;
+            d->start_armed = false;
+            d->stream_armed = false;
+            d->secondary_started = false;
+            d->interrupt_mask = 0;
+            d->pending = 0;
+            d->completion_owned = false;
+            d->reset_pulses++;
+            z63_mov_tdec_irq_update(d);
+        } else if (off == 0x0 && !value) {
+            d->reset_asserted = false;
+        } else if (off == 0x4) {
+            d->core_enabled = value != 0;
+        } else if (off == 0xc) {
+            d->stream_armed = value != 0;
+        } else if (off == 0x14) {
+            d->start_armed = value != 0;
+        } else if (off == 0x8 && value) {
+            if (d->gate || d->reset_asserted || !d->secondary_started ||
+                !d->start_armed || d->command_active || d->pending) {
+                z63_stop_write("TDEC", base + addr, size, value);
+                return;
+            }
+            d->command_active = true;
+            d->commands++;
+            if (d->synth_complete &&
+                z63_mov_tdec_complete(d, 0x100)) {
+                d->synth_completions++;
+            }
+        }
+        words[off / 4] = value;
+        d->writes++;
+        return;
+    }
+    uint32_t mask = z63_mov_tdec_mask(off);
+    if (!mask || (value & ~(uint64_t)mask)) {
+        z63_stop_write("TDEC", base + addr, size, value);
+        return;
+    }
+    words[off / 4] = value;
+    d->writes++;
+}
+
+static const MemoryRegionOps z63_mov_tdec_ops = {
+    .read = z63_mov_tdec_read,
+    .write = z63_mov_tdec_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void z63_mov_tdec_init(Object *owner, MemoryRegion *sysmem,
+                              Z63MovTdec *d, qemu_irq irq)
+{
+    memset(d, 0, sizeof(*d));
+    d->irq = irq;
+    d->complete = z63_mov_tdec_complete;
+    d->primary.dev = d;
+    d->secondary.dev = d;
+    d->secondary.secondary = true;
+    memory_region_init_io(&d->primary.mr, owner, &z63_mov_tdec_ops,
+                          &d->primary, "z63-mov-tdec", Z63_TDEC_SIZE);
+    memory_region_add_subregion(sysmem, Z63_TDEC_BASE, &d->primary.mr);
+    memory_region_init_io(&d->secondary.mr, owner, &z63_mov_tdec_ops,
+                          &d->secondary, "z63-mov-tdec-2", Z63_TDEC2_SIZE);
+    memory_region_add_subregion(sysmem, Z63_TDEC2_BASE, &d->secondary.mr);
+}
+
 #endif /* HW_ARM_NIKON_Z63_TDEC_H */

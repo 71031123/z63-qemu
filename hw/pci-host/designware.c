@@ -567,10 +567,23 @@ static const VMStateDescription vmstate_designware_pcie_viewport = {
     }
 };
 
+static int designware_pcie_root_post_load(void *opaque, int version_id)
+{
+    DesignwarePCIERoot *root = opaque;
+    for (unsigned dir = 0; dir < 2; dir++) {
+        for (unsigned i = 0; i < DESIGNWARE_PCIE_NUM_VIEWPORTS; i++) {
+            designware_pcie_update_viewport(root, &root->viewports[dir][i]);
+        }
+    }
+    designware_pcie_root_update_msi_mapping(root);
+    return 0;
+}
+
 static const VMStateDescription vmstate_designware_pcie_root = {
     .name = "designware-pcie-root",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = designware_pcie_root_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, PCIBridge),
         VMSTATE_UINT32(atu_viewport, DesignwarePCIERoot),

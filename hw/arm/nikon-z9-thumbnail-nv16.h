@@ -81,28 +81,57 @@ static void capture_thumbnail_run(NikonZ9State *s)
     uint64_t ty = capture_nv16_address(b, 0x20), tuv = capture_nv16_address(b, 0x28);
     unsigned sub = s->capture_thumbnail_source_sub;
     size_t source_uv_n = source_n / sub;
-    uint8_t *input = g_malloc(source_n + source_uv_n), *output = g_malloc(target_n * 2);
-    bool ok = address_space_read(&address_space_memory, y, MEMTXATTRS_UNSPECIFIED, input, source_n) == MEMTX_OK &&
-        address_space_read(&address_space_memory, uv, MEMTXATTRS_UNSPECIFIED, input + source_n, source_uv_n) == MEMTX_OK;
-    memset(output, 0, target_n); memset(output + target_n, 128, target_n);
-    /* Build all visible bytes before any write or input-boundary event.
-     * The declared nearest convention matches the existing functional stream
-     * model; it is not a reverse-engineered Nikon physical filter. */
-    for (unsigned r = 0; ok && r < oh; r++) {
-        unsigned sy = capture_nv16_coordinate(f, r, true);
-        for (unsigned x = 0; x < ow; x++) {
-            unsigned sx = capture_nv16_coordinate(f, x, false);
-            output[(size_t)r * op + x] = input[(size_t)sy * pitch + sx];
-        }
-        for (unsigned x = 0; x < ow; x += 2) {
-            unsigned sx = capture_nv16_coordinate(f, x, false) & ~1u;
-            output[target_n + (size_t)r * op + x] = input[source_n + (size_t)(sy / sub) * pitch + sx];
-            output[target_n + (size_t)r * op + x + 1] = input[source_n + (size_t)(sy / sub) * pitch + sx + 1];
-        }
+    const uint8_t *in_y = z9_dma_ram_ptr(s, y, source_n, NULL, NULL);
+    const uint8_t *in_uv = z9_dma_ram_ptr(s, uv, source_uv_n, NULL, NULL);
+    MemoryRegion *ty_mr = NULL, *tuv_mr = NULL;
+    hwaddr ty_off = 0, tuv_off = 0;
+    uint8_t *dy = z9_dma_ram_ptr(s, ty, target_n, &ty_mr, &ty_off);
+    uint8_t *duv = z9_dma_ram_ptr(s, tuv, target_n, &tuv_mr, &tuv_off);
+    bool direct = (in_y && in_uv && dy && duv);
+    uint8_t *input = NULL, *output = NULL;
+    bool ok = true;
+    if (!direct) {
+        input = g_malloc(source_n + source_uv_n);
+        output = g_malloc(target_n * 2);
+        ok = address_space_read(&address_space_memory, y, MEMTXATTRS_UNSPECIFIED, input, source_n) == MEMTX_OK &&
+            address_space_read(&address_space_memory, uv, MEMTXATTRS_UNSPECIFIED, input + source_n, source_uv_n) == MEMTX_OK;
+        in_y = input;
+        in_uv = input + source_n;
+        dy = output;
+        duv = output + target_n;
     }
     if (ok) {
-        ok = address_space_write(&address_space_memory, ty, MEMTXATTRS_UNSPECIFIED, output, target_n) == MEMTX_OK &&
-            address_space_write(&address_space_memory, tuv, MEMTXATTRS_UNSPECIFIED, output + target_n, target_n) == MEMTX_OK;
+        uint16_t *xmap = g_malloc((size_t)ow * sizeof(uint16_t));
+        for (unsigned x = 0; x < ow; x++) {
+            xmap[x] = (uint16_t)capture_nv16_coordinate(f, x, false);
+        }
+        for (unsigned r = 0; r < oh; r++) {
+            unsigned sy = capture_nv16_coordinate(f, r, true);
+            const uint8_t *sy_row = in_y + (size_t)sy * pitch;
+            const uint8_t *suv_row = in_uv + (size_t)(sy / sub) * pitch;
+            uint8_t *dy_row = dy + (size_t)r * op;
+            uint8_t *duv_row = duv + (size_t)r * op;
+            for (unsigned x = 0; x < ow; x++) {
+                dy_row[x] = sy_row[xmap[x]];
+            }
+            for (unsigned x = 0; x < ow; x += 2) {
+                unsigned sx = xmap[x] & ~1u;
+                duv_row[x] = suv_row[sx];
+                duv_row[x + 1] = suv_row[sx + 1];
+            }
+            if (op > ow) {
+                memset(dy_row + ow, 0, op - ow);
+                memset(duv_row + ow, 128, op - ow);
+            }
+        }
+        g_free(xmap);
+        if (direct) {
+            z9_dma_ram_dirty(ty_mr, ty_off, target_n);
+            z9_dma_ram_dirty(tuv_mr, tuv_off, target_n);
+        } else {
+            ok = address_space_write(&address_space_memory, ty, MEMTXATTRS_UNSPECIFIED, output, target_n) == MEMTX_OK &&
+                address_space_write(&address_space_memory, tuv, MEMTXATTRS_UNSPECIFIED, output + target_n, target_n) == MEMTX_OK;
+        }
     }
     g_free(input); g_free(output);
     if (!ok) { s->capture_thumbnail_failed = true; return; }

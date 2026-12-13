@@ -128,6 +128,22 @@ static void z63_noc_provision(Z63Noc *n)
                     start = 0x40000000 + (e / 2) * 0x20000000ULL;
                     size = 0x20000000;
                 }
+                if (g == 12) {
+                    /* SD/SDIO group 12: slots 0..7 (wid 140..143 read /
+                     * 148..151 write) map full 1 GiB work RAM at bus
+                     * 0x40000000 (ADMA2 descriptors + work DRAM); slots
+                     * 8..15 (wid 144..147 read / 152..155 write) get four
+                     * non-overlapping 512 MiB apertures at 0x80000000..0xffffffff
+                     * for FUN_402e81f0 dynamic BUFFER_EXT (0x840000000+)
+                     * retargeting without colliding with work DRAM. */
+                    if (e >= 8 && e < 16) {
+                        start = 0x80000000ULL + ((e - 8) / 2) * 0x20000000ULL;
+                        size = 0x20000000ULL;
+                    } else {
+                        start = 0x40000000ULL;
+                        size = 0x40000000ULL;
+                    }
+                }
                 if (g == 16) {
                     start = 0x80000000;
                     size = 0x40000000;
@@ -139,7 +155,7 @@ static void z63_noc_provision(Z63Noc *n)
                 w[1] = start >> 32;
                 w[2] = (uint32_t)-size;
                 w[3] = (-size >> 32) & 0xf;        /* a 36-bit field */
-                if (g == 0 || (g >= 3 && g <= 5)) {     /* see above */
+                if (g == 0 || (g >= 3 && g <= 5) || g == 10) { /* see above + TL4 */
                     w[4] = (((start & ~0x3fULL) - 0x40000000) >> 28) << 27;
                     w[5] = 0;
                 }

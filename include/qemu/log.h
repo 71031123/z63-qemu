@@ -11,6 +11,10 @@
 /* Returns true if qemu_log() will really write somewhere. */
 bool qemu_log_enabled(void);
 
+/* TCG fast-path guard, maintained by the log and one-insn setters. */
+extern bool qemu_tb_cflags_slow_path;
+void qemu_log_set_one_insn_per_tb(bool enabled);
+
 /* Returns true if qemu_log() will write somewhere other than stderr. */
 bool qemu_log_separate(void);
 

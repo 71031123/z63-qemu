@@ -70,12 +70,21 @@ static const Z63McuKey z63_mcu_key_map[] = {
     { "zoom-out",     0x23, 0, 16 },        /* THUMBNAIL */
     { "zoom-in",      0x23, 0, 17 },        /* ZOOM */
     { "delete",       0x23, 0, 18 },
-    /* expander 0x22 (word 0x200141c0 at power-on). These names are the
-     * power-on path's; the run-time table at 0x80578be sends bits 9..13 to
-     * key bytes 63, 36, 35, 9, 45, which have not been followed to the
-     * EXPEED's names yet. */
+    /* expander 0x22 (word 0x200141c0 at power-on). The run-time table at
+     * 0x80578be maps each bit to a key byte; the EXPEED switch name of that
+     * byte was followed through the ID_SW0/1/2 packer (0x41011850) and the
+     * name tables at 0x42b8b27c/0x42b8b77c/0x42b8bc7c and measured on the
+     * model (press each bit, read the ID_SW bitmap at 0xa0406e590):
+     *   bit2 -> ID_SW0_ILLUMINATE        bit9  -> ID_SW1_FUNCTION_VPOS
+     *   bit3 -> ID_SW1_MOVIE (record)    bit10 -> ID_SW2_FN2
+     *   bit11 -> ID_SW0_FUNCTION          bit12 -> ID_SW0_EXP_CORRECT
+     *   bit13 -> key byte 45 (ID_SW2_SS_UP by the packer; not named here).
+     * `rec` and `movie-rec` are accepted names for the record button (bit3,
+     * ID_SW1_MOVIE), resolved to `movie` in z63_mcukey_find. Pressing it only
+     * sets ID_SW1_MOVIE; it does NOT reach StartMovie (0x40387d90) -- that
+     * dispatch is downstream (object table 0x45222270) and not key-driven. */
     { "illuminate",   0x22, 0, 2 },
-    { "movie",        0x22, 0, 3 },         /* movie-record button */
+    { "movie",        0x22, 0, 3 },         /* record button -> ID_SW1_MOVIE */
     { "fn-v",         0x22, 0, 9 },         /* FUNCTION_VPOS */
     { "fn2",          0x22, 0, 10 },
     { "fn",           0x22, 0, 11 },
@@ -103,6 +112,24 @@ static const Z63McuKey *z63_mcukey_find(const char *name)
     for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
         if (!strcmp(z63_mcu_key_map[i].name, name)) {
             return &z63_mcu_key_map[i];
+        }
+    }
+    /* `rec` / `movie-rec` name the record button (0x22 bit3, ID_SW1_MOVIE).
+     * Resolve them to the existing `movie` entry rather than adding duplicate
+     * table rows: two rows for one bit would drive it press-then-release in
+     * z63_mcukeys_set and leave the switch unpressed. */
+    if (!strcmp(name, "fn1")) {
+        for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+            if (!strcmp(z63_mcu_key_map[i].name, "fn")) {
+                return &z63_mcu_key_map[i];
+            }
+        }
+    }
+    if (!strcmp(name, "rec") || !strcmp(name, "movie-rec")) {
+        for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+            if (!strcmp(z63_mcu_key_map[i].name, "movie")) {
+                return &z63_mcu_key_map[i];
+            }
         }
     }
     return NULL;
@@ -190,6 +217,9 @@ typedef struct Z63McuDial {
     uint8_t port, pin_a, pin_b;
     int pending;                /* detents still to turn, signed */
     uint8_t phases;             /* phases already done of the current one */
+    uint8_t wait_ticks;         /* timer ticks waited for MCU IDR sample */
+    uint32_t last_idr_reads;    /* GPIO port IDR reads at last phase edge */
+    bool phase_held;            /* current phase awaiting MCU IDR sample */
 } Z63McuDial;
 
 /* The ladder, in rising level: each position's range of the 12-bit mean
@@ -213,9 +243,27 @@ static const struct {
     { "P",     0, 0, 3790, 4095 },
 };
 
+static const struct { int qcode; const char *name; } z63_mcu_kbd_map[] = {
+    { Q_KEY_CODE_UP, "up" }, { Q_KEY_CODE_DOWN, "down" },
+    { Q_KEY_CODE_LEFT, "left" }, { Q_KEY_CODE_RIGHT, "right" },
+    { Q_KEY_CODE_RET, "ok" }, { Q_KEY_CODE_KP_ENTER, "ok" },
+    { Q_KEY_CODE_M, "menu" }, { Q_KEY_CODE_P, "play" },
+    { Q_KEY_CODE_BACKSPACE, "delete" }, { Q_KEY_CODE_DELETE, "delete" },
+    { Q_KEY_CODE_H, "half" }, { Q_KEY_CODE_SPC, "full" },
+    { Q_KEY_CODE_D, "disp" }, { Q_KEY_CODE_I, "i" },
+    { Q_KEY_CODE_F1, "fn" }, { Q_KEY_CODE_F2, "fn2" },
+    { Q_KEY_CODE_R, "movie" }, { Q_KEY_CODE_A, "af-on" },
+    { Q_KEY_CODE_EQUAL, "zoom-in" }, { Q_KEY_CODE_MINUS, "zoom-out" },
+    { Q_KEY_CODE_W, "ss-up" }, { Q_KEY_CODE_S, "ss-down" },
+    { Q_KEY_CODE_Q, "ss-left" }, { Q_KEY_CODE_E, "ss-right" },
+};
+
 static struct {
     QEMUTimer *timer;
     Z63McuDial dial[2];
+    bool prop_held[ARRAY_SIZE(z63_mcu_key_map)];
+    bool kbd_held[ARRAY_SIZE(z63_mcu_key_map)];
+    bool kbd_code_held[ARRAY_SIZE(z63_mcu_kbd_map)];
 } z63_mcuin = {
     .dial = {
         { "dial-main", 4, 7, 13 },      /* PE7, PE13 */
@@ -250,6 +298,19 @@ static void z63_mcudial_tick(void *opaque)
         if (!d->pending) {
             continue;
         }
+        /* Hold each quadrature phase until the STM32 M4 has polled GPIOx->IDR
+         * at least 6 times (~3 full pin-A+pin-B debounce polls) since the
+         * previous phase edge, preventing dropped or sign-aliased detents
+         * under heavy MTTCG/IPU load (BUG-S39-05). Bounded by 40 ticks
+         * (~320ms virtual) in case the MCU is halted. */
+        uint32_t cur_reads = qatomic_read(&m->gpio[d->port].idr_reads);
+        if (d->phase_held &&
+            (uint32_t)(cur_reads - d->last_idr_reads) < 6u &&
+            d->wait_ticks < 40) {
+            d->wait_ticks++;
+            more = true;
+            continue;
+        }
         at = z63_mcudial_phase(m, d);
         while (gray[k] != at) {
             k++;
@@ -257,6 +318,9 @@ static void z63_mcudial_tick(void *opaque)
         next = gray[(k + (d->pending > 0 ? 1 : 3)) & 3];
         z63_stm32_gpio_drive(&m->gpio[d->port], d->pin_a, next >> 1);
         z63_stm32_gpio_drive(&m->gpio[d->port], d->pin_b, next & 1);
+        d->last_idr_reads = qatomic_read(&m->gpio[d->port].idr_reads);
+        d->phase_held = true;
+        d->wait_ticks = 0;
         if (++d->phases == 4) {
             d->phases = 0;
             d->pending += d->pending > 0 ? -1 : 1;
@@ -270,9 +334,26 @@ static void z63_mcudial_tick(void *opaque)
     }
 }
 
-/* One NAME=VALUE token; with `apply` false it is only checked. */
+static void z63_mcuin_reset_dials(void)
+{
+    if (z63_mcuin.timer) {
+        timer_del(z63_mcuin.timer);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(z63_mcuin.dial); i++) {
+        z63_mcuin.dial[i].pending = 0;
+        z63_mcuin.dial[i].phases = 0;
+        z63_mcuin.dial[i].wait_ticks = 0;
+        z63_mcuin.dial[i].last_idr_reads = 0;
+        z63_mcuin.dial[i].phase_held = false;
+    }
+}
+
+/* One NAME=VALUE token; with `apply` false it is only checked.
+ * When `dial_delta` is non-NULL, dial tokens are accumulated into `dial_delta`
+ * rather than applied immediately so opposite tokens in one QMP string
+ * coalesce cleanly without triggering an abort. */
 static bool z63_mcuin_token(Z63Stm32 *m, const char *token, bool apply,
-                            Error **errp)
+                            long *dial_delta, bool *dial_seen, Error **errp)
 {
     g_autofree char *name = g_strdup(token);
     char *value = strchr(name, '=');
@@ -289,6 +370,15 @@ static bool z63_mcuin_token(Z63Stm32 *m, const char *token, bool apply,
             error_setg(errp, "mcu-keys: %s wants +N or -N detents, 1..127",
                        name);
             return false;
+        }
+        if (dial_delta) {
+            if (!apply) {
+                dial_delta[i] += n;
+                if (dial_seen) {
+                    dial_seen[i] = true;
+                }
+            }
+            return true;
         }
         /* Turns the same way queue up; a turn back while one is still
          * playing would cut a detent short, so it waits its turn. */
@@ -365,6 +455,8 @@ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
 {
     g_auto(GStrv) names = g_strsplit_set(list ? list : "", ":,", -1);
     bool held[ARRAY_SIZE(z63_mcu_key_map)] = { false };
+    long dial_delta[ARRAY_SIZE(z63_mcuin.dial)] = { 0 };
+    bool dial_seen[ARRAY_SIZE(z63_mcuin.dial)] = { false };
     bool keys = !list || !*list;
 
     for (char **n = names; *n; n++) {
@@ -374,7 +466,7 @@ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
             continue;
         }
         if (strchr(*n, '=')) {
-            if (!z63_mcuin_token(m, *n, false, errp)) {
+            if (!z63_mcuin_token(m, *n, false, dial_delta, dial_seen, errp)) {
                 return false;
             }
             continue;
@@ -390,9 +482,44 @@ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
             held[z63_mcukey_find(k->also) - z63_mcu_key_map] = true;
         }
     }
+    /* Validate coalesced dial deltas before applying any controls or keys. */
+    for (unsigned i = 0; i < ARRAY_SIZE(z63_mcuin.dial); i++) {
+        Z63McuDial *d = &z63_mcuin.dial[i];
+
+        if (!dial_seen[i] || dial_delta[i] == 0) {
+            continue;
+        }
+        if (dial_delta[i] < -127 || dial_delta[i] > 127) {
+            error_setg(errp, "mcu-keys: %s net detents %ld out of range -127..127",
+                       d->name, dial_delta[i]);
+            return false;
+        }
+        if (d->pending && (dial_delta[i] > 0) != (d->pending > 0)) {
+            error_setg(errp, "mcu-keys: %s is still turning the other way "
+                       "(%d detents left)", d->name, d->pending);
+            return false;
+        }
+    }
     for (char **n = names; *n; n++) {
         if (strchr(*n, '=')) {
-            z63_mcuin_token(m, *n, true, &error_abort);
+            if (!z63_mcuin_token(m, *n, true, dial_delta, NULL, errp)) {
+                return false;
+            }
+        }
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(z63_mcuin.dial); i++) {
+        Z63McuDial *d = &z63_mcuin.dial[i];
+
+        if (!dial_seen[i] || dial_delta[i] == 0) {
+            continue;
+        }
+        if (!z63_mcuin.timer) {
+            z63_mcuin.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                           z63_mcudial_tick, m);
+        }
+        d->pending += dial_delta[i];
+        if (!timer_pending(z63_mcuin.timer)) {
+            z63_mcudial_tick(m);
         }
     }
     if (!keys) {
@@ -400,9 +527,25 @@ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
         return true;
     }
     for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
-        z63_mcukey_drive(m, &z63_mcu_key_map[i], held[i]);
+        z63_mcuin.prop_held[i] = held[i];
     }
-    error_report("Z63_MCUKEYS: held: %s", list && *list ? list : "(none)");
+    for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+        bool eff = z63_mcuin.prop_held[i] || z63_mcuin.kbd_held[i];
+        if (!eff) {
+            for (size_t j = 0; j < ARRAY_SIZE(z63_mcu_key_map); j++) {
+                if (z63_mcu_key_map[j].also &&
+                    !strcmp(z63_mcu_key_map[j].also, z63_mcu_key_map[i].name) &&
+                    (z63_mcuin.prop_held[j] || z63_mcuin.kbd_held[j])) {
+                    eff = true;
+                    break;
+                }
+            }
+        }
+        z63_mcukey_drive(m, &z63_mcu_key_map[i], eff);
+    }
+    if (z63_trace_mcu_enabled()) {
+        error_report("Z63_MCUKEYS: held: %s", list && *list ? list : "(none)");
+    }
     return true;
 }
 
@@ -439,31 +582,77 @@ static uint16_t z63_mcukeys_contacts(Z63Stm32 *m)
            (((closed >> 13) & 1) << Z63_RELEASE_FULL_BIT);
 }
 
+static bool z63_mcukeys_key_pressed(Z63Stm32 *m, const Z63McuKey *k)
+{
+    if (!k) {
+        return false;
+    }
+    if (k->expander) {
+        for (unsigned i = 0; i < ARRAY_SIZE(m->i2c_dev); i++) {
+            struct Z63Stm32I2cDev *d = &m->i2c_dev[i];
+            if (d->expander && d->addr == k->expander && k->bit <= 23) {
+                return !(d->inputs & (1u << k->bit));
+            }
+        }
+        return false;
+    }
+    Z63Stm32Gpio *g = &m->gpio[k->port];
+    return ((g->driven & ~g->level) >> k->bit) & 1;
+}
+
+static bool z63_mcukeys_key_held(Z63Stm32 *m, const char *name)
+{
+    return z63_mcukeys_key_pressed(m, z63_mcukey_find(name));
+}
+
+static bool z63_mcukeys_non_release_held(Z63Stm32 *m)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+        const Z63McuKey *k = &z63_mcu_key_map[i];
+        if (!strcmp(k->name, "half") || !strcmp(k->name, "full") ||
+            !strcmp(k->name, "af-on")) {
+            continue;
+        }
+        if (z63_mcukeys_key_pressed(m, k)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The display window's keyboard. */
 static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
 {
-    static const struct { int qcode; const char *name; } map[] = {
-        { Q_KEY_CODE_UP, "up" }, { Q_KEY_CODE_DOWN, "down" },
-        { Q_KEY_CODE_LEFT, "left" }, { Q_KEY_CODE_RIGHT, "right" },
-        { Q_KEY_CODE_RET, "ok" }, { Q_KEY_CODE_KP_ENTER, "ok" },
-        { Q_KEY_CODE_M, "menu" }, { Q_KEY_CODE_P, "play" },
-        { Q_KEY_CODE_BACKSPACE, "delete" }, { Q_KEY_CODE_DELETE, "delete" },
-        { Q_KEY_CODE_H, "half" }, { Q_KEY_CODE_SPC, "full" },
-        { Q_KEY_CODE_D, "disp" }, { Q_KEY_CODE_I, "i" },
-        { Q_KEY_CODE_F1, "fn" }, { Q_KEY_CODE_F2, "fn2" },
-        { Q_KEY_CODE_R, "movie" }, { Q_KEY_CODE_A, "af-on" },
-        { Q_KEY_CODE_EQUAL, "zoom-in" }, { Q_KEY_CODE_MINUS, "zoom-out" },
-        { Q_KEY_CODE_W, "ss-up" }, { Q_KEY_CODE_S, "ss-down" },
-        { Q_KEY_CODE_Q, "ss-left" }, { Q_KEY_CODE_E, "ss-right" },
-    };
+    for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_kbd_map); i++) {
+        if (z63_mcu_kbd_map[i].qcode == qcode) {
+            const char *name = z63_mcu_kbd_map[i].name;
+            const Z63McuKey *k = z63_mcukey_find(name);
+            size_t idx = (size_t)(k - z63_mcu_key_map);
+            bool any_alias = false;
 
-    for (size_t i = 0; i < ARRAY_SIZE(map); i++) {
-        if (map[i].qcode == qcode) {
-            const Z63McuKey *k = z63_mcukey_find(map[i].name);
-
-            z63_mcukey_drive(m, k, down);
-            if (k->also) {
-                z63_mcukey_drive(m, z63_mcukey_find(k->also), down);
+            z63_mcuin.kbd_code_held[i] = down;
+            for (size_t c = 0; c < ARRAY_SIZE(z63_mcu_kbd_map); c++) {
+                if (!strcmp(z63_mcu_kbd_map[c].name, name) &&
+                    z63_mcuin.kbd_code_held[c]) {
+                    any_alias = true;
+                    break;
+                }
+            }
+            z63_mcuin.kbd_held[idx] = any_alias;
+            for (size_t j = 0; j < ARRAY_SIZE(z63_mcu_key_map); j++) {
+                bool eff = z63_mcuin.prop_held[j] || z63_mcuin.kbd_held[j];
+                if (!eff) {
+                    for (size_t a = 0; a < ARRAY_SIZE(z63_mcu_key_map); a++) {
+                        if (z63_mcu_key_map[a].also &&
+                            !strcmp(z63_mcu_key_map[a].also,
+                                    z63_mcu_key_map[j].name) &&
+                            (z63_mcuin.prop_held[a] || z63_mcuin.kbd_held[a])) {
+                            eff = true;
+                            break;
+                        }
+                    }
+                }
+                z63_mcukey_drive(m, &z63_mcu_key_map[j], eff);
             }
             return;
         }

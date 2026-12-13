@@ -45,6 +45,22 @@ static __thread FILE *thread_file;
 static __thread Notifier qemu_log_thread_cleanup_notifier;
 
 unsigned qemu_loglevel;
+bool qemu_tb_cflags_slow_path;
+/* Protected with loglevel updates by global_mutex; not a hot-path read. */
+static bool log_one_insn_per_tb;
+
+static void qemu_log_update_tb_slow_path(void)
+{
+    qatomic_set(&qemu_tb_cflags_slow_path,
+                log_one_insn_per_tb || (qemu_loglevel & CPU_LOG_TB_NOCHAIN));
+}
+
+void qemu_log_set_one_insn_per_tb(bool enabled)
+{
+    QEMU_LOCK_GUARD(&global_mutex);
+    log_one_insn_per_tb = enabled;
+    qemu_log_update_tb_slow_path();
+}
 static bool log_per_thread;
 static GArray *debug_regions;
 
@@ -292,6 +308,7 @@ static bool qemu_set_log_internal(const char *filename, bool changed_name,
     log_flags |= LOG_TRACE;
 #endif
     qemu_loglevel = log_flags;
+    qemu_log_update_tb_slow_path();
 
     daemonized = is_daemonized();
     need_to_open_file = false;

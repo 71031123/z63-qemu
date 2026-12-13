@@ -120,8 +120,16 @@
 #ifndef HW_ARM_NIKON_Z63_GFX_H
 #define HW_ARM_NIKON_Z63_GFX_H
 
+#include <float.h>
 #include <math.h>
 #include "qemu/bitops.h"
+
+/* S10_PERF2_OPT: the per-pixel helpers are called once per pixel of
+ * the YUVA / op-2 inner loops; keep them inline and let the loop
+ * hoist the parts that do not depend on x. */
+#ifndef Z63_GFX_PIXEL_HOT
+#define Z63_GFX_PIXEL_HOT static inline __attribute__((always_inline))
+#endif
 
 #define Z63_GFX_BASE         0x15540000ULL
 #define Z63_GFX_SIZE         0x10000
@@ -130,6 +138,8 @@
 #define Z63_GFX_FIFO_B       128
 #define Z63_GFX_RING_SLOTS   32
 #define Z63_GFX_MAX_LIST     4096     /* words in one ring descriptor */
+
+#define Z63_GFX_PROGRAM_PREFIX_BYTES 96u
 
 #define Z63_GFX_EV_RING      (1u << 11)
 #define Z63_GFX_EV_A48       (1u << 24)
@@ -199,7 +209,70 @@ typedef struct Z63Gfx {
      * to something else; the picture is then knowingly incomplete. */
     bool skip_unmodelled;
     GHashTable *skipped;               /* reason -> count */
+    /* FIFO B op 2 (0x2000): the layer commit. The header says ten payload
+     * words follow; they are collected here and replayed at the tenth. */
+    uint32_t op2[10];
+    unsigned op2_got;
+    bool op2_pending;
+    uint64_t op2_jobs;
+    /* Host-only reusable scratch buffers & path-program fingerprint cache
+     * (never serialized in VMState). */
+    uint8_t *scratch_src;
+    size_t scratch_src_cap;
+    uint8_t *scratch_color;
+    size_t scratch_color_cap;
+    uint8_t *scratch_alpha;
+    size_t scratch_alpha_cap;
+    uint8_t *scratch_target;
+    size_t scratch_target_cap;
+    uint32_t *scratch_ring_list;
+    size_t scratch_ring_cap;
+    uint8_t cached_prog_raw[2][Z63_GFX_PROGRAM_PREFIX_BYTES];
+    unsigned cached_prog_kind[2];
+    bool cached_prog_valid[2];
+    /* Wave 3 host-only acceleration caches, scratch buffers & perf telemetry
+     * (never serialized in VMState; self-validated against guest registers so
+     * VMState load / reset can never observe stale host state). */
+    void *color_cache;
+    void *yuv_cache;
+    uint8_t *scratch_row_info;
+    size_t scratch_row_info_cap;
+    uint8_t *scratch_spans;
+    size_t scratch_spans_cap;
+    uint8_t *scratch_xcols;
+    size_t scratch_xcols_cap;
+    uint8_t *scratch_path_cov;
+    size_t scratch_path_cov_cap;
+    uint8_t *scratch_path_cross;
+    size_t scratch_path_cross_cap;
+    uint8_t *scratch_path_starts;
+    size_t scratch_path_starts_cap;
+    uint8_t *scratch_path_active;
+    size_t scratch_path_active_cap;
+    uint64_t perf_yuva_jobs;
+    uint64_t perf_yuva_ns;
+    uint64_t perf_yuva_zero_rows;
+    uint64_t perf_yuva_solid_rows;
+    uint64_t perf_yuva_zero_pairs;
+    uint64_t perf_yuva_uniform_pairs;
+    uint64_t perf_yuva_uniform_px;
+    uint64_t perf_yuva_direct_dst;
+    uint64_t perf_yuva_direct_src;
+    uint64_t perf_yuva_read_skipped;
+    uint64_t perf_yuva_write_coalesced;
+    uint64_t perf_verify_jobs;
+    uint64_t perf_verify_mismatches;
 } Z63Gfx;
+
+static inline uint8_t *z63_gfx_scratch(uint8_t **buf, size_t *cap, size_t need)
+{
+    if (need > *cap) {
+        size_t alloc = need < 4096 ? 4096 : need;
+        *buf = g_realloc(*buf, alloc);
+        *cap = alloc;
+    }
+    return *buf;
+}
 
 static void z63_gfx_first(Z63Gfx *g, unsigned bit, const char *fmt, ...)
     G_GNUC_PRINTF(3, 4);
@@ -325,15 +398,37 @@ static bool z63_gfx_color_ready(Z63Gfx *g)
     return true;
 }
 
-static void z63_gfx_color_pixel(Z63Gfx *g, const uint8_t *in, uint8_t *out)
+static inline int64_t z63_gfx_thread_ns(void)
 {
-    /* z9: byte-indexed 12-bit input LUT, signed Q10 matrix, piecewise
-     * output LUT on the ROM identity table's knots. Alpha preserved. */
-    static const unsigned knots[33] = {
-        0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192,
-        256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304,
-        2560, 2816, 3072, 3328, 3584, 3840, 4096,
-    };
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    }
+#endif
+    return qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+}
+
+static const unsigned z63_gfx_color_knots[33] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192,
+    256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304,
+    2560, 2816, 3072, 3328, 3584, 3840, 4096,
+};
+
+/* Every knot difference above is an exact power of two, so each reciprocal is
+ * exact in IEEE-754 binary64. */
+static const double z63_gfx_color_knots_inv[32] = {
+    1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.25, 0.25,
+    0.125, 0.125, 0.0625, 0.0625, 0.03125, 0.03125, 0.015625, 0.015625,
+    0.0078125, 0.0078125, 0.00390625, 0.00390625, 0.00390625,
+    0.00390625, 0.00390625, 0.00390625, 0.00390625, 0.00390625,
+    0.00390625, 0.00390625, 0.00390625, 0.00390625, 0.00390625,
+    0.00390625,
+};
+
+/* Unmodified scalar reference for diagonal LUT construction and Z63_GFX_VERIFY=1. */
+static void z63_gfx_color_pixel_ref(Z63Gfx *g, const uint8_t *in, uint8_t *out)
+{
     uint32_t *c48 = g->bank[6];
 
     memcpy(out, in, 4);
@@ -342,23 +437,206 @@ static void z63_gfx_color_pixel(Z63Gfx *g, const uint8_t *in, uint8_t *out)
     }
     for (unsigned c = 0; c < 3; c++) {
         double v = 0;
-        unsigned seg = 0;
+        unsigned seg;
         uint32_t entry;
         double value;
 
         for (unsigned k = 0; k < 3; k++) {
             v += sextract32(c48[0x201 + c * 3 + k], 0, 12) *
-                 (double)g->color_tables[k][in[k]] / 1024.0;
+                 (double)g->color_tables[k][in[k]] * 0x1p-10;
         }
         v = MIN(4096.0, MAX(0.0, v));
-        while (seg < 31 && v >= knots[seg + 1]) {
-            seg++;
+        {
+            unsigned lo = 0, hi = 31;
+
+            while (lo < hi) {
+                unsigned mid = (lo + hi + 1) >> 1;
+
+                if (v >= (double)z63_gfx_color_knots[mid]) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            seg = lo;
         }
         entry = g->color_tables[c + 3][seg];
         value = (entry & 0xfff) + sextract32(entry, 12, 12) *
-                (v - knots[seg]) / (knots[seg + 1] - knots[seg]);
-        out[c] = MIN(255, MAX(0, (int)floor(value / 16.0 + 0.5)));
+                (v - z63_gfx_color_knots[seg]) * z63_gfx_color_knots_inv[seg];
+        out[c] = MIN(255, MAX(0, (int)floor(value * 0x1p-4 + 0.5)));
     }
+}
+
+/* Exact O(1) mapping from vi = floor(v) in [0..4095] to the last knot index
+ * seg in [0..31] with z63_gfx_color_knots[seg] <= v (all knots are integers). */
+static inline unsigned z63_gfx_knot_seg(unsigned vi)
+{
+    if (vi < 4u) {
+        return vi;
+    }
+    if (vi < 1024u) {
+        unsigned e = 31u - (unsigned)__builtin_clz(vi);
+        return (e << 1) + ((vi >> (e - 1u)) & 1u);
+    }
+    return 20u + ((vi - 1024u) >> 8);
+}
+
+#define Z63_GFX_COLOR_DM_SIZE 4096u
+#define Z63_GFX_COLOR_DM_MASK (Z63_GFX_COLOR_DM_SIZE - 1u)
+
+typedef struct Z63GfxColorCache {
+    bool valid;
+    bool enabled;
+    bool diagonal;
+    uint32_t regs[10];                /* exact copy of c48[0x200..0x209] */
+    uint32_t in_tables[3][256];       /* exact copy of color_tables[0..2] */
+    uint32_t out_tables[3][32];       /* exact copy of color_tables[3..5][0..31] */
+    uint8_t zero_out[4];              /* color_pixel({0, 0, 0, 0}) */
+    uint8_t diag_lut[3][256];         /* exact 1D LUT when matrix is diagonal */
+    int32_t m_q10[3][3][256];         /* exact M[c][k] * color_tables[k][x] */
+    double out_base[3][32];           /* (entry & 0xfff) */
+    double out_slope[3][32];          /* sextract32(entry,12,12) * knots_inv[seg] */
+    uint32_t dm_key[Z63_GFX_COLOR_DM_SIZE];
+    uint32_t dm_val[Z63_GFX_COLOR_DM_SIZE];
+} Z63GfxColorCache;
+
+static Z63GfxColorCache *z63_gfx_color_cache_ensure(Z63Gfx *g)
+{
+    Z63GfxColorCache *cc = (Z63GfxColorCache *)g->color_cache;
+    uint32_t *c48 = g->bank[6];
+
+    if (!cc) {
+        cc = g_new0(Z63GfxColorCache, 1);
+        g->color_cache = cc;
+    }
+    if (!c48[0x200]) {
+        if (!cc->valid || cc->enabled) {
+            cc->valid = true;
+            cc->enabled = false;
+            cc->diagonal = true;
+            memset(cc->zero_out, 0, 4);
+        }
+        return cc;
+    }
+    /* Self-validate against exact guest registers + tables (~100 ns L1 memcmp);
+     * immune to VMState load or reset without touching VMState wire format. */
+    if (cc->valid && cc->enabled &&
+        memcmp(cc->regs, &c48[0x200], sizeof(cc->regs)) == 0 &&
+        memcmp(cc->in_tables, g->color_tables, sizeof(cc->in_tables)) == 0 &&
+        memcmp(cc->out_tables[0], g->color_tables[3], 32 * sizeof(uint32_t)) == 0 &&
+        memcmp(cc->out_tables[1], g->color_tables[4], 32 * sizeof(uint32_t)) == 0 &&
+        memcmp(cc->out_tables[2], g->color_tables[5], 32 * sizeof(uint32_t)) == 0) {
+        return cc;
+    }
+
+    memcpy(cc->regs, &c48[0x200], sizeof(cc->regs));
+    memcpy(cc->in_tables, g->color_tables, sizeof(cc->in_tables));
+    for (unsigned c = 0; c < 3; c++) {
+        memcpy(cc->out_tables[c], g->color_tables[c + 3], 32 * sizeof(uint32_t));
+    }
+    cc->valid = true;
+    cc->enabled = true;
+
+    int32_t mat[3][3];
+    bool diag = true;
+    for (unsigned c = 0; c < 3; c++) {
+        for (unsigned k = 0; k < 3; k++) {
+            mat[c][k] = sextract32(c48[0x201 + c * 3 + k], 0, 12);
+            if (c != k && mat[c][k] != 0) {
+                diag = false;
+            }
+        }
+    }
+    cc->diagonal = diag;
+
+    {
+        const uint8_t z_in[4] = { 0, 0, 0, 0 };
+        z63_gfx_color_pixel_ref(g, z_in, cc->zero_out);
+    }
+
+    if (diag) {
+        for (unsigned x = 0; x < 256; x++) {
+            uint8_t px_in[4] = { (uint8_t)x, (uint8_t)x, (uint8_t)x, 0 };
+            uint8_t px_out[4];
+            z63_gfx_color_pixel_ref(g, px_in, px_out);
+            cc->diag_lut[0][x] = px_out[0];
+            cc->diag_lut[1][x] = px_out[1];
+            cc->diag_lut[2][x] = px_out[2];
+        }
+    } else {
+        for (unsigned c = 0; c < 3; c++) {
+            for (unsigned k = 0; k < 3; k++) {
+                int32_t mck = mat[c][k];
+                for (unsigned x = 0; x < 256; x++) {
+                    cc->m_q10[c][k][x] = mck * (int32_t)g->color_tables[k][x];
+                }
+            }
+            for (unsigned seg = 0; seg < 32; seg++) {
+                uint32_t entry = g->color_tables[c + 3][seg];
+                cc->out_base[c][seg] = (double)(entry & 0xfff);
+                cc->out_slope[c][seg] = (double)sextract32(entry, 12, 12) *
+                                        z63_gfx_color_knots_inv[seg];
+            }
+        }
+        memset(cc->dm_key, 0, sizeof(cc->dm_key));
+    }
+    return cc;
+}
+
+static inline void z63_gfx_color_pixel_cached(Z63GfxColorCache *cc,
+                                              const uint8_t *in, uint8_t *out)
+{
+    if (!cc->enabled) {
+        memcpy(out, in, 4);
+        return;
+    }
+    if (cc->diagonal) {
+        out[0] = cc->diag_lut[0][in[0]];
+        out[1] = cc->diag_lut[1][in[1]];
+        out[2] = cc->diag_lut[2][in[2]];
+        out[3] = in[3];
+        return;
+    }
+    uint32_t rgb = ((uint32_t)in[0] << 16) | ((uint32_t)in[1] << 8) | in[2];
+    uint32_t key = 0x01000000u | rgb;
+    uint32_t slot = ((in[0] * 73u) ^ (in[1] * 151u) ^ (in[2] * 283u)) &
+                    Z63_GFX_COLOR_DM_MASK;
+    if (cc->dm_key[slot] == key) {
+        uint32_t packed = cc->dm_val[slot];
+        out[0] = (uint8_t)(packed >> 16);
+        out[1] = (uint8_t)(packed >> 8);
+        out[2] = (uint8_t)packed;
+        out[3] = in[3];
+        return;
+    }
+    out[3] = in[3];
+    for (unsigned c = 0; c < 3; c++) {
+        int32_t s_q10 = cc->m_q10[c][0][in[0]] + cc->m_q10[c][1][in[1]] +
+                        cc->m_q10[c][2][in[2]];
+        double v;
+        unsigned seg;
+        if (s_q10 <= 0) {
+            v = 0.0;
+            seg = 0;
+        } else if (s_q10 >= (4096 << 10)) {
+            v = 4096.0;
+            seg = 31;
+        } else {
+            v = (double)s_q10 * 0x1p-10;
+            seg = z63_gfx_knot_seg((unsigned)(s_q10 >> 10));
+        }
+        double value = cc->out_base[c][seg] +
+                       cc->out_slope[c][seg] * (v - (double)z63_gfx_color_knots[seg]);
+        out[c] = (uint8_t)MIN(255, MAX(0, (int)floor(value * 0x1p-4 + 0.5)));
+    }
+    cc->dm_key[slot] = key;
+    cc->dm_val[slot] = ((uint32_t)out[0] << 16) | ((uint32_t)out[1] << 8) | out[2];
+}
+
+static void z63_gfx_color_pixel(Z63Gfx *g, const uint8_t *in, uint8_t *out)
+{
+    Z63GfxColorCache *cc = z63_gfx_color_cache_ensure(g);
+    z63_gfx_color_pixel_cached(cc, in, out);
 }
 
 /* Target height from 0x43 slot 0x12c; image control bit 31 = rows down. */
@@ -385,22 +663,186 @@ typedef struct Z63GfxImage {
     unsigned width, height, stride;
     bool a8, stencil, filter;
     uint8_t paint[4];
-    double m[9], det;
+    double m[9], det, inv_det;
 } Z63GfxImage;
 
-static bool z63_gfx_image_pos(const Z63GfxImage *in, unsigned x, unsigned y,
-                              double *sx, double *sy)
+Z63_GFX_PIXEL_HOT
+bool z63_gfx_image_pos(const Z63GfxImage *in, unsigned x, unsigned y,
+                       double *sx, double *sy)
 {
     const double *m = in->m;
     double tx = x + 0.5 - m[2], ty = y + 0.5 - m[5];
 
-    *sx = (m[4] * tx - m[1] * ty) / in->det;
-    *sy = (m[0] * ty - m[3] * tx) / in->det;
+    const double inv = in->inv_det;
+    *sx = (m[4] * tx - m[1] * ty) * inv;
+    *sy = (m[0] * ty - m[3] * tx) * inv;
     return *sx >= 0 && *sx < in->width && *sy >= 0 && *sy < in->height;
 }
 
-static void z63_gfx_image_sample(Z63Gfx *g, const Z63GfxImage *in,
-                                 double sx, double sy, uint8_t *out)
+/*
+ * Bound the integer x coverage for one target row. The interval is only a
+ * conservative candidate; z63_gfx_image_pos remains the pixel predicate.
+ * Extra boundary pixels are harmless for allocation, and debug builds compare
+ * the filtered candidate coverage with a full row scan.
+ */
+static bool z63_gfx_image_parse_xspan(const Z63GfxImage *in, unsigned y,
+                                      unsigned x0, unsigned x1,
+                                      unsigned *begin, unsigned *end)
+{
+    const double *m = in->m;
+    double lo = x0, hi = (double)x1 + 1.0;
+    double ty = y + 0.5 - m[5];
+    double ax, bx, ay, by;
+    double a[2], b[2], limit[2] = { in->width, in->height };
+    bool empty = false;
+
+    if (!isfinite(in->det) || in->det == 0.0) {
+        return false;
+    }
+    ax = m[4] / in->det;
+    bx = (m[4] * (0.5 - m[2]) - m[1] * ty) / in->det;
+    ay = -m[3] / in->det;
+    by = (-m[3] * (0.5 - m[2]) + m[0] * ty) / in->det;
+    a[0] = ax;
+    b[0] = bx;
+    a[1] = ay;
+    b[1] = by;
+
+    for (unsigned i = 0; i < 2; i++) {
+        double lower, upper;
+
+        if (!isfinite(a[i]) || !isfinite(b[i]) || !isfinite(limit[i]) ||
+            limit[i] <= 0.0) {
+            return false;
+        }
+        if (a[i] == 0.0) {
+            double tol = 16.0 * DBL_EPSILON *
+                         MAX(1.0, MAX(fabs(b[i]), limit[i]));
+
+            if (b[i] < -tol || b[i] >= limit[i] + tol) {
+                empty = true;
+                break;
+            }
+            if (b[i] < 0.0 || b[i] >= limit[i]) {
+                /* Near a floating boundary: let the verifier use full scan. */
+                *begin = x0;
+                *end = x1 + 1;
+                return true;
+            }
+            continue;
+        }
+        if (a[i] > 0.0) {
+            lower = -b[i] / a[i];
+            upper = (limit[i] - b[i]) / a[i];
+        } else {
+            lower = (limit[i] - b[i]) / a[i];
+            upper = -b[i] / a[i];
+        }
+        if (!isfinite(lower) || !isfinite(upper)) {
+            return false;
+        }
+        lo = MAX(lo, lower);
+        hi = MIN(hi, upper);
+        if (lo > hi) {
+            double tol = 16.0 * DBL_EPSILON *
+                         MAX(1.0, MAX(fabs(lo), fabs(hi)));
+
+            if (lo - hi <= tol) {
+                *begin = x0;
+                *end = x1 + 1;
+                return true;
+            }
+            empty = true;
+            break;
+        }
+    }
+    if (empty) {
+        *begin = x0;
+        *end = x0;
+        return true;
+    }
+    lo = MAX(lo, (double)x0);
+    hi = MIN(hi, (double)x1 + 1.0);
+    if (lo > hi) {
+        *begin = x0;
+        *end = x0;
+        return true;
+    }
+
+    /* Widen both ends by two pixels to absorb endpoint rounding. */
+    int64_t first = (int64_t)floor(lo) - 2;
+    int64_t last = (int64_t)ceil(hi) + 2;
+    first = MAX(first, (int64_t)x0);
+    last = MIN(last, (int64_t)x1 + 1);
+    *begin = first;
+    *end = last;
+    return true;
+}
+
+#if !defined(G_DISABLE_ASSERT)
+static void z63_gfx_image_span_debug_selftest(void)
+{
+    static const double matrices[3][7] = {
+        { 1.0, 0.0, 30.0, 0.0, 1.0, 20.0, 1.0 },
+        { 0.5, 0.0, -100.0, 0.0, 0.75, -80.0, 0.375 },
+        { 0.875, 0.125, 80.0, -0.25, 1.125, 120.0, 1.015625 },
+    };
+    uint64_t rows = 0, hits = 0;
+
+    for (unsigned k = 0; k < ARRAY_SIZE(matrices); k++) {
+        Z63GfxImage in = { 0 };
+
+        in.width = 640;
+        in.height = 480;
+        memcpy(in.m, matrices[k], 6 * sizeof(double));
+        in.det = matrices[k][6];
+        in.inv_det = (in.det != 0.0) ? (1.0 / in.det) : 0.0;
+        for (unsigned y = 0; y < 682; y++) {
+            unsigned parsed_begin, parsed_end;
+            unsigned full_begin = 1024, full_end = 0;
+            unsigned check_begin = 1024, check_end = 0;
+            uint64_t full_hits = 0, parsed_hits = 0;
+
+            if (!z63_gfx_image_parse_xspan(&in, y, 0, 1023,
+                                            &parsed_begin, &parsed_end)) {
+                parsed_begin = 0;
+                parsed_end = 1024;
+            }
+            for (unsigned x = 0; x < 1024; x++) {
+                double sx, sy;
+
+                if (z63_gfx_image_pos(&in, x, y, &sx, &sy)) {
+                    full_begin = MIN(full_begin, x);
+                    full_end = x + 1;
+                    full_hits++;
+                }
+            }
+            for (unsigned x = parsed_begin; x < parsed_end; x++) {
+                double sx, sy;
+
+                if (z63_gfx_image_pos(&in, x, y, &sx, &sy)) {
+                    check_begin = MIN(check_begin, x);
+                    check_end = x + 1;
+                    parsed_hits++;
+                }
+            }
+            g_assert(check_begin == full_begin);
+            g_assert(check_end == full_end);
+            g_assert(parsed_hits == full_hits);
+            g_assert(!full_hits ||
+                     (parsed_begin <= full_begin && parsed_end >= full_end));
+            rows++;
+            hits += full_hits;
+        }
+    }
+    error_report("Z63_GFX: P4.2 debug selftest cases=3 rows=%" PRIu64
+                 " full_scan_hits=%" PRIu64 " violations=0", rows, hits);
+}
+#endif
+
+Z63_GFX_PIXEL_HOT
+void z63_gfx_image_sample(Z63Gfx *g, const Z63GfxImage *in,
+                          double sx, double sy, uint8_t *out)
 {
     unsigned bpp = in->a8 ? 1 : 4;
     uint8_t rgba[4];
@@ -446,12 +888,16 @@ static void z63_gfx_image_sample(Z63Gfx *g, const Z63GfxImage *in,
     if (in->stencil) {
         memcpy(out, in->paint, 4);
         out[3] = (rgba[3] * in->paint[3] + 127) / 255;
+    } else if (!g->bank[6][0x200]) {
+        /* z63_gfx_color_pixel's own early-out, minus the call. */
+        memcpy(out, rgba, 4);
     } else {
         z63_gfx_color_pixel(g, rgba, out);
     }
 }
 
-static void z63_gfx_blend(const uint8_t *a, uint8_t *b, bool over)
+Z63_GFX_PIXEL_HOT void z63_gfx_blend(const uint8_t *a, uint8_t *b,
+                                     bool over)
 {
     if (!over) {
         memcpy(b, a, 4);
@@ -472,17 +918,82 @@ static int z63_gfx_yuv_round(int v, unsigned shift)
     return (v >> shift) + ((v >> (shift - 1)) & 1);
 }
 
+typedef struct Z63GfxYuvLut {
+    int32_t encode[3][3][256];
+    int32_t decode_y[3][256];
+    int32_t decode_uv[3][2][256];
+} Z63GfxYuvLut;
+
+typedef struct Z63GfxYuvCache {
+    bool valid;
+    bool has_decode;
+    uint32_t enc_regs[9];
+    uint32_t dec_regs[9];
+    Z63GfxYuvLut lut;
+} Z63GfxYuvCache;
+
+/* Preserve each signed multiply/shift before the original ordered sum. */
+static void z63_gfx_yuv_lut_init(Z63Gfx *g, Z63GfxYuvLut *lut,
+                                 bool with_decode)
+{
+    for (unsigned row = 0; row < 3; row++) {
+        for (unsigned c = 0; c < 3; c++) {
+            int32_t ec = sextract32(g->bank[6][0x901 + row * 3 + c],
+                                    0, 11);
+            int32_t dc = sextract32(g->bank[6][0x911 + row * 3 + c],
+                                    0, 11);
+
+            for (unsigned v = 0; v < 256; v++) {
+                lut->encode[row][c][v] = (ec * (int32_t)v) >> 6;
+                if (with_decode && c == 0) {
+                    lut->decode_y[row][v] = (dc * (int32_t)v) >> 6;
+                } else if (with_decode) {
+                    int32_t signed_v = (int32_t)v - 128;
+                    lut->decode_uv[row][c - 1][v] =
+                        (dc * signed_v) >> 6;
+                }
+            }
+        }
+    }
+}
+
+static const Z63GfxYuvLut *z63_gfx_yuv_lut_cached(Z63Gfx *g, bool with_decode)
+{
+    Z63GfxYuvCache *yc = (Z63GfxYuvCache *)g->yuv_cache;
+    uint32_t *c48 = g->bank[6];
+
+    if (!yc) {
+        yc = g_new0(Z63GfxYuvCache, 1);
+        g->yuv_cache = yc;
+    }
+    bool enc_match = yc->valid &&
+                     memcmp(yc->enc_regs, &c48[0x901], sizeof(yc->enc_regs)) == 0;
+    bool dec_match = !with_decode ||
+                     (yc->has_decode &&
+                      memcmp(yc->dec_regs, &c48[0x911], sizeof(yc->dec_regs)) == 0);
+    if (!enc_match || !dec_match) {
+        z63_gfx_yuv_lut_init(g, &yc->lut, with_decode);
+        memcpy(yc->enc_regs, &c48[0x901], sizeof(yc->enc_regs));
+        if (with_decode) {
+            memcpy(yc->dec_regs, &c48[0x911], sizeof(yc->dec_regs));
+        }
+        yc->valid = true;
+        yc->has_decode = with_decode;
+    }
+    return &yc->lut;
+}
+
 /* z9: the CPU's integer form for control 0x4e4e0002 -- Y0, Y1, U, V. */
-static void z63_gfx_yuv_encode(Z63Gfx *g, const uint8_t rgba[2][4],
-                               uint8_t *out)
+Z63_GFX_PIXEL_HOT
+void z63_gfx_yuv_encode(const Z63GfxYuvLut *lut,
+                        const uint8_t rgba[2][4], uint8_t *out)
 {
     for (unsigned p = 0; p < 2; p++) {
         for (unsigned row = 0; row < (p ? 1 : 3); row++) {
             int v = 0;
 
             for (unsigned c = 0; c < 3; c++) {
-                v += (sextract32(g->bank[6][0x901 + row * 3 + c], 0, 11) *
-                      rgba[p][c]) >> 6;
+                v += lut->encode[row][c][rgba[p][c]];
             }
             out[row ? row + 1 : p] = CLAMP(z63_gfx_yuv_round(v, 4) +
                                            (row ? 128 : 0), 0, 255);
@@ -490,19 +1001,19 @@ static void z63_gfx_yuv_encode(Z63Gfx *g, const uint8_t rgba[2][4],
     }
 }
 
-static void z63_gfx_yuv_decode(Z63Gfx *g, const uint8_t *packed,
-                               const uint8_t *alpha, uint8_t rgba[2][4])
+Z63_GFX_PIXEL_HOT
+void z63_gfx_yuv_decode(const Z63GfxYuvLut *lut,
+                        const uint8_t *packed, const uint8_t *alpha,
+                        uint8_t rgba[2][4])
 {
     for (unsigned p = 0; p < 2; p++) {
         int ch[3] = { packed[p], packed[2] - 128, packed[3] - 128 };
 
         for (unsigned row = 0; row < 3; row++) {
-            int v = 0;
+            int v = lut->decode_y[row][ch[0]];
 
-            for (unsigned c = 0; c < 3; c++) {
-                v += (sextract32(g->bank[6][0x911 + row * 3 + c], 0, 11) *
-                      ch[c]) >> 6;
-            }
+            v += lut->decode_uv[row][0][ch[1] + 128];
+            v += lut->decode_uv[row][1][ch[2] + 128];
             rgba[p][row] = CLAMP(z63_gfx_yuv_round(v, 2), 0, 255);
         }
         rgba[p][3] = alpha[p];
@@ -528,8 +1039,959 @@ static bool z63_gfx_yuv_valid(Z63Gfx *g, unsigned reg)
 }
 
 typedef struct Z63GfxSpan {
-    unsigned row, begin, end;
+    unsigned row, begin, end; /* parsed candidate interval */
+    unsigned covered_begin, covered_end; /* exact image_pos coverage */
+    uint64_t covered_pixels;
 } Z63GfxSpan;
+
+
+/*
+ * S10_PERF2_OPT: the YUVA draw's inner loop, specialised for the shape the
+ * menu actually sends -- a scaled, axis-aligned RGBA layer (720x480 -> 1024x688
+ * at 1.42x measured; see work/.../out/S10_PERF2_gfx_yuva_speedup.md).
+ *
+ * With m[1] == 0 and m[3] == 0 the affine map separates: the source x of a
+ * target pixel depends on x alone and its source y on y alone.  The whole
+ * horizontal geometry -- source column, bilinear fraction, the two clamped
+ * texel columns -- is therefore the same on every row and is built once per
+ * draw into Z63GfxYuvaCol[]; the vertical geometry (iy, fy, 1-fy and the two
+ * source row pointers) is hoisted once per row.
+ *
+ * The colour chain is not assumed to be off: the specialised row ends in the
+ * same memcpy / z63_gfx_color_pixel tail z63_gfx_image_sample has.
+ *
+ * No arithmetic result changes.  z63_gfx_yuva_sx drops the m[1] * ty term, but
+ * the term is a zero (m[1] == 0) and subtracting a zero cannot change a
+ * non-zero numerator; when the numerator IS zero the two differ only in the
+ * sign of the zero, which cannot change the coverage predicate, the (unsigned)
+ * conversion or floor(sx - 0.5).  Z63GfxYuvaCol.hit is z63_gfx_image_pos's own
+ * x predicate, and every product, sum, floor and division below is the one
+ * z63_gfx_image_sample / z63_gfx_blend / z63_gfx_yuv_encode performs, in the
+ * same order.  Scripts/S10_PERF2/yuva_equiv.c proves the 0-mismatch claim by
+ * comparing every written byte of both surfaces with the unmodified kernel.
+ */
+typedef struct Z63GfxYuvaCol {
+    bool hit;                  /* z63_gfx_image_pos's x predicate */
+    unsigned xx0, xx1;         /* the two clamped texel columns */
+    uint64_t tile_bit;         /* 16-texel horizontal tile mask (width<=1024) */
+    double fx, ox;             /* bilinear fraction and 1 - fx */
+} Z63GfxYuvaCol;
+
+static inline double z63_gfx_yuva_sx(const Z63GfxImage *in, unsigned x)
+{
+    const double *m = in->m;
+
+    return (m[4] * ((double)x + 0.5 - m[2])) * in->inv_det;
+}
+
+static void z63_gfx_yuva_cols_build(const Z63GfxImage *in, unsigned x1,
+                                    Z63GfxYuvaCol *cols)
+{
+    for (unsigned x = 0; x <= x1; x++) {
+        Z63GfxYuvaCol *c = &cols[x];
+        double sx = z63_gfx_yuva_sx(in, x);
+        int ix = (int)floor(sx - 0.5);
+        double fx = sx - 0.5 - ix;
+
+        c->hit = sx >= 0 && sx < (double)in->width;
+        c->fx = fx;
+        c->ox = 1 - fx;
+        c->xx0 = CLAMP(ix, 0, (int)in->width - 1);
+        c->xx1 = CLAMP(ix + 1, 0, (int)in->width - 1);
+        c->tile_bit = (in->width <= 1024)
+                      ? ((1ULL << (c->xx0 >> 4)) | (1ULL << (c->xx1 >> 4)))
+                      : ~0ULL;
+    }
+}
+
+/* One target row of the specialised path.  False means "not handled here": the
+ * caller then runs the general loop, which draws the same nothing for an
+ * off-image row, so the two paths cannot diverge. */
+typedef struct Z63GfxRowInfo {
+    uint64_t tile_mask;   /* 16-texel alpha bitmask (width<=1024), else 0 or ~0ULL */
+    uint32_t solid_px;    /* first RGBA32 pixel in source row */
+    uint32_t is_solid;    /* 1 iff every pixel in source row == solid_px */
+} Z63GfxRowInfo;
+
+typedef struct Z63GfxSolidCache {
+    bool valid;
+    uint32_t in_u32;
+    uint32_t packed_u32;  /* {Y0, Y1, U, V} */
+    uint16_t yy16;        /* {Y0, Y1} for planar */
+    uint16_t uv16;        /* {U, V} for planar */
+    uint8_t alpha;
+} Z63GfxSolidCache;
+
+static inline void z63_gfx_solid_cache_update(Z63GfxSolidCache *sc,
+                                              Z63GfxColorCache *cc,
+                                              const Z63GfxYuvLut *lut,
+                                              uint32_t s00)
+{
+    if (!sc->valid || sc->in_u32 != s00) {
+        uint8_t bil_s[4], smp_s[4], pk_s[4], spair[2][4];
+        memcpy(bil_s, &s00, 4);
+        z63_gfx_color_pixel_cached(cc, bil_s, smp_s);
+        memcpy(spair[0], smp_s, 4);
+        memcpy(spair[1], smp_s, 4);
+        z63_gfx_yuv_encode(lut, spair, pk_s);
+        sc->in_u32 = s00;
+        memcpy(&sc->packed_u32, pk_s, 4);
+        memcpy(&sc->yy16, pk_s, 2);
+        memcpy(&sc->uv16, pk_s + 2, 2);
+        sc->alpha = smp_s[3];
+        sc->valid = true;
+    }
+}
+
+static inline void z63_gfx_fill_u32(uint8_t *dst, unsigned count, uint32_t val32)
+{
+    uint64_t val64 = ((uint64_t)val32 << 32) | (uint64_t)val32;
+    unsigned i = 0;
+    for (; i + 2 <= count; i += 2) {
+        memcpy(dst + (size_t)i * 4, &val64, 8);
+    }
+    if (i < count) {
+        memcpy(dst + (size_t)i * 4, &val32, 4);
+    }
+}
+
+static inline void z63_gfx_fill_u16(uint8_t *dst, unsigned count, uint16_t val16)
+{
+    uint32_t val32 = ((uint32_t)val16 << 16) | (uint32_t)val16;
+    uint64_t val64 = ((uint64_t)val32 << 32) | (uint64_t)val32;
+    unsigned i = 0;
+    for (; i + 4 <= count; i += 4) {
+        memcpy(dst + (size_t)i * 2, &val64, 8);
+    }
+    for (; i < count; i++) {
+        memcpy(dst + (size_t)i * 2, &val16, 2);
+    }
+}
+
+static inline bool z63_gfx_bytes_all_zero(const uint8_t *buf, unsigned nbytes)
+{
+    unsigned i = 0;
+    for (; i + 8 <= nbytes; i += 8) {
+        uint64_t w;
+        memcpy(&w, buf + i, 8);
+        if (w != 0) {
+            return false;
+        }
+    }
+    for (; i < nbytes; i++) {
+        if (buf[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void z63_gfx_scan_source_rows(const Z63GfxImage *in,
+                                     Z63GfxRowInfo *row_info)
+{
+    unsigned w = in->width;
+    uint32_t alpha_mask32;
+    const uint8_t alpha_mask_bytes[4] = { 0, 0, 0, 0xff };
+    memcpy(&alpha_mask32, alpha_mask_bytes, 4);
+    uint64_t alpha_mask64 = ((uint64_t)alpha_mask32 << 32) | (uint64_t)alpha_mask32;
+
+    if (w == 0) {
+        for (unsigned sy = 0; sy < in->height; sy++) {
+            row_info[sy].tile_mask = 0;
+            row_info[sy].solid_px = 0;
+            row_info[sy].is_solid = 0;
+        }
+        return;
+    }
+    if (w <= 1024) {
+        unsigned ntiles = (w + 15u) >> 4;
+        for (unsigned sy = 0; sy < in->height; sy++) {
+            const uint8_t *r = in->bytes + (size_t)sy * in->stride;
+            uint32_t first_px;
+            memcpy(&first_px, r, 4);
+            uint64_t dup64 = ((uint64_t)first_px << 32) | (uint64_t)first_px;
+            uint64_t diff_acc = 0;
+            uint64_t mask = 0;
+            for (unsigned t = 0; t < ntiles; t++) {
+                unsigned sx0 = t << 4;
+                unsigned sx1 = MIN(sx0 + 16u, w);
+                uint64_t acc = 0;
+                unsigned sx = sx0;
+                for (; sx + 2 <= sx1; sx += 2) {
+                    uint64_t q;
+                    memcpy(&q, r + (size_t)sx * 4, 8);
+                    acc |= q;
+                    diff_acc |= (q ^ dup64);
+                }
+                if (sx < sx1) {
+                    uint32_t d;
+                    memcpy(&d, r + (size_t)sx * 4, 4);
+                    acc |= (uint64_t)d;
+                    diff_acc |= (uint64_t)(d ^ first_px);
+                }
+                if ((acc & alpha_mask64) != 0) {
+                    mask |= (1ULL << t);
+                }
+            }
+            row_info[sy].tile_mask = mask;
+            row_info[sy].solid_px = first_px;
+            row_info[sy].is_solid = (diff_acc == 0) ? 1u : 0u;
+        }
+        return;
+    }
+    for (unsigned sy = 0; sy < in->height; sy++) {
+        const uint8_t *r = in->bytes + (size_t)sy * in->stride;
+        uint32_t first_px;
+        memcpy(&first_px, r, 4);
+        uint64_t dup64 = ((uint64_t)first_px << 32) | (uint64_t)first_px;
+        uint64_t alpha_acc = 0;
+        uint64_t diff_acc = 0;
+        unsigned sx = 0;
+        for (; sx + 2 <= w; sx += 2) {
+            uint64_t q;
+            memcpy(&q, r + (size_t)sx * 4, 8);
+            alpha_acc |= q;
+            diff_acc |= (q ^ dup64);
+        }
+        if (sx < w) {
+            uint32_t d;
+            memcpy(&d, r + (size_t)sx * 4, 4);
+            alpha_acc |= (uint64_t)d;
+            diff_acc |= (uint64_t)(d ^ first_px);
+        }
+        row_info[sy].tile_mask = ((alpha_acc & alpha_mask64) != 0) ? ~0ULL : 0ULL;
+        row_info[sy].solid_px = first_px;
+        row_info[sy].is_solid = (diff_acc == 0) ? 1u : 0u;
+    }
+}
+
+static bool z63_gfx_yuva_row_fast(Z63Gfx *g, Z63GfxColorCache *cc,
+                                  const Z63GfxYuvLut *lut,
+                                  const Z63GfxImage *in, bool over, bool planar,
+                                  const Z63GfxYuvaCol *cols,
+                                  const Z63GfxRowInfo *row_info,
+                                  const uint8_t zero_sample[4],
+                                  const uint8_t zero_packed[4],
+                                  const uint8_t pure_zero_packed[4],
+                                  bool full_even_row,
+                                  Z63GfxSolidCache *sc,
+                                  Z63GfxSpan *sp, uint8_t *colors,
+                                  uint8_t *alphas, uint64_t color_begin,
+                                  uint64_t alpha_begin, unsigned stride,
+                                  unsigned pitch, unsigned cbpp, unsigned y,
+                                  uint64_t *pixels)
+{
+    const double *m = in->m;
+    double ty = (double)y + 0.5 - m[5];
+    double t0 = m[0] * ty;
+    double sy, fy, oy;
+    int iy;
+    unsigned yy0, yy1;
+    const uint8_t *row0, *row1;
+    unsigned x;
+    uint32_t zp32, pzp32, alpha_mask32;
+    const uint8_t alpha_mask_bytes[4] = { 0, 0, 0, 0xff };
+    uint16_t zyy16, zuv16;
+    uint64_t row_mask;
+
+    if (t0 == 0.0) {
+        return false;              /* the dropped m[3] term would show */
+    }
+    sy = t0 / in->det;
+    if (!(sy >= 0 && sy < (double)in->height)) {
+        return false;
+    }
+    iy = (int)floor(sy - 0.5);
+    fy = sy - 0.5 - iy;
+    oy = 1 - fy;
+    yy0 = CLAMP(iy, 0, (int)in->height - 1);
+    yy1 = CLAMP(iy + 1, 0, (int)in->height - 1);
+    row0 = in->bytes + (size_t)yy0 * in->stride;
+    row1 = in->bytes + (size_t)yy1 * in->stride;
+    row_mask = row_info[yy0].tile_mask | row_info[yy1].tile_mask;
+    memcpy(&zp32, zero_packed, 4);
+    memcpy(&pzp32, pure_zero_packed, 4);
+    memcpy(&alpha_mask32, alpha_mask_bytes, 4);
+    memcpy(&zyy16, zero_packed, 2);
+    memcpy(&zuv16, zero_packed + 2, 2);
+
+    /* Fast path 1: both sampled source rows are 100% transparent (alpha == 0). */
+    if (row_mask == 0) {
+        g->perf_yuva_zero_rows++;
+        if (full_even_row) {
+            unsigned nbytes = sp->end - sp->begin;
+            unsigned npairs = nbytes >> 1;
+            uint8_t *c_dst = colors + ((uint64_t)sp->row * stride +
+                                       (uint64_t)sp->begin * cbpp - color_begin);
+            uint8_t *a_dst = alphas + ((uint64_t)sp->row * pitch +
+                                       (uint64_t)sp->begin - alpha_begin);
+            if (!over) {
+                if (!planar) {
+                    z63_gfx_fill_u32(c_dst, npairs, zp32);
+                    memset(a_dst, 0, nbytes);
+                } else {
+                    z63_gfx_fill_u16(c_dst, npairs, zyy16);
+                    z63_gfx_fill_u16(a_dst, npairs, zuv16);
+                }
+                sp->covered_begin = sp->begin;
+                sp->covered_end = sp->end;
+                sp->covered_pixels = nbytes;
+                *pixels += nbytes;
+                g->perf_yuva_zero_pairs += npairs;
+                return true;
+            }
+            if (!planar && z63_gfx_bytes_all_zero(a_dst, nbytes)) {
+                /* Avoid dirtying pages whose YYUV already holds pure_zero_packed. */
+                uint64_t pzp64 = ((uint64_t)pzp32 << 32) | (uint64_t)pzp32;
+                unsigned n = 0;
+                for (; n + 2 <= npairs; n += 2) {
+                    uint64_t cur64;
+                    memcpy(&cur64, c_dst + (size_t)n * 4, 8);
+                    if (cur64 != pzp64) {
+                        memcpy(c_dst + (size_t)n * 4, &pzp64, 8);
+                    }
+                }
+                if (n < npairs) {
+                    uint32_t cur32;
+                    memcpy(&cur32, c_dst + (size_t)n * 4, 4);
+                    if (cur32 != pzp32) {
+                        memcpy(c_dst + (size_t)n * 4, &pzp32, 4);
+                    }
+                }
+                sp->covered_begin = sp->begin;
+                sp->covered_end = sp->end;
+                sp->covered_pixels = nbytes;
+                *pixels += nbytes;
+                g->perf_yuva_zero_pairs += npairs;
+                return true;
+            }
+        }
+        /* Mixed dst alpha or odd-clipped transparent row fallback. */
+        uint64_t local_zero = 0;
+        for (x = sp->begin & ~1u; x < sp->end; x += 2) {
+            uint8_t *pair = colors + ((uint64_t)sp->row * stride +
+                                      (uint64_t)x * cbpp - color_begin);
+            uint8_t *aa = alphas + ((uint64_t)sp->row * pitch +
+                                    (uint64_t)x - alpha_begin);
+            bool c0 = (x >= sp->begin && x < sp->end && cols[x].hit);
+            bool c1 = (x + 1 >= sp->begin && x + 1 < sp->end && cols[x + 1].hit);
+            if (!c0 && !c1) {
+                continue;
+            }
+            if (c0 && c1) {
+                if (!over) {
+                    if (!planar) {
+                        memcpy(pair, &zp32, 4);
+                        aa[0] = 0;
+                        aa[1] = 0;
+                    } else {
+                        memcpy(pair, &zyy16, 2);
+                        memcpy(aa, &zuv16, 2);
+                    }
+                    sp->covered_begin = MIN(sp->covered_begin, x);
+                    sp->covered_end = x + 2;
+                    sp->covered_pixels += 2;
+                    *pixels += 2;
+                    local_zero++;
+                    continue;
+                }
+                if (!planar) {
+                    uint16_t a16;
+                    memcpy(&a16, aa, 2);
+                    if (a16 == 0) {
+                        uint32_t cur;
+                        memcpy(&cur, pair, 4);
+                        if (cur != pzp32) {
+                            memcpy(pair, &pzp32, 4);
+                        }
+                        sp->covered_begin = MIN(sp->covered_begin, x);
+                        sp->covered_end = x + 2;
+                        sp->covered_pixels += 2;
+                        *pixels += 2;
+                        local_zero++;
+                        continue;
+                    }
+                }
+            }
+            uint8_t rgba[2][4] = { { 0 } }, packed[4];
+            if (over) {
+                if (planar) {
+                    uint8_t yyuv[4] = { pair[0], pair[1], aa[0], aa[1] };
+                    const uint8_t opaque[2] = { 255, 255 };
+                    z63_gfx_yuv_decode(lut, yyuv, opaque, rgba);
+                } else {
+                    z63_gfx_yuv_decode(lut, pair, aa, rgba);
+                }
+            }
+            if (c0) {
+                sp->covered_begin = MIN(sp->covered_begin, x);
+                sp->covered_end = x + 1;
+                sp->covered_pixels++;
+                z63_gfx_blend(zero_sample, rgba[0], over);
+                if (!planar) {
+                    aa[0] = rgba[0][3];
+                }
+                (*pixels)++;
+            }
+            if (c1) {
+                sp->covered_begin = MIN(sp->covered_begin, x + 1);
+                sp->covered_end = x + 2;
+                sp->covered_pixels++;
+                z63_gfx_blend(zero_sample, rgba[1], over);
+                if (!planar) {
+                    aa[1] = rgba[1][3];
+                }
+                (*pixels)++;
+            }
+            z63_gfx_yuv_encode(lut, rgba, packed);
+            if (c0) {
+                pair[0] = packed[0];
+                if (planar) {
+                    aa[0] = packed[2];
+                    aa[1] = packed[3];
+                } else {
+                    pair[2] = packed[2];
+                    pair[3] = packed[3];
+                }
+            }
+            if (c1) {
+                pair[1] = packed[1];
+            }
+        }
+        g->perf_yuva_zero_pairs += local_zero;
+        return true;
+    }
+
+    /* Fast path 2: whole-row solid fill when both sampled source rows are
+     * completely uniform and equal (Menu panels, 16:9 letterbox bars, splash). */
+    if (full_even_row && row_info[yy0].is_solid && row_info[yy1].is_solid &&
+        row_info[yy0].solid_px == row_info[yy1].solid_px) {
+        uint32_t s00 = row_info[yy0].solid_px;
+        uint8_t sa = ((const uint8_t *)&s00)[3];
+        unsigned nbytes = sp->end - sp->begin;
+        unsigned npairs = nbytes >> 1;
+        uint8_t *c_dst = colors + ((uint64_t)sp->row * stride +
+                                   (uint64_t)sp->begin * cbpp - color_begin);
+        uint8_t *a_dst = alphas + ((uint64_t)sp->row * pitch +
+                                   (uint64_t)sp->begin - alpha_begin);
+        if (!over || sa == 255 ||
+            (!planar && z63_gfx_bytes_all_zero(a_dst, nbytes))) {
+            z63_gfx_solid_cache_update(sc, cc, lut, s00);
+            if (!planar) {
+                z63_gfx_fill_u32(c_dst, npairs, sc->packed_u32);
+                memset(a_dst, sc->alpha, nbytes);
+            } else {
+                z63_gfx_fill_u16(c_dst, npairs, sc->yy16);
+                z63_gfx_fill_u16(a_dst, npairs, sc->uv16);
+            }
+            sp->covered_begin = sp->begin;
+            sp->covered_end = sp->end;
+            sp->covered_pixels = nbytes;
+            *pixels += nbytes;
+            g->perf_yuva_solid_rows++;
+            g->perf_yuva_uniform_pairs += npairs;
+            return true;
+        }
+    }
+
+    /* Fast path 3: hoisted alias-free loop for full even-aligned YYUV+A rows. */
+    if (full_even_row && !planar) {
+        unsigned nbytes = sp->end - sp->begin;
+        uint8_t *pair = colors + ((uint64_t)sp->row * stride +
+                                  (uint64_t)sp->begin * 2 - color_begin);
+        uint8_t *aa = alphas + ((uint64_t)sp->row * pitch +
+                                (uint64_t)sp->begin - alpha_begin);
+        uint64_t local_zero = 0, local_solid = 0, local_uni_px = 0;
+
+        for (x = sp->begin; x < sp->end; x += 2, pair += 4, aa += 2) {
+            const Z63GfxYuvaCol *col0 = &cols[x];
+            const Z63GfxYuvaCol *col1 = &cols[x + 1];
+
+            if ((row_mask & (col0->tile_bit | col1->tile_bit)) == 0) {
+                if (!over) {
+                    memcpy(pair, &zp32, 4);
+                    aa[0] = 0;
+                    aa[1] = 0;
+                    local_zero++;
+                    continue;
+                }
+                uint16_t a16;
+                memcpy(&a16, aa, 2);
+                if (a16 == 0) {
+                    uint32_t cur;
+                    memcpy(&cur, pair, 4);
+                    if (cur != pzp32) {
+                        memcpy(pair, &pzp32, 4);
+                    }
+                    local_zero++;
+                    continue;
+                }
+            }
+
+            uint32_t s00, s10, s01, s11, t00, t10, t01, t11;
+            const uint8_t *p00 = row0 + (size_t)col0->xx0 * 4;
+            const uint8_t *p10 = row0 + (size_t)col0->xx1 * 4;
+            const uint8_t *p01 = row1 + (size_t)col0->xx0 * 4;
+            const uint8_t *p11 = row1 + (size_t)col0->xx1 * 4;
+            const uint8_t *q00 = row0 + (size_t)col1->xx0 * 4;
+            const uint8_t *q10 = row0 + (size_t)col1->xx1 * 4;
+            const uint8_t *q01 = row1 + (size_t)col1->xx0 * 4;
+            const uint8_t *q11 = row1 + (size_t)col1->xx1 * 4;
+            memcpy(&s00, p00, 4);
+            memcpy(&s10, p10, 4);
+            memcpy(&s01, p01, 4);
+            memcpy(&s11, p11, 4);
+            memcpy(&t00, q00, 4);
+            memcpy(&t10, q10, 4);
+            memcpy(&t01, q01, 4);
+            memcpy(&t11, q11, 4);
+
+            if (((s00 | s10 | s01 | s11 | t00 | t10 | t01 | t11) & alpha_mask32) == 0) {
+                if (!over) {
+                    memcpy(pair, &zp32, 4);
+                    aa[0] = 0;
+                    aa[1] = 0;
+                    local_zero++;
+                    continue;
+                }
+                uint16_t a16;
+                memcpy(&a16, aa, 2);
+                if (a16 == 0) {
+                    uint32_t cur;
+                    memcpy(&cur, pair, 4);
+                    if (cur != pzp32) {
+                        memcpy(pair, &pzp32, 4);
+                    }
+                    local_zero++;
+                    continue;
+                }
+            } else if (s00 == s10 && s00 == s01 && s00 == s11 &&
+                       s00 == t00 && s00 == t10 && s00 == t01 && s00 == t11) {
+                uint8_t sa = ((const uint8_t *)&s00)[3];
+                uint16_t a16 = 0;
+                if (over) {
+                    memcpy(&a16, aa, 2);
+                }
+                if (!over || sa == 255 || a16 == 0) {
+                    z63_gfx_solid_cache_update(sc, cc, lut, s00);
+                    memcpy(pair, &sc->packed_u32, 4);
+                    aa[0] = sc->alpha;
+                    aa[1] = sc->alpha;
+                    local_solid++;
+                    continue;
+                }
+            }
+
+            uint8_t rgba[2][4] = { { 0 } }, packed[4];
+            if (over) {
+                z63_gfx_yuv_decode(lut, pair, aa, rgba);
+            }
+            /* Pixel 0 */
+            {
+                uint8_t sample[4];
+                if (((s00 | s10 | s01 | s11) & alpha_mask32) == 0) {
+                    memcpy(sample, zero_sample, 4);
+                } else {
+                    uint8_t bil[4];
+                    if (s00 == s10 && s00 == s01 && s00 == s11) {
+                        memcpy(bil, p00, 4);
+                        local_uni_px++;
+                    } else {
+                        double w00 = col0->ox * oy;
+                        double w10 = col0->fx * oy;
+                        double w01 = col0->ox * fy;
+                        double w11 = col0->fx * fy;
+                        double a00 = p00[3] * w00;
+                        double a10 = p10[3] * w10;
+                        double a01 = p01[3] * w01;
+                        double a11 = p11[3] * w11;
+                        double alpha = ((a00 + a10) + a01) + a11;
+                        bil[3] = CLAMP((int)floor(alpha + 0.5), 0, 255);
+                        for (unsigned k = 0; k < 3; k++) {
+                            double v = ((p00[k] * a00 + p10[k] * a10) +
+                                        p01[k] * a01) + p11[k] * a11;
+                            bil[k] = alpha ? CLAMP((int)floor(v / alpha + 0.5), 0, 255) : 0;
+                        }
+                    }
+                    z63_gfx_color_pixel_cached(cc, bil, sample);
+                }
+                z63_gfx_blend(sample, rgba[0], over);
+                aa[0] = rgba[0][3];
+            }
+            /* Pixel 1 */
+            {
+                uint8_t sample[4];
+                if (((t00 | t10 | t01 | t11) & alpha_mask32) == 0) {
+                    memcpy(sample, zero_sample, 4);
+                } else {
+                    uint8_t bil[4];
+                    if (t00 == t10 && t00 == t01 && t00 == t11) {
+                        memcpy(bil, q00, 4);
+                        local_uni_px++;
+                    } else {
+                        double w00 = col1->ox * oy;
+                        double w10 = col1->fx * oy;
+                        double w01 = col1->ox * fy;
+                        double w11 = col1->fx * fy;
+                        double a00 = q00[3] * w00;
+                        double a10 = q10[3] * w10;
+                        double a01 = q01[3] * w01;
+                        double a11 = q11[3] * w11;
+                        double alpha = ((a00 + a10) + a01) + a11;
+                        bil[3] = CLAMP((int)floor(alpha + 0.5), 0, 255);
+                        for (unsigned k = 0; k < 3; k++) {
+                            double v = ((q00[k] * a00 + q10[k] * a10) +
+                                        q01[k] * a01) + q11[k] * a11;
+                            bil[k] = alpha ? CLAMP((int)floor(v / alpha + 0.5), 0, 255) : 0;
+                        }
+                    }
+                    z63_gfx_color_pixel_cached(cc, bil, sample);
+                }
+                z63_gfx_blend(sample, rgba[1], over);
+                aa[1] = rgba[1][3];
+            }
+            z63_gfx_yuv_encode(lut, rgba, packed);
+            memcpy(pair, packed, 4);
+        }
+        sp->covered_begin = sp->begin;
+        sp->covered_end = sp->end;
+        sp->covered_pixels = nbytes;
+        *pixels += nbytes;
+        g->perf_yuva_zero_pairs += local_zero;
+        g->perf_yuva_uniform_pairs += local_solid;
+        g->perf_yuva_uniform_px += local_uni_px;
+        return true;
+    }
+
+    /* Fast path 4: hoisted alias-free loop for full even-aligned planar Y+UV rows. */
+    if (full_even_row && planar) {
+        unsigned nbytes = sp->end - sp->begin;
+        uint8_t *pair = colors + ((uint64_t)sp->row * stride +
+                                  (uint64_t)sp->begin - color_begin);
+        uint8_t *aa = alphas + ((uint64_t)sp->row * pitch +
+                                (uint64_t)sp->begin - alpha_begin);
+        uint64_t local_zero = 0, local_solid = 0, local_uni_px = 0;
+
+        for (x = sp->begin; x < sp->end; x += 2, pair += 2, aa += 2) {
+            const Z63GfxYuvaCol *col0 = &cols[x];
+            const Z63GfxYuvaCol *col1 = &cols[x + 1];
+
+            if (!over && (row_mask & (col0->tile_bit | col1->tile_bit)) == 0) {
+                memcpy(pair, &zyy16, 2);
+                memcpy(aa, &zuv16, 2);
+                local_zero++;
+                continue;
+            }
+
+            uint32_t s00, s10, s01, s11, t00, t10, t01, t11;
+            const uint8_t *p00 = row0 + (size_t)col0->xx0 * 4;
+            const uint8_t *p10 = row0 + (size_t)col0->xx1 * 4;
+            const uint8_t *p01 = row1 + (size_t)col0->xx0 * 4;
+            const uint8_t *p11 = row1 + (size_t)col0->xx1 * 4;
+            const uint8_t *q00 = row0 + (size_t)col1->xx0 * 4;
+            const uint8_t *q10 = row0 + (size_t)col1->xx1 * 4;
+            const uint8_t *q01 = row1 + (size_t)col1->xx0 * 4;
+            const uint8_t *q11 = row1 + (size_t)col1->xx1 * 4;
+            memcpy(&s00, p00, 4);
+            memcpy(&s10, p10, 4);
+            memcpy(&s01, p01, 4);
+            memcpy(&s11, p11, 4);
+            memcpy(&t00, q00, 4);
+            memcpy(&t10, q10, 4);
+            memcpy(&t01, q01, 4);
+            memcpy(&t11, q11, 4);
+
+            if (!over &&
+                ((s00 | s10 | s01 | s11 | t00 | t10 | t01 | t11) & alpha_mask32) == 0) {
+                memcpy(pair, &zyy16, 2);
+                memcpy(aa, &zuv16, 2);
+                local_zero++;
+                continue;
+            }
+            if (s00 == s10 && s00 == s01 && s00 == s11 &&
+                s00 == t00 && s00 == t10 && s00 == t01 && s00 == t11) {
+                uint8_t sa = ((const uint8_t *)&s00)[3];
+                if (!over || sa == 255) {
+                    z63_gfx_solid_cache_update(sc, cc, lut, s00);
+                    memcpy(pair, &sc->yy16, 2);
+                    memcpy(aa, &sc->uv16, 2);
+                    local_solid++;
+                    continue;
+                }
+            }
+
+            uint8_t rgba[2][4] = { { 0 } }, packed[4];
+            if (over) {
+                uint8_t yyuv[4] = { pair[0], pair[1], aa[0], aa[1] };
+                const uint8_t opaque[2] = { 255, 255 };
+                z63_gfx_yuv_decode(lut, yyuv, opaque, rgba);
+            }
+            /* Pixel 0 */
+            {
+                uint8_t sample[4];
+                if (((s00 | s10 | s01 | s11) & alpha_mask32) == 0) {
+                    memcpy(sample, zero_sample, 4);
+                } else {
+                    uint8_t bil[4];
+                    if (s00 == s10 && s00 == s01 && s00 == s11) {
+                        memcpy(bil, p00, 4);
+                        local_uni_px++;
+                    } else {
+                        double w00 = col0->ox * oy;
+                        double w10 = col0->fx * oy;
+                        double w01 = col0->ox * fy;
+                        double w11 = col0->fx * fy;
+                        double a00 = p00[3] * w00;
+                        double a10 = p10[3] * w10;
+                        double a01 = p01[3] * w01;
+                        double a11 = p11[3] * w11;
+                        double alpha = ((a00 + a10) + a01) + a11;
+                        bil[3] = CLAMP((int)floor(alpha + 0.5), 0, 255);
+                        for (unsigned k = 0; k < 3; k++) {
+                            double v = ((p00[k] * a00 + p10[k] * a10) +
+                                        p01[k] * a01) + p11[k] * a11;
+                            bil[k] = alpha ? CLAMP((int)floor(v / alpha + 0.5), 0, 255) : 0;
+                        }
+                    }
+                    z63_gfx_color_pixel_cached(cc, bil, sample);
+                }
+                z63_gfx_blend(sample, rgba[0], over);
+            }
+            /* Pixel 1 */
+            {
+                uint8_t sample[4];
+                if (((t00 | t10 | t01 | t11) & alpha_mask32) == 0) {
+                    memcpy(sample, zero_sample, 4);
+                } else {
+                    uint8_t bil[4];
+                    if (t00 == t10 && t00 == t01 && t00 == t11) {
+                        memcpy(bil, q00, 4);
+                        local_uni_px++;
+                    } else {
+                        double w00 = col1->ox * oy;
+                        double w10 = col1->fx * oy;
+                        double w01 = col1->ox * fy;
+                        double w11 = col1->fx * fy;
+                        double a00 = q00[3] * w00;
+                        double a10 = q10[3] * w10;
+                        double a01 = q01[3] * w01;
+                        double a11 = q11[3] * w11;
+                        double alpha = ((a00 + a10) + a01) + a11;
+                        bil[3] = CLAMP((int)floor(alpha + 0.5), 0, 255);
+                        for (unsigned k = 0; k < 3; k++) {
+                            double v = ((q00[k] * a00 + q10[k] * a10) +
+                                        q01[k] * a01) + q11[k] * a11;
+                            bil[k] = alpha ? CLAMP((int)floor(v / alpha + 0.5), 0, 255) : 0;
+                        }
+                    }
+                    z63_gfx_color_pixel_cached(cc, bil, sample);
+                }
+                z63_gfx_blend(sample, rgba[1], over);
+            }
+            z63_gfx_yuv_encode(lut, rgba, packed);
+            pair[0] = packed[0];
+            pair[1] = packed[1];
+            aa[0] = packed[2];
+            aa[1] = packed[3];
+        }
+        sp->covered_begin = sp->begin;
+        sp->covered_end = sp->end;
+        sp->covered_pixels = nbytes;
+        *pixels += nbytes;
+        g->perf_yuva_zero_pairs += local_zero;
+        g->perf_yuva_uniform_pairs += local_solid;
+        g->perf_yuva_uniform_px += local_uni_px;
+        return true;
+    }
+
+    /* General fallback for odd-clipped or partial-hit rows. */
+    for (x = sp->begin & ~1u; x < sp->end; x += 2) {
+        uint8_t *pair = colors + ((uint64_t)sp->row * stride + (uint64_t)x * cbpp - color_begin);
+        uint8_t *aa = alphas + ((uint64_t)sp->row * pitch + (uint64_t)x - alpha_begin);
+        uint8_t rgba[2][4] = { { 0 } }, packed[4];
+        bool covered[2] = { false, false };
+
+        if (over) {
+            if (planar) {
+                uint8_t yyuv[4] = { pair[0], pair[1], aa[0], aa[1] };
+                const uint8_t opaque[2] = { 255, 255 };
+                z63_gfx_yuv_decode(lut, yyuv, opaque, rgba);
+            } else {
+                z63_gfx_yuv_decode(lut, pair, aa, rgba);
+            }
+        }
+        for (unsigned p = 0; p < 2; p++) {
+            const Z63GfxYuvaCol *c = &cols[x + p];
+            const uint8_t *p00, *p10, *p01, *p11;
+            uint8_t bil[4], sample[4];
+
+            if (x + p < sp->begin || x + p >= sp->end || !c->hit) {
+                continue;
+            }
+            covered[p] = true;
+            sp->covered_begin = MIN(sp->covered_begin, x + p);
+            sp->covered_end = x + p + 1;
+            sp->covered_pixels++;
+
+            p00 = row0 + (size_t)c->xx0 * 4;
+            p10 = row0 + (size_t)c->xx1 * 4;
+            p01 = row1 + (size_t)c->xx0 * 4;
+            p11 = row1 + (size_t)c->xx1 * 4;
+
+            if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0) {
+                memcpy(sample, zero_sample, 4);
+            } else {
+                uint32_t u00, u10, u01, u11;
+                memcpy(&u00, p00, 4);
+                memcpy(&u10, p10, 4);
+                memcpy(&u01, p01, 4);
+                memcpy(&u11, p11, 4);
+                if (u00 == u10 && u00 == u01 && u00 == u11) {
+                    memcpy(bil, p00, 4);
+                    g->perf_yuva_uniform_px++;
+                } else {
+                    double w00 = c->ox * oy;
+                    double w10 = c->fx * oy;
+                    double w01 = c->ox * fy;
+                    double w11 = c->fx * fy;
+                    double a00 = p00[3] * w00;
+                    double a10 = p10[3] * w10;
+                    double a01 = p01[3] * w01;
+                    double a11 = p11[3] * w11;
+                    double alpha = ((a00 + a10) + a01) + a11;
+
+                    bil[3] = CLAMP((int)floor(alpha + 0.5), 0, 255);
+                    for (unsigned k = 0; k < 3; k++) {
+                        double v = ((p00[k] * a00 + p10[k] * a10) +
+                                    p01[k] * a01) + p11[k] * a11;
+                        bil[k] = alpha ? CLAMP((int)floor(v / alpha + 0.5), 0, 255) : 0;
+                    }
+                }
+                z63_gfx_color_pixel_cached(cc, bil, sample);
+            }
+            z63_gfx_blend(sample, rgba[p], over);
+            if (!planar) {
+                aa[p] = rgba[p][3];
+            }
+            (*pixels)++;
+        }
+        if (!covered[0] && !covered[1]) {
+            continue;
+        }
+        z63_gfx_yuv_encode(lut, rgba, packed);
+        /* Odd clips keep untouched luma/alpha; the even pixel owns U/V. */
+        if (covered[0]) {
+            pair[0] = packed[0];
+            if (planar) {
+                aa[0] = packed[2];
+                aa[1] = packed[3];
+            } else {
+                pair[2] = packed[2];
+                pair[3] = packed[3];
+            }
+        }
+        if (covered[1]) {
+            pair[1] = packed[1];
+        }
+    }
+    return true;
+}
+
+/* op 2's per-column resample geometry: the exact same integer expressions the
+ * pixel loop used, evaluated once per target column. */
+typedef struct Z63GfxOp2Col {
+    unsigned sx0, sx1;
+    unsigned wx, iwx;
+} Z63GfxOp2Col;
+
+/* The axis-aligned op 2 row loop: fx (per target column) and fy (per target
+ * row) are the loop's own integer expressions, evaluated once instead of per
+ * pixel, so the two 64-bit divisions leave the inner loop.  Used only for the
+ * un-transposed job; the 90-degree blit keeps the general loop because there
+ * the two axes swap roles. */
+static void z63_gfx_op2_rows(const Z63GfxYuvLut *lut, const uint8_t *sbuf,
+                             unsigned tw, unsigned th, unsigned sw,
+                             unsigned sh, unsigned spitch, unsigned tpitch,
+                             bool planar, uint8_t *trow, uint8_t *arow,
+                             uint8_t *urow, hwaddr tgt, hwaddr alp)
+{
+    g_autofree Z63GfxOp2Col *cols = g_new(Z63GfxOp2Col, tw);
+    unsigned x, y;
+
+    for (x = 0; x < tw; x++) {
+        int64_t v = (int64_t)x * sw * 2048 / tw;
+        int s0 = (int)(v >> 11);
+        int s1;
+
+        s0 = s0 < 0 ? 0 : (s0 >= (int)sw ? (int)sw - 1 : s0);
+        s1 = s0 + 1 < (int)sw ? s0 + 1 : s0;
+        cols[x].sx0 = s0;
+        cols[x].sx1 = s1;
+        cols[x].wx = (unsigned)((v >> 3) & 0xff);
+        cols[x].iwx = 256 - cols[x].wx;
+    }
+    for (y = 0; y < th; y++) {
+        int64_t fy = (int64_t)y * sh * 2048 / th;
+        int sy0 = (int)(fy >> 11);
+        unsigned wy = (unsigned)((fy >> 3) & 0xff);
+        unsigned iwy = 256 - wy;
+        const uint8_t *r0, *r1;
+        int sy1;
+
+        sy0 = sy0 < 0 ? 0 : (sy0 >= (int)sh ? (int)sh - 1 : sy0);
+        sy1 = sy0 + 1 < (int)sh ? sy0 + 1 : sy0;
+        r0 = sbuf + (size_t)sy0 * spitch * 4;
+        r1 = sbuf + (size_t)sy1 * spitch * 4;
+        for (x = 0; x < tw; x += 2) {
+            uint8_t rgba[2][4];
+            uint8_t packed[4];
+            unsigned k;
+
+            for (k = 0; k < 2; k++) {
+                const Z63GfxOp2Col *col = &cols[x + k];
+                unsigned wx = col->wx, iwx = col->iwx;
+                const uint8_t *b0 = r0 + (size_t)col->sx0 * 4;
+                const uint8_t *b1 = r0 + (size_t)col->sx1 * 4;
+                const uint8_t *c0 = r1 + (size_t)col->sx0 * 4;
+                const uint8_t *c1 = r1 + (size_t)col->sx1 * 4;
+                unsigned c;
+
+                for (c = 0; c < 4; c++) {
+                    unsigned p00 = b0[c], p10 = b1[c];
+                    unsigned p01 = c0[c], p11 = c1[c];
+                    unsigned top = p00 * iwx + p10 * wx;
+                    unsigned bot = p01 * iwx + p11 * wx;
+
+                    rgba[k][c] = (uint8_t)((top * iwy + bot * wy) >> 16);
+                }
+            }
+            /* 0x72 packs two pixels as Y0 Y1 U V; alpha goes to its own plane
+             * one byte per pixel, pitch = the same pitch as the colour plane
+             * (as z63_gfx_render_yuva does). */
+            z63_gfx_yuv_encode(lut, rgba, packed);
+            if (planar) {
+                /* 0x71 [UNVERIFIED/0-HIT in op 2]: Y at 0x48 0x20 one byte per
+                 * pixel, the UV pair interleaved in the plane at 0x48 0x2a. */
+                trow[x] = packed[0];
+                trow[x + 1] = packed[1];
+                urow[x] = packed[2];
+                urow[x + 1] = packed[3];
+            } else {
+                memcpy(trow + (x >> 1) * 4, packed, 4);
+                arow[x] = rgba[0][3];
+                arow[x + 1] = rgba[1][3];
+            }
+        }
+        if (planar) { /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
+            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch, trow, tw);
+            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, urow, tw);
+        } else {
+            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch * 2, trow,
+                                      (size_t)tw * 2);
+            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, arow, tw);
+        }
+    }
+}
 
 /* Into packed YYUV + alpha (0x72) or Y + interleaved UV (0x71). */
 static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
@@ -546,8 +2008,27 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
     uint64_t color_end = planar ? 2 : 4, alpha_end = 2;
     uint64_t color_begin = UINT64_MAX, alpha_begin = UINT64_MAX;
     hwaddr color, alpha;
-    g_autofree Z63GfxSpan *spans = NULL;
-    g_autofree uint8_t *colors = NULL, *alphas = NULL;
+    Z63GfxSpan *spans = NULL;
+    uint8_t *colors = NULL, *alphas = NULL;
+    const Z63GfxYuvLut *lut = NULL;
+    Z63GfxColorCache *cc = NULL;
+    static int span_debug_env = -1;
+    static int verify_env = -1;
+    static int perf_log_env = -1;
+    if (span_debug_env < 0) {
+        span_debug_env = g_getenv("Z63_GFX_SPAN_DEBUG") != NULL ? 1 : 0;
+    }
+    if (verify_env < 0) {
+        verify_env = g_getenv("Z63_GFX_VERIFY") != NULL ? 1 : 0;
+    }
+    if (perf_log_env < 0) {
+        perf_log_env = g_getenv("Z63_GFX_PERF_LOG") != NULL ? 1 : 0;
+    }
+    bool span_debug = span_debug_env != 0;
+    bool verify_ref = verify_env != 0;
+    bool perf_log = perf_log_env != 0;
+    int64_t t_start_ns = (perf_log || verify_ref) ? z63_gfx_thread_ns() : 0;
+    int64_t t_after_prep = 0, t_after_map = 0, t_after_loop = 0, t_after_ref = 0;
 
     if (pitch & 1) {
         return "an odd YUV pitch";
@@ -565,23 +2046,75 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
                  c48[0x911] != c48[0x917])) {
         return "an inverse YUV matrix of a shape z9 did not see";
     }
-    spans = g_new0(Z63GfxSpan, y1 - y0 + 1);
-    /* Coverage first: never write the nominal extent (z9 found the menu's
-     * 1024x688 descriptor covers 682 physical rows). */
+    lut = z63_gfx_yuv_lut_cached(g, over);
+    cc = z63_gfx_color_cache_ensure(g);
+    {
+        size_t span_bytes = (size_t)(y1 - y0 + 1) * sizeof(Z63GfxSpan);
+        spans = (Z63GfxSpan *)z63_gfx_scratch(&g->scratch_spans,
+                                              &g->scratch_spans_cap, span_bytes);
+        memset(spans, 0, span_bytes);
+    }
+#if !defined(G_DISABLE_ASSERT)
+    uint64_t p42_rows = 0, p42_full_hits = 0;
+#endif
+    /* Parse a conservative row interval; only image_pos decides coverage. */
     for (unsigned y = y0; y <= y1; y++) {
         Z63GfxSpan *sp = &spans[y - y0];
+        bool parsed = z63_gfx_image_parse_xspan(in, y, x0, x1,
+                                                 &sp->begin, &sp->end);
 
         sp->row = z63_gfx_surface_row(g->image_control[0], height, y);
-        sp->begin = x1 + 1;
-        for (unsigned x = x0; x <= x1; x++) {
-            double sx, sy;
+        sp->covered_begin = x1 + 1;
+        if (!parsed) {
+            sp->begin = x0;
+            sp->end = x1 + 1;
+        }
+        /* Trim conservative endpoints with the original predicate. This
+         * retains the original allocation/NoC/overlap validation bounds. */
+        double sx, sy;
+        while (sp->begin < sp->end &&
+               !z63_gfx_image_pos(in, sp->begin, y, &sx, &sy)) {
+            sp->begin++;
+        }
+        while (sp->begin < sp->end &&
+               !z63_gfx_image_pos(in, sp->end - 1, y, &sx, &sy)) {
+            sp->end--;
+        }
+#if !defined(G_DISABLE_ASSERT)
+        if (span_debug) {
+        unsigned full_begin = x1 + 1, full_end = 0;
+        uint64_t full_hits = 0;
+        unsigned parsed_begin = x1 + 1, parsed_end = 0;
+        uint64_t parsed_hits = 0;
 
-            if (z63_gfx_image_pos(in, x, y, &sx, &sy)) {
-                sp->begin = MIN(sp->begin, x);
-                sp->end = x + 1;
+        for (unsigned x = x0; x <= x1; x++) {
+            double dsx, dsy;
+
+            if (z63_gfx_image_pos(in, x, y, &dsx, &dsy)) {
+                full_begin = MIN(full_begin, x);
+                full_end = x + 1;
+                full_hits++;
             }
         }
-        if (sp->end) {
+        for (unsigned x = sp->begin; x < sp->end; x++) {
+            double dsx, dsy;
+
+            if (z63_gfx_image_pos(in, x, y, &dsx, &dsy)) {
+                parsed_begin = MIN(parsed_begin, x);
+                parsed_end = x + 1;
+                parsed_hits++;
+            }
+        }
+        g_assert(parsed_begin == full_begin);
+        g_assert(parsed_end == full_end);
+        g_assert(parsed_hits == full_hits);
+        g_assert(!full_hits ||
+                 (sp->begin <= full_begin && sp->end >= full_end));
+        p42_rows++;
+        p42_full_hits += full_hits;
+        }
+#endif
+        if (sp->begin < sp->end) {
             unsigned first = sp->begin & ~1u, last = (sp->end + 1) & ~1u;
 
             color_begin = MIN(color_begin,
@@ -606,38 +2139,195 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
                          alpha + alpha_begin, alpha_end - alpha_begin))) {
         return "overlapping source and target";
     }
-    colors = g_malloc(color_end);
-    alphas = g_malloc(alpha_end);
-    cpu_physical_memory_read(color, colors, color_end);
-    cpu_physical_memory_read(alpha, alphas, alpha_end);
+    if (color_begin == UINT64_MAX || alpha_begin == UINT64_MAX) {
+        return NULL;
+    }
+    /* S10_PERF2_OPT + Wave 3: build per-column geometry & source row info
+     * when the map is axis-aligned; otherwise xcols stays NULL. */
+    bool fast_cols = in->filter && !in->a8 && !in->stencil &&
+                     in->m[1] == 0.0 && in->m[3] == 0.0 &&
+                     in->det != 0.0 && isfinite(in->det) && x1 <= 8191;
+    Z63GfxYuvaCol *xcols = NULL;
+    Z63GfxRowInfo *row_info = NULL;
+    Z63GfxSolidCache solid_cache = { 0 };
+    uint8_t zero_sample[4] = { 0, 0, 0, 0 };
+    uint8_t zero_packed[4] = { 0, 0, 0, 0 };
+    uint8_t pure_zero_packed[4] = { 0, 0, 0, 0 };
+    bool all_even_fast = false;
+    bool direct_dst = false;
+    void *c_mapped = NULL, *a_mapped = NULL;
+    hwaddr c_map_len = (hwaddr)(color_end - color_begin);
+    hwaddr a_map_len = (hwaddr)(alpha_end - alpha_begin);
+
+    if (fast_cols) {
+        size_t xcol_bytes = (size_t)(x1 + 1) * sizeof(Z63GfxYuvaCol);
+        xcols = (Z63GfxYuvaCol *)z63_gfx_scratch(&g->scratch_xcols,
+                                                 &g->scratch_xcols_cap, xcol_bytes);
+        z63_gfx_yuva_cols_build(in, x1, xcols);
+        row_info = (Z63GfxRowInfo *)z63_gfx_scratch(
+            &g->scratch_row_info, &g->scratch_row_info_cap,
+            (size_t)in->height * sizeof(Z63GfxRowInfo));
+        z63_gfx_scan_source_rows(in, row_info);
+
+        memcpy(zero_sample, cc->zero_out, 4);
+        zero_sample[3] = 0;
+        {
+            uint8_t zpair[2][4];
+            memcpy(zpair[0], zero_sample, 4);
+            memcpy(zpair[1], zero_sample, 4);
+            z63_gfx_yuv_encode(lut, zpair, zero_packed);
+            const uint8_t pzero[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+            z63_gfx_yuv_encode(lut, pzero, pure_zero_packed);
+        }
+
+        /* O(x1 + rows) check that every non-empty row is a single even-aligned
+         * contiguous interval handled by z63_gfx_yuva_row_fast (both YYUV+A and Y+UV). */
+        {
+            unsigned min_b = x1 + 1, max_e = 0;
+            all_even_fast = true;
+            for (unsigned y = y0; y <= y1; y++) {
+                const Z63GfxSpan *sp = &spans[y - y0];
+                if (sp->begin == sp->end) {
+                    continue;
+                }
+                if ((sp->begin & 1u) || (sp->end & 1u)) {
+                    all_even_fast = false;
+                    break;
+                }
+                double ty = (double)y + 0.5 - in->m[5];
+                double t0 = in->m[0] * ty;
+                if (t0 == 0.0) {
+                    all_even_fast = false;
+                    break;
+                }
+                double sy = t0 / in->det;
+                if (!(sy >= 0.0 && sy < (double)in->height)) {
+                    all_even_fast = false;
+                    break;
+                }
+                if (sp->begin < min_b) {
+                    min_b = sp->begin;
+                }
+                if (sp->end > max_e) {
+                    max_e = sp->end;
+                }
+            }
+            if (all_even_fast && min_b < max_e) {
+                for (unsigned x = min_b; x < max_e; x++) {
+                    if (!xcols[x].hit) {
+                        all_even_fast = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (perf_log) {
+        t_after_prep = z63_gfx_thread_ns();
+    }
+
+    g_autofree uint8_t *verify_orig_colors = NULL;
+    g_autofree uint8_t *verify_orig_alphas = NULL;
+    if (verify_ref) {
+        verify_orig_colors = g_malloc((size_t)(color_end - color_begin));
+        verify_orig_alphas = g_malloc((size_t)(alpha_end - alpha_begin));
+        cpu_physical_memory_read(color + color_begin, verify_orig_colors,
+                                 (size_t)(color_end - color_begin));
+        cpu_physical_memory_read(alpha + alpha_begin, verify_orig_alphas,
+                                 (size_t)(alpha_end - alpha_begin));
+    }
+
+    /* Zero-copy guest RAM mapping for non-overlapping, verified-contiguous
+     * destination planes: eliminates up to 4.2 MB/draw of read+write memcpy. */
+    if (all_even_fast) {
+        hwaddr cl = c_map_len, al = a_map_len;
+        c_mapped = address_space_map(&address_space_memory, color + color_begin,
+                                     &cl, true, MEMTXATTRS_UNSPECIFIED);
+        if (c_mapped && cl == c_map_len) {
+            a_mapped = address_space_map(&address_space_memory, alpha + alpha_begin,
+                                         &al, true, MEMTXATTRS_UNSPECIFIED);
+            if (a_mapped && al == a_map_len) {
+                colors = (uint8_t *)c_mapped;
+                alphas = (uint8_t *)a_mapped;
+                direct_dst = true;
+                g->perf_yuva_direct_dst++;
+            } else {
+                if (a_mapped) {
+                    address_space_unmap(&address_space_memory, a_mapped, al, true, 0);
+                    a_mapped = NULL;
+                }
+                address_space_unmap(&address_space_memory, c_mapped, cl, true, 0);
+                c_mapped = NULL;
+            }
+        } else if (c_mapped) {
+            address_space_unmap(&address_space_memory, c_mapped, cl, true, 0);
+            c_mapped = NULL;
+        }
+    }
+
+    if (!direct_dst) {
+        colors = z63_gfx_scratch(&g->scratch_color, &g->scratch_color_cap,
+                                 (size_t)(color_end - color_begin));
+        alphas = z63_gfx_scratch(&g->scratch_alpha, &g->scratch_alpha_cap,
+                                 (size_t)(alpha_end - alpha_begin));
+        if (!over && all_even_fast) {
+            g->perf_yuva_read_skipped++;
+        } else {
+            cpu_physical_memory_read(color + color_begin, colors,
+                                     (size_t)(color_end - color_begin));
+            cpu_physical_memory_read(alpha + alpha_begin, alphas,
+                                     (size_t)(alpha_end - alpha_begin));
+        }
+    }
+
+    if (perf_log) {
+        t_after_map = z63_gfx_thread_ns();
+    }
+
     for (unsigned y = y0; y <= y1; y++) {
         Z63GfxSpan *sp = &spans[y - y0];
 
+        if (sp->begin == sp->end) {
+            continue;
+        }
+        if (xcols && z63_gfx_yuva_row_fast(g, cc, lut, in, over, planar, xcols,
+                                           row_info, zero_sample,
+                                           zero_packed, pure_zero_packed,
+                                           all_even_fast, &solid_cache,
+                                           sp, colors, alphas, color_begin,
+                                           alpha_begin, stride, pitch,
+                                           cbpp, y, pixels)) {
+            continue;
+        }
         for (unsigned x = sp->begin & ~1u; x < sp->end; x += 2) {
-            uint8_t *pair = colors + sp->row * stride + x * cbpp;
-            uint8_t *aa = alphas + sp->row * pitch + x;  /* UV in 0x71 */
+            uint8_t *pair = colors + ((uint64_t)sp->row * stride + (uint64_t)x * cbpp - color_begin);
+            uint8_t *aa = alphas + ((uint64_t)sp->row * pitch + (uint64_t)x - alpha_begin);  /* UV in 0x71 */
             uint8_t rgba[2][4] = { { 0 } }, packed[4];
+            bool covered[2] = { false, false };
 
             if (over) {
                 if (planar) {
                     uint8_t yyuv[4] = { pair[0], pair[1], aa[0], aa[1] };
                     const uint8_t opaque[2] = { 255, 255 };
 
-                    z63_gfx_yuv_decode(g, yyuv, opaque, rgba);
+                    z63_gfx_yuv_decode(lut, yyuv, opaque, rgba);
                 } else {
-                    z63_gfx_yuv_decode(g, pair, aa, rgba);
+                    z63_gfx_yuv_decode(lut, pair, aa, rgba);
                 }
             }
             for (unsigned p = 0; p < 2; p++) {
                 double sx, sy;
                 uint8_t sample[4];
 
-                if (x + p < sp->begin || x + p >= sp->end) {
+                if (x + p < sp->begin || x + p >= sp->end ||
+                    !z63_gfx_image_pos(in, x + p, y, &sx, &sy)) {
                     continue;
                 }
-                if (!z63_gfx_image_pos(in, x + p, y, &sx, &sy)) {
-                    return "affine coverage that is not one interval a row";
-                }
+                covered[p] = true;
+                sp->covered_begin = MIN(sp->covered_begin, x + p);
+                sp->covered_end = x + p + 1;
+                sp->covered_pixels++;
                 z63_gfx_image_sample(g, in, sx, sy, sample);
                 z63_gfx_blend(sample, rgba[p], over);
                 if (!planar) {
@@ -645,9 +2335,12 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
                 }
                 (*pixels)++;
             }
-            z63_gfx_yuv_encode(g, rgba, packed);
+            if (!covered[0] && !covered[1]) {
+                continue;
+            }
+            z63_gfx_yuv_encode(lut, rgba, packed);
             /* Odd clips keep untouched luma/alpha; the even pixel owns U/V. */
-            if (x >= sp->begin) {
+            if (covered[0]) {
                 pair[0] = packed[0];
                 if (planar) {
                     aa[0] = packed[2];
@@ -657,25 +2350,258 @@ static const char *z63_gfx_render_yuva(Z63Gfx *g, const Z63GfxImage *in,
                     pair[3] = packed[3];
                 }
             }
-            if (x + 1 < sp->end) {
+            if (covered[1]) {
                 pair[1] = packed[1];
             }
         }
     }
-    for (unsigned y = y0; y <= y1; y++) {
-        Z63GfxSpan *sp = &spans[y - y0];
 
-        if (sp->end) {
-            unsigned first = sp->begin & ~1u, last = (sp->end + 1) & ~1u;
-            uint64_t o = (uint64_t)sp->row * stride + first * cbpp;
+    if (perf_log || verify_ref) {
+        t_after_loop = z63_gfx_thread_ns();
+    }
 
-            cpu_physical_memory_write(color + o, colors + o,
-                                      (last - first) * cbpp);
-            o = (uint64_t)sp->row * pitch + (planar ? first : sp->begin);
-            cpu_physical_memory_write(alpha + o, alphas + o, planar ?
-                                      last - first : sp->end - sp->begin);
+    /* Env-gated live bit-exactness verifier (Z63_GFX_VERIFY=1): runs the
+     * unmodified scalar reference loop + z63_gfx_color_pixel_ref and compares
+     * every written byte of both color and alpha planes. */
+    if (verify_ref && xcols) {
+        size_t csz = (size_t)(color_end - color_begin);
+        size_t asz = (size_t)(alpha_end - alpha_begin);
+        g_autofree uint8_t *ref_c = g_memdup2(verify_orig_colors, csz);
+        g_autofree uint8_t *ref_a = g_memdup2(verify_orig_alphas, asz);
+        Z63GfxYuvLut ref_lut;
+        z63_gfx_yuv_lut_init(g, &ref_lut, over);
+        uint64_t mismatches = 0;
+
+        for (unsigned y = y0; y <= y1; y++) {
+            const Z63GfxSpan *sp = &spans[y - y0];
+            if (sp->begin == sp->end) {
+                continue;
+            }
+            for (unsigned x = sp->begin & ~1u; x < sp->end; x += 2) {
+                uint8_t *pair = ref_c + ((uint64_t)sp->row * stride + (uint64_t)x * cbpp - color_begin);
+                uint8_t *aa = ref_a + ((uint64_t)sp->row * pitch + (uint64_t)x - alpha_begin);
+                uint8_t rgba[2][4] = { { 0 } }, packed[4];
+                bool covered[2] = { false, false };
+                if (over) {
+                    if (planar) {
+                        uint8_t yyuv[4] = { pair[0], pair[1], aa[0], aa[1] };
+                        const uint8_t opaque[2] = { 255, 255 };
+                        z63_gfx_yuv_decode(&ref_lut, yyuv, opaque, rgba);
+                    } else {
+                        z63_gfx_yuv_decode(&ref_lut, pair, aa, rgba);
+                    }
+                }
+                for (unsigned p = 0; p < 2; p++) {
+                    double sx, sy;
+                    uint8_t bil[4], sample[4];
+                    if (x + p < sp->begin || x + p >= sp->end ||
+                        !z63_gfx_image_pos(in, x + p, y, &sx, &sy)) {
+                        continue;
+                    }
+                    covered[p] = true;
+                    int ix = (int)floor(sx - 0.5), iy = (int)floor(sy - 0.5);
+                    double fx = sx - 0.5 - ix, fy = sy - 0.5 - iy;
+                    double alpha_s = 0, rgb_s[3] = { 0 };
+                    for (unsigned dy = 0; dy < 2; dy++) {
+                        for (unsigned dx = 0; dx < 2; dx++) {
+                            unsigned xx = CLAMP(ix + (int)dx, 0, (int)in->width - 1);
+                            unsigned yy = CLAMP(iy + (int)dy, 0, (int)in->height - 1);
+                            const uint8_t *pt = in->bytes + (size_t)yy * in->stride + (size_t)xx * 4;
+                            double w = (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy);
+                            double a = pt[3] * w;
+                            alpha_s += a;
+                            for (unsigned ch = 0; ch < 3; ch++) {
+                                rgb_s[ch] += pt[ch] * a;
+                            }
+                        }
+                    }
+                    bil[3] = CLAMP((int)floor(alpha_s + 0.5), 0, 255);
+                    for (unsigned ch = 0; ch < 3; ch++) {
+                        bil[ch] = alpha_s ? CLAMP((int)floor(rgb_s[ch] / alpha_s + 0.5), 0, 255) : 0;
+                    }
+                    z63_gfx_color_pixel_ref(g, bil, sample);
+                    z63_gfx_blend(sample, rgba[p], over);
+                    if (!planar) {
+                        aa[p] = rgba[p][3];
+                    }
+                }
+                if (!covered[0] && !covered[1]) {
+                    continue;
+                }
+                z63_gfx_yuv_encode(&ref_lut, rgba, packed);
+                if (covered[0]) {
+                    pair[0] = packed[0];
+                    if (planar) {
+                        aa[0] = packed[2];
+                        aa[1] = packed[3];
+                    } else {
+                        pair[2] = packed[2];
+                        pair[3] = packed[3];
+                    }
+                }
+                if (covered[1]) {
+                    pair[1] = packed[1];
+                }
+            }
+            if (sp->covered_end) {
+                unsigned first = sp->covered_begin & ~1u;
+                unsigned last = (sp->covered_end + 1) & ~1u;
+                uint64_t co = (uint64_t)sp->row * stride + first * cbpp - color_begin;
+                uint64_t cl = (uint64_t)(last - first) * cbpp;
+                uint64_t ao = (uint64_t)sp->row * pitch + (planar ? first : sp->covered_begin) - alpha_begin;
+                uint64_t al = planar ? (last - first) : (sp->covered_end - sp->covered_begin);
+                if (memcmp(colors + co, ref_c + co, cl) != 0) {
+                    for (uint64_t bi = 0; bi < cl; bi++) {
+                        if (colors[co + bi] != ref_c[co + bi]) {
+                            mismatches++;
+                        }
+                    }
+                }
+                if (memcmp(alphas + ao, ref_a + ao, al) != 0) {
+                    for (uint64_t bi = 0; bi < al; bi++) {
+                        if (alphas[ao + bi] != ref_a[ao + bi]) {
+                            mismatches++;
+                        }
+                    }
+                }
+            }
+        }
+        t_after_ref = z63_gfx_thread_ns();
+        g->perf_verify_jobs++;
+        g->perf_verify_mismatches += mismatches;
+        if (mismatches || g->perf_verify_jobs <= 8 ||
+            !(g->perf_verify_jobs & (g->perf_verify_jobs - 1))) {
+            double fast_us = (double)(t_after_loop - t_start_ns) / 1000.0;
+            double ref_us = (double)(t_after_ref - t_after_loop) / 1000.0;
+            error_report("Z63_GFX_VERIFY: job=%" PRIu64 " %ux%u %s->%s "
+                         "mismatches=%" PRIu64 " total_mismatches=%" PRIu64
+                         " fast_us=%.1f ref_us=%.1f speedup=%.2fx",
+                         g->perf_verify_jobs, in->width, in->height,
+                         over ? "SRC_OVER" : "SRC", planar ? "Y+UV" : "YYUV+A",
+                         mismatches, g->perf_verify_mismatches,
+                         fast_us, ref_us, ref_us / MAX(1.0, fast_us));
         }
     }
+
+    for (unsigned y = y0; y <= y1; y++) {
+        const Z63GfxSpan *sp = &spans[y - y0];
+        if (sp->covered_end &&
+            sp->covered_pixels != sp->covered_end - sp->covered_begin) {
+            if (direct_dst) {
+                address_space_unmap(&address_space_memory, a_mapped, a_map_len, true, a_map_len);
+                address_space_unmap(&address_space_memory, c_mapped, c_map_len, true, c_map_len);
+            }
+            return "affine coverage that is not one interval a row";
+        }
+    }
+
+    if (direct_dst) {
+        address_space_unmap(&address_space_memory, a_mapped, a_map_len, true, a_map_len);
+        address_space_unmap(&address_space_memory, c_mapped, c_map_len, true, c_map_len);
+    } else {
+        /* Fallback path: coalesce contiguous row writebacks into minimal DMA writes. */
+        bool c_has = false, a_has = false;
+        uint64_t c_lo = 0, c_hi = 0, a_lo = 0, a_hi = 0;
+        unsigned write_calls = 0;
+
+        for (unsigned y = y0; y <= y1; y++) {
+            const Z63GfxSpan *sp = &spans[y - y0];
+            if (!sp->covered_end) {
+                continue;
+            }
+            unsigned first = sp->covered_begin & ~1u;
+            unsigned last = (sp->covered_end + 1) & ~1u;
+            uint64_t co = (uint64_t)sp->row * stride + first * cbpp;
+            uint64_t clen = (uint64_t)(last - first) * cbpp;
+            uint64_t ao = (uint64_t)sp->row * pitch +
+                          (planar ? first : sp->covered_begin);
+            uint64_t alen = planar ? (last - first) :
+                            (sp->covered_end - sp->covered_begin);
+
+            if (c_has && co == c_hi) {
+                c_hi = co + clen;
+            } else if (c_has && co + clen == c_lo) {
+                c_lo = co;
+            } else {
+                if (c_has) {
+                    cpu_physical_memory_write(color + c_lo,
+                                              colors + (c_lo - color_begin),
+                                              (size_t)(c_hi - c_lo));
+                    write_calls++;
+                }
+                c_has = true;
+                c_lo = co;
+                c_hi = co + clen;
+            }
+
+            if (a_has && ao == a_hi) {
+                a_hi = ao + alen;
+            } else if (a_has && ao + alen == a_lo) {
+                a_lo = ao;
+            } else {
+                if (a_has) {
+                    cpu_physical_memory_write(alpha + a_lo,
+                                              alphas + (a_lo - alpha_begin),
+                                              (size_t)(a_hi - a_lo));
+                    write_calls++;
+                }
+                a_has = true;
+                a_lo = ao;
+                a_hi = ao + alen;
+            }
+        }
+        if (c_has) {
+            cpu_physical_memory_write(color + c_lo,
+                                      colors + (c_lo - color_begin),
+                                      (size_t)(c_hi - c_lo));
+            write_calls++;
+        }
+        if (a_has) {
+            cpu_physical_memory_write(alpha + a_lo,
+                                      alphas + (a_lo - alpha_begin),
+                                      (size_t)(a_hi - a_lo));
+            write_calls++;
+        }
+        if (write_calls == 2) {
+            g->perf_yuva_write_coalesced++;
+        }
+    }
+    g->perf_yuva_jobs++;
+    if (perf_log) {
+        int64_t dt_ns = z63_gfx_thread_ns() - t_start_ns;
+        if (dt_ns > 0) {
+            g->perf_yuva_ns += (uint64_t)dt_ns;
+        }
+        if (g->perf_yuva_jobs <= 10 || (g->perf_yuva_jobs % 16) == 0) {
+            error_report("Z63_GFX_PERF: yuva_jobs=%" PRIu64 " avg_us=%.1f "
+                         "zero_rows=%" PRIu64 " solid_rows=%" PRIu64
+                         " zero_pairs=%" PRIu64 " solid_pairs=%" PRIu64
+                         " uniform_px=%" PRIu64 " direct_dst=%" PRIu64
+                         " direct_src=%" PRIu64 " diag=%d",
+                         g->perf_yuva_jobs,
+                         (double)g->perf_yuva_ns / (1000.0 * (double)g->perf_yuva_jobs),
+                         g->perf_yuva_zero_rows, g->perf_yuva_solid_rows,
+                         g->perf_yuva_zero_pairs, g->perf_yuva_uniform_pairs,
+                         g->perf_yuva_uniform_px, g->perf_yuva_direct_dst,
+                         g->perf_yuva_direct_src, cc->diagonal ? 1 : 0);
+            error_report("Z63_GFX_STAGE: job=%" PRIu64 " %s %s even=%d direct=%d "
+                         "prep=%.1fus map=%.1fus loop=%.1fus unmap=%.1fus",
+                         g->perf_yuva_jobs, over ? "SRC_OVER" : "SRC",
+                         planar ? "Y+UV" : "YYUV+A", all_even_fast ? 1 : 0,
+                         direct_dst ? 1 : 0,
+                         (double)(t_after_prep - t_start_ns) / 1000.0,
+                         (double)(t_after_map - t_after_prep) / 1000.0,
+                         (double)(t_after_loop - t_after_map) / 1000.0,
+                         (double)(z63_gfx_thread_ns() - t_after_loop) / 1000.0);
+        }
+    }
+#if !defined(G_DISABLE_ASSERT)
+    if (span_debug) {
+    error_report("Z63_GFX: P4.2 coverage assert rows=%" PRIu64
+                 " full_scan_hits=%" PRIu64 " violations=0",
+                 p42_rows, p42_full_hits);
+    }
+#endif
     return NULL;
 }
 
@@ -764,7 +2690,7 @@ static const char *z63_gfx_render_image(Z63Gfx *g)
     hwaddr src, dst = 0;
     double m[9], det;
     uint8_t paint[4] = { 255, 255, 255, 255 };
-    g_autofree uint8_t *source = NULL;
+    uint8_t *source = NULL;
     Z63GfxImage in;
     const char *why;
 
@@ -834,40 +2760,69 @@ static const char *z63_gfx_render_image(Z63Gfx *g)
         z63_gfx_color_pixel(g, rgba, paint);
     }
 #undef NEED
-    source = g_malloc(sbytes);
-    cpu_physical_memory_read(src, source, sbytes);
+    void *src_mapped = NULL;
+    hwaddr src_map_len = (hwaddr)sbytes;
+    if (yuva && sbytes >= 4096) {
+        hwaddr sl = src_map_len;
+        src_mapped = address_space_map(&address_space_memory, src, &sl, false,
+                                       MEMTXATTRS_UNSPECIFIED);
+        if (src_mapped && sl == src_map_len) {
+            source = (uint8_t *)src_mapped;
+            g->perf_yuva_direct_src++;
+        } else {
+            if (src_mapped) {
+                address_space_unmap(&address_space_memory, src_mapped, sl, false, 0);
+                src_mapped = NULL;
+            }
+            source = z63_gfx_scratch(&g->scratch_src, &g->scratch_src_cap, (size_t)sbytes);
+            cpu_physical_memory_read(src, source, sbytes);
+        }
+    } else {
+        source = z63_gfx_scratch(&g->scratch_src, &g->scratch_src_cap, (size_t)sbytes);
+        cpu_physical_memory_read(src, source, sbytes);
+    }
     in = (Z63GfxImage) {
         .bytes = source + soff, .width = width, .height = height,
         .stride = sstride, .a8 = a8, .stencil = stencil,
-        .filter = c48[0x4b7] == 1, .det = det,
+        .filter = c48[0x4b7] == 1, .det = det, .inv_det = (det != 0.0) ? (1.0 / det) : 0.0,
     };
     memcpy(in.m, m, sizeof(m));
     memcpy(in.paint, paint, sizeof(paint));
     if (yuva) {
         why = z63_gfx_render_yuva(g, &in, over, src, sbytes, sheight, &pixels);
+        if (src_mapped) {
+            address_space_unmap(&address_space_memory, src_mapped, src_map_len, false, src_map_len);
+            src_mapped = NULL;
+        }
         if (why) {
             return why;
         }
     } else {
-        g_autofree uint8_t *target = g_malloc(tbytes);
+        unsigned r_a = z63_gfx_surface_row(g->image_control[0], sheight, y0);
+        unsigned r_b = z63_gfx_surface_row(g->image_control[0], sheight, y1);
+        unsigned r_lo = MIN(r_a, r_b), r_hi = MAX(r_a, r_b);
+        uint64_t win_off = (uint64_t)r_lo * tstride;
+        uint64_t win_bytes = (uint64_t)(r_hi - r_lo) * tstride + (uint64_t)(x1 + 1) * 4;
+        uint8_t *target = z63_gfx_scratch(&g->scratch_target, &g->scratch_target_cap,
+                                          (size_t)win_bytes);
 
-        cpu_physical_memory_read(dst, target, tbytes);
+        cpu_physical_memory_read(dst + win_off, target, win_bytes);
         for (unsigned y = y0; y <= y1; y++) {
+            unsigned row = z63_gfx_surface_row(g->image_control[0], sheight, y);
+            uint8_t *row_ptr = target + ((uint64_t)row * tstride - win_off);
             for (unsigned x = x0; x <= x1; x++) {
                 double sx, sy;
                 uint8_t px[4];
-                unsigned row;
 
                 if (!z63_gfx_image_pos(&in, x, y, &sx, &sy)) {
                     continue;
                 }
                 z63_gfx_image_sample(g, &in, sx, sy, px);
-                row = z63_gfx_surface_row(g->image_control[0], sheight, y);
-                z63_gfx_blend(px, target + row * tstride + x * 4, over);
+                z63_gfx_blend(px, row_ptr + (size_t)x * 4, over);
                 pixels++;
             }
         }
-        cpu_physical_memory_write(dst, target, tbytes);
+        cpu_physical_memory_write(dst + win_off, target, win_bytes);
     }
     g->image_pending = false;
     g->image_jobs++;
@@ -1429,25 +3384,27 @@ static int z63_gfx_crossing_cmp(const void *a, const void *b)
  * clears fully covered pixels to the measured zero (luma 0, chroma 128);
  * SRC_OVER of nothing leaves every byte alone. */
 static const char *z63_gfx_zero_path_yuva(Z63Gfx *g, const uint8_t *mask,
-                                          unsigned pitch, unsigned height,
-                                          unsigned samples, bool over)
+                                          unsigned pitch, unsigned row_lo,
+                                          unsigned n_rows, unsigned samples,
+                                          bool over)
 {
     uint32_t *c48 = g->bank[6];
     bool planar = (c48[0x21] & 0xffff) == 0x71;
     unsigned cbpp = planar ? 1 : 2;
     uint64_t cb = UINT64_MAX, ce = 0, ab = UINT64_MAX, ae = 0;
     hwaddr color, alpha;
-    g_autofree uint8_t *colors = NULL, *alphas = NULL;
+    uint8_t *colors = NULL, *alphas = NULL;
 
     if ((pitch & 1) || !z63_gfx_yuv_valid(g, 0x901) ||
         c48[0x900] != 0x4e4e0002 || c48[0x2a] != c48[0x2b]) {
         return "YUV planes for a zero-paint path (0x48 0x900/0x901/0x2a)";
     }
-    for (unsigned y = 0; y < height; y++) {
+    for (unsigned dy = 0; dy < n_rows; dy++) {
+        unsigned y = row_lo + dy;
+        const uint8_t *mrow = mask + (size_t)dy * pitch;
         for (unsigned x = 0; x < pitch; x += 2) {
-            uint64_t at = (uint64_t)y * pitch + x;
-
-            if (mask[at] || mask[at + 1]) {
+            if (mrow[x] || mrow[x + 1]) {
+                uint64_t at = (uint64_t)y * pitch + x;
                 cb = MIN(cb, at * cbpp);
                 ce = MAX(ce, at * cbpp + 2 * cbpp);
                 ab = MIN(ab, at);
@@ -1464,53 +3421,59 @@ static const char *z63_gfx_zero_path_yuva(Z63Gfx *g, const uint8_t *mask,
     if (!ce || over) {
         return NULL;
     }
-    colors = g_malloc(ce);
-    alphas = g_malloc(ae);
-    cpu_physical_memory_read(color, colors, ce);
-    cpu_physical_memory_read(alpha, alphas, ae);
-    for (unsigned y = 0; y < height; y++) {
+    colors = z63_gfx_scratch(&g->scratch_color, &g->scratch_color_cap,
+                             (size_t)(ce - cb));
+    alphas = z63_gfx_scratch(&g->scratch_alpha, &g->scratch_alpha_cap,
+                             (size_t)(ae - ab));
+    cpu_physical_memory_read(color + cb, colors, (size_t)(ce - cb));
+    cpu_physical_memory_read(alpha + ab, alphas, (size_t)(ae - ab));
+    for (unsigned dy = 0; dy < n_rows; dy++) {
+        unsigned y = row_lo + dy;
+        const uint8_t *mrow = mask + (size_t)dy * pitch;
         unsigned first = pitch, last = 0;
 
         for (unsigned x = 0; x < pitch; x += 2) {
-            uint64_t at = (uint64_t)y * pitch + x;
-
-            if (!mask[at] && !mask[at + 1]) {
+            uint8_t m0 = mrow[x], m1 = mrow[x + 1];
+            if (!m0 && !m1) {
                 continue;
             }
+            uint64_t at = (uint64_t)y * pitch + x;
+            uint8_t *cp = colors + (at * cbpp - cb);
+            uint8_t *ap = alphas + (at - ab);
             first = MIN(first, x);
             last = x + 2;
-            if (mask[at]) {
+            if (m0) {
                 if (!planar) {
-                    alphas[at] = (alphas[at] * (samples - mask[at]) +
-                                  samples / 2) / samples;
+                    ap[0] = (ap[0] * (samples - m0) + samples / 2) / samples;
                 }
-                if (mask[at] == samples) {
+                if (m0 == samples) {
                     if (planar) {
-                        colors[at] = 0;
-                        alphas[at] = alphas[at + 1] = 128;
+                        cp[0] = 0;
+                        ap[0] = ap[1] = 128;
                     } else {
-                        colors[at * 2] = 0;
-                        colors[at * 2 + 2] = 128;
-                        colors[at * 2 + 3] = 128;
+                        cp[0] = 0;
+                        cp[2] = 128;
+                        cp[3] = 128;
                     }
                 }
             }
-            if (mask[at + 1]) {
+            if (m1) {
                 if (!planar) {
-                    alphas[at + 1] = (alphas[at + 1] * (samples - mask[at + 1]) +
-                                      samples / 2) / samples;
+                    ap[1] = (ap[1] * (samples - m1) + samples / 2) / samples;
                 }
-                if (mask[at + 1] == samples) {
-                    colors[at * cbpp + 1] = 0;
+                if (m1 == samples) {
+                    cp[1] = 0;
                 }
             }
         }
         if (last) {
             uint64_t off = (uint64_t)y * pitch + first;
 
-            cpu_physical_memory_write(color + off * cbpp, colors + off * cbpp,
+            cpu_physical_memory_write(color + off * cbpp,
+                                      colors + (off * cbpp - cb),
                                       (last - first) * cbpp);
-            cpu_physical_memory_write(alpha + off, alphas + off, last - first);
+            cpu_physical_memory_write(alpha + off, alphas + (off - ab),
+                                      last - first);
         }
     }
     return NULL;
@@ -1540,9 +3503,11 @@ static const char *z63_gfx_render_path(Z63Gfx *g)
     hwaddr target = 0;
     double min_y, max_y;
     unsigned first_y, end_y, start_count = 0, next_start = 0, active_count = 0;
-    g_autofree uint8_t *buffer = NULL, *coverage = NULL;
-    g_autofree Z63GfxCrossing *crossings = NULL;
-    g_autofree Z63GfxActive *starts = NULL, *active = NULL;
+    uint8_t *buffer = NULL;
+    uint8_t *coverage = NULL;
+    unsigned z_row_lo = 0, z_n_rows = 0;
+    Z63GfxCrossing *crossings = NULL;
+    Z63GfxActive *starts = NULL, *active = NULL;
     const char *why;
 
 #define NEED(cond, what) do { if (!(cond)) { return what; } } while (0)
@@ -1589,19 +3554,41 @@ static const char *z63_gfx_render_path(Z63Gfx *g)
     }
     first_y = MAX((double)y0, MIN((double)y1 + 1, floor(min_y)));
     end_y = MAX((double)y0, MIN((double)y1 + 1, ceil(max_y)));
-    if (!zero_yuva && first_y < end_y) {
+    if (first_y < end_y) {
         unsigned a = z63_gfx_surface_row(g->path_direction, sheight, first_y);
         unsigned b = z63_gfx_surface_row(g->path_direction, sheight, end_y - 1);
-
-        window_offset = (uint64_t)MIN(a, b) * stride;
-        window_bytes = (uint64_t)(MAX(a, b) - MIN(a, b)) * stride + (x1 + 1) * 4;
+        z_row_lo = MIN(a, b);
+        z_n_rows = MAX(a, b) - z_row_lo + 1;
+        if (!zero_yuva) {
+            window_offset = (uint64_t)z_row_lo * stride;
+            window_bytes = (uint64_t)(z_n_rows - 1) * stride + (x1 + 1) * 4;
+        }
     }
-    buffer = g_malloc0(zero_yuva ? (uint64_t)pitch * sheight
-                                 : MAX(window_bytes, 1));
-    coverage = g_malloc0(pitch);
-    crossings = g_new(Z63GfxCrossing, MAX(g->path_edge_count, 1));
-    starts = g_new(Z63GfxActive, MAX(g->path_edge_count, 1));
-    active = g_new(Z63GfxActive, MAX(g->path_edge_count, 1));
+    if (zero_yuva) {
+        size_t zbytes = (size_t)z_n_rows * pitch;
+        if (zbytes) {
+            buffer = z63_gfx_scratch(&g->scratch_target, &g->scratch_target_cap, zbytes);
+            memset(buffer, 0, zbytes);
+        }
+    } else if (window_bytes) {
+        buffer = z63_gfx_scratch(&g->scratch_target, &g->scratch_target_cap,
+                                 (size_t)window_bytes);
+    }
+    {
+        unsigned edge_cap = MAX(g->path_edge_count, 1u);
+        coverage = z63_gfx_scratch(&g->scratch_path_cov,
+                                   &g->scratch_path_cov_cap, pitch);
+        memset(coverage, 0, pitch);
+        crossings = (Z63GfxCrossing *)z63_gfx_scratch(
+            &g->scratch_path_cross, &g->scratch_path_cross_cap,
+            (size_t)edge_cap * sizeof(Z63GfxCrossing));
+        starts = (Z63GfxActive *)z63_gfx_scratch(
+            &g->scratch_path_starts, &g->scratch_path_starts_cap,
+            (size_t)edge_cap * sizeof(Z63GfxActive));
+        active = (Z63GfxActive *)z63_gfx_scratch(
+            &g->scratch_path_active, &g->scratch_path_active_cap,
+            (size_t)edge_cap * sizeof(Z63GfxActive));
+    }
     if (window_bytes) {
         cpu_physical_memory_read(target + window_offset, buffer, window_bytes);
     }
@@ -1673,8 +3660,20 @@ static const char *z63_gfx_render_path(Z63Gfx *g)
                 end = MAX((double)x0 * axis,
                           MIN((double)(x1 + 1) * axis,
                               ceil(crossings[i + 1].x * axis - 0.5)));
-                for (unsigned sx = begin; sx < end; sx++) {
-                    coverage[sx / axis]++;
+                if (begin < end) {
+                    unsigned ashift = (quality >> 2) & 3u;
+                    unsigned sx = begin;
+                    unsigned head_end = MIN(end, (sx + axis - 1u) & ~(axis - 1u));
+                    for (; sx < head_end; sx++) {
+                        coverage[sx >> ashift]++;
+                    }
+                    unsigned full_end = end & ~(axis - 1u);
+                    for (unsigned px = sx >> ashift; px < (full_end >> ashift); px++) {
+                        coverage[px] += (uint8_t)axis;
+                    }
+                    for (sx = MAX(sx, full_end); sx < end; sx++) {
+                        coverage[sx >> ashift]++;
+                    }
                 }
             }
         }
@@ -1688,7 +3687,7 @@ static const char *z63_gfx_render_path(Z63Gfx *g)
             }
             pixels++;
             if (zero_yuva) {
-                buffer[(uint64_t)row * pitch + x] = k;
+                buffer[(uint64_t)(row - z_row_lo) * pitch + x] = k;
                 continue;
             }
             /* Coverage applied to the blended premultiplied result. */
@@ -1707,7 +3706,7 @@ static const char *z63_gfx_render_path(Z63Gfx *g)
         }
     }
     if (zero_yuva) {
-        why = z63_gfx_zero_path_yuva(g, buffer, pitch, sheight, samples, over);
+        why = z63_gfx_zero_path_yuva(g, buffer, pitch, z_row_lo, z_n_rows, samples, over);
         if (why) {
             return why;
         }
@@ -1791,9 +3790,14 @@ static const char *z63_gfx_clear_packet(Z63Gfx *g, unsigned reg)
         g->clear_jobs++;
         g->clear_phase = 3;
         if (g->clear_jobs <= 8 || !(g->clear_jobs & (g->clear_jobs - 1))) {
+            /* The bus word is what the firmware named; the physical address
+             * is where the engine's NoC window put it. Both are printed
+             * because a clear that lands on the surface the panel will read
+             * is the only way to tell an initialised frame from a stale one. */
             error_report("Z63_GFX: clear %" PRIu64 ": %ux%u, %u bytes a "
-                         "pixel, color 0x%08x", g->clear_jobs, width, height,
-                         bpp, g->clear_color);
+                         "pixel, color 0x%08x, bus 0x%08x phys 0x%09" HWADDR_PRIx
+                         " stride %u", g->clear_jobs, width, height, bpp,
+                         g->clear_color, cg[2], target, stride);
         }
     } else if (reg == 0xb09 && g->need == 1) {
         static const uint32_t sequence[3] = { 0x01030200, 0x01010000,
@@ -2158,6 +4162,8 @@ static bool z63_gfx_commit(Z63Gfx *g, hwaddr off)
             }
             memcpy(&g->color_tables[bank][idx], g->payload, g->need * 4);
             memset(&g->color_written[bank][idx], true, g->need);
+        } else if (g->skip_unmodelled) {
+            /* skip unknown 0x49 table stream */
         } else {
             why = "a stream to a table address (0x48 reg 0x30) this model "
                   "does not know";
@@ -2190,6 +4196,14 @@ static bool z63_gfx_push_a(Z63Gfx *g, uint32_t word, hwaddr off)
         }
         if (op >= 0x51 && op <= 0x58) {
             z63_gfx_refuse(off, word, "a FIFO A read-back");
+            return false;
+        }
+        /* Reject unobserved families before their length can consume the
+         * next packet. An unknown header never mutates parser state. */
+        if (!((op >= 0x42 && op <= 0x49) || op == 0x80 ||
+              op == 0xa0 || op == 0xa8)) {
+            error_report("Z63_GFX: rejected FIFO A packet family 0x%02x", op);
+            z63_gfx_refuse(off, word, "an unobserved FIFO A packet family");
             return false;
         }
         g->header = word;
@@ -2226,8 +4240,229 @@ static bool z63_gfx_push_a(Z63Gfx *g, uint32_t word, hwaddr off)
     }
 }
 
+/*
+ * FIFO B op 2 (header 0x2000): the layer commit -- a bilinear resample of a
+ * 720x480 RGBA layer into the 1024x682 packed-YUVA scanout surface.
+ *
+ * Packet: eleven words, the header plus ten payloads (field table from the
+ * runtime capture, work/20261025-GFX-0x2000逆向/notes/0x2000_字段表.md):
+ *
+ *   p1 = (h-1)<<16 | (w-1)     target extent, 1024x682
+ *   p3 = (h-1)<<16 | (w-1)     source extent, 720x480 (see DECLARED below)
+ *   p4 = vertical step Q11     |p4|/2048 = src_h/target_h
+ *   p6 = vertical start Q11
+ *   p9 = horizontal step Q11   p9/2048 = src_w/target_w
+ *
+ * DECLARED -- what this model chooses rather than measures:
+ *
+ *  - Surfaces come from the registers the image program already uses:
+ *    target address 0x48 0x20, target pitch/format 0x48 0x21, target alpha
+ *    plane 0x48 0x2a; source address 0x48 0x4b2, source format 0x48 0x4b4
+ *    (3 = RGBA8888, the same code the image path reads).
+ *  - `0x48 0x4b3` for THIS op is stride<<16 | height = 720<<16 | 480, the
+ *    opposite packing from the image path (which reads its low half as the
+ *    stride). Measured, not assumed: the source layer dumped as 720x480 with
+ *    a 720-pixel stride is the upright Chinese error dialog
+ *    (work/20261026-README验收矩阵/src_at_op2_as720x480.png); a 480-pixel
+ *    stride shears it. The extent in p3 agrees: 720 wide, 480 tall.
+ *  - Sampling is a plain bilinear upscale of that layer. The packet's steps
+ *    carry the same scale but a negative p4, i.e. the hardware may walk the
+ *    source rows upwards; nothing readable here settles it, so this model
+ *    uses the un-flipped mapping that produced the upright dialog and says
+ *    so. A layer that comes out upside down means this line is wrong.
+ *  - Target formats 0x72 (packed YYUV + alpha) and 0x71 [UNVERIFIED/0-HIT in op 2: DSH-04/18/78] (Y + interleaved
+ *    UV, one byte per pixel per plane) are modelled, source format 3 only,
+ *    and the step signs above. Anything else is refused with the value
+ *    named, never guessed.
+ *  - When the extents transpose (target width = source height and target
+ *    height = source width) the job is a 90-degree blit: p9 then walks the
+ *    source ROWS across the target columns and p4 walks its COLUMNS down
+ *    the target rows, which is what the observed job's steps say
+ *    (|p9|/2048 = 1024/1024 and |p4|/2048 = 682/682). p4 is negative
+ *    there, so the columns run from the last one. Every other shape keeps
+ *    the axis-aligned mapping unchanged.
+ */
+static const char *z63_gfx_op2_run(Z63Gfx *g)
+{
+    const uint32_t *p = g->op2;
+    uint32_t *c48 = g->bank[6];
+    uint32_t tw = (p[1] & 0xffff) + 1, th = (p[1] >> 16) + 1;
+    uint32_t sw = (p[3] & 0xffff) + 1, sh = (p[3] >> 16) + 1;
+    int32_t vstep = (int32_t)p[4], hstep = (int32_t)p[9];
+    uint32_t tpitch = c48[0x21] >> 16, tfmt = c48[0x21] & 0xffff;
+    uint32_t spitch = c48[0x4b3] & 0xffff, sfmt = c48[0x4b4];
+    uint32_t sbase = c48[0x4b2];
+    uint64_t sbytes, tbytes, abytes;
+    hwaddr src, tgt, alp;
+    uint8_t *sbuf, *trow, *arow, *urow;
+    Z63GfxYuvLut lut;
+    bool planar, transposed;
+    unsigned x, y;
+
+    g->op2_jobs++;
+    if (g->op2_jobs <= 16 || !(g->op2_jobs & (g->op2_jobs - 1))) {
+        error_report("Z63_GFX: op 2 #%" PRIu64 ": %ux%u <- %ux%u; target "
+                     "0x%08x pitch %u fmt 0x%x; source 0x%08x stride %u fmt "
+                     "%u; steps %d/%d", g->op2_jobs, tw, th, sw, sh,
+                     c48[0x20], tpitch, tfmt, sbase, spitch, sfmt, vstep,
+                     hstep);
+        error_report("Z63_GFX: op 2 raw p3=0x%08x c4b3=0x%08x sw=%u sh=%u spitch=%u", p[3], c48[0x4b3], sw, sh, spitch);
+    }
+    if (tfmt != 0x72 && tfmt != 0x71) { /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
+        return "an op 2 target that is neither format 0x72 nor 0x71";
+    }
+    planar = tfmt == 0x71; /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
+    if (sfmt != 3) {
+        return "an op 2 source that is not format 3 (RGBA8888)";
+    }
+    if (!z63_gfx_yuv_valid(g, 0x901)) {
+        return "op 2 with the YUV matrices (0x48 0x901) not loaded";
+    }
+    if (c48[0x2a] != c48[0x2b] && c48[0x2b] != 0xffffffffu) {
+        return "two different op 2 alpha planes (0x48 0x2a / 0x2b)";
+    }
+    if (vstep == 0 || hstep == 0) {
+        return "an op 2 step direction this model does not know";
+    }
+    if (!tw || !th || !sw || !sh || (tw & 1) || (tpitch & 1) || tw > tpitch ||
+        sw > spitch || sh > (c48[0x4b3] >> 16)) {
+        return "an op 2 extent that does not fit its pitch";
+    }
+    /* 0x72 packs two pixels into one 32-bit word (2 bytes each); 0x71 [UNVERIFIED/0-HIT in op 2]
+     * keeps one byte per pixel for Y and the same again for the
+     * interleaved UV pair, so both planes are one pitch wide. */
+    transposed = (tw == sh && th == sw) || ((tw > th) != (sw > sh));
+    sbytes = (uint64_t)spitch * 4 * sh;
+    tbytes = (uint64_t)tpitch * (planar ? 1 : 2) * th;
+    abytes = (uint64_t)tpitch * th;
+    if (sbytes > 64 * MiB || tbytes > 64 * MiB || abytes > 64 * MiB) {
+        return "an op 2 surface over 64 MiB";
+    }
+    if (!z63_gfx_bus(g, sbase, sbytes, &src)) {
+        return "an op 2 source the engine's NoC window does not reach";
+    }
+    if (!z63_gfx_bus(g, c48[0x20], tbytes, &tgt)) {
+        return "an op 2 target the engine's NoC window does not reach";
+    }
+    if (!z63_gfx_bus(g, c48[0x2a], abytes, &alp)) {
+        return "an op 2 alpha plane the engine's NoC window does not reach";
+    }
+    z63_gfx_yuv_lut_init(g, &lut, false);
+    sbuf = g_malloc(sbytes);
+    cpu_physical_memory_read(src, sbuf, sbytes);
+    trow = g_malloc0((size_t)tpitch * 2);
+    arow = g_malloc(tw);
+    urow = g_malloc(tw);
+    if (!transposed && vstep < 0 && hstep > 0) {
+        z63_gfx_op2_rows(&lut, sbuf, tw, th, sw, sh, spitch, tpitch, planar,
+                          trow, arow, urow, tgt, alp);
+    } else
+    for (y = 0; y < th; y++) {
+        for (x = 0; x < tw; x += 2) {
+            uint8_t rgba[2][4];
+            uint8_t packed[4];
+            unsigned k;
+
+            for (k = 0; k < 2; k++) {
+                int64_t fx, fy;
+
+                if (transposed) {
+                    if (vstep > 0 && hstep < 0) {
+                        fy = (int64_t)(tw - 1 - (x + k)) * sh * 2048 / tw;
+                        fx = (int64_t)y * sw * 2048 / th;
+                    } else {
+                        fy = (int64_t)(x + k) * sh * 2048 / tw;
+                        fx = (int64_t)(th - 1 - y) * sw * 2048 / th;
+                    }
+                } else if (vstep > 0 && hstep < 0) {
+                    fx = (int64_t)(tw - 1 - (x + k)) * sw * 2048 / tw;
+                    fy = (int64_t)(th - 1 - y) * sh * 2048 / th;
+                } else {
+                    fx = (int64_t)(x + k) * sw * 2048 / tw;
+                    fy = (int64_t)y * sh * 2048 / th;
+                }
+                int sx0 = (int)(fx >> 11), sy0 = (int)(fy >> 11);
+                unsigned wx = (unsigned)((fx >> 3) & 0xff);
+                unsigned wy = (unsigned)((fy >> 3) & 0xff);
+                int sx1, sy1;
+                unsigned c;
+
+                sx0 = sx0 < 0 ? 0 : (sx0 >= (int)sw ? (int)sw - 1 : sx0);
+                sy0 = sy0 < 0 ? 0 : (sy0 >= (int)sh ? (int)sh - 1 : sy0);
+                sx1 = sx0 + 1 < (int)sw ? sx0 + 1 : sx0;
+                sy1 = sy0 + 1 < (int)sh ? sy0 + 1 : sy0;
+                for (c = 0; c < 4; c++) {
+                    unsigned p00 = sbuf[((size_t)sy0 * spitch + sx0) * 4 + c];
+                    unsigned p10 = sbuf[((size_t)sy0 * spitch + sx1) * 4 + c];
+                    unsigned p01 = sbuf[((size_t)sy1 * spitch + sx0) * 4 + c];
+                    unsigned p11 = sbuf[((size_t)sy1 * spitch + sx1) * 4 + c];
+                    unsigned top = p00 * (256 - wx) + p10 * wx;
+                    unsigned bot = p01 * (256 - wx) + p11 * wx;
+
+                    rgba[k][c] = (uint8_t)((top * (256 - wy) + bot * wy) >> 16);
+                }
+            }
+            /* 0x72 packs two pixels as Y0 Y1 U V; alpha goes to its own plane
+             * one byte per pixel, pitch = the same pitch as the colour plane
+             * (as z63_gfx_render_yuva does). */
+            z63_gfx_yuv_encode(&lut, rgba, packed);
+            if (planar) {
+                /* 0x71 [UNVERIFIED/0-HIT in op 2]: Y at 0x48 0x20 one byte per pixel, the UV pair
+                 * interleaved in the plane at 0x48 0x2a -- the same two
+                 * planes the image path reads back (z63_gfx_render_yuva). */
+                trow[x] = packed[0];
+                trow[x + 1] = packed[1];
+                urow[x] = packed[2];
+                urow[x + 1] = packed[3];
+            } else {
+                memcpy(trow + (x >> 1) * 4, packed, 4);
+                arow[x] = rgba[0][3];
+                arow[x + 1] = rgba[1][3];
+            }
+        }
+        if (planar) { /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
+            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch, trow, tw);
+            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, urow, tw);
+        } else {
+            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch * 2, trow,
+                                      (size_t)tw * 2);
+            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, arow, tw);
+        }
+    }
+    g_free(urow);
+    g_free(arow);
+    g_free(trow);
+    g_free(sbuf);
+    return NULL;
+}
+
 static bool z63_gfx_push_b(Z63Gfx *g, uint32_t word, hwaddr off)
 {
+    if (g->op2_pending) {
+        /* A packet is fixed at eleven words; a second header without the
+         * ten payloads means the first one was truncated. Restart rather
+         * than swallow the new packet's words. */
+        if (g->op2_got && word == 0x2000) {
+            error_report("Z63_GFX: op 2 packet cut short after %u words; "
+                         "restarting", g->op2_got);
+            g->op2_got = 0;
+            return true;
+        }
+        g->op2[g->op2_got++] = word;
+        if (g->op2_got < ARRAY_SIZE(g->op2)) {
+            return true;
+        }
+        g->op2_pending = false;
+        {
+            const char *why = z63_gfx_op2_run(g);
+
+            if (why) {
+                z63_gfx_refuse(off, word, why);
+                return false;
+            }
+        }
+        return true;
+    }
     switch (g->b_phase) {
     case 0: {                                   /* a header */
         unsigned op = (word >> 12) & 0xf;
@@ -2240,6 +4475,11 @@ static bool z63_gfx_push_b(Z63Gfx *g, uint32_t word, hwaddr off)
             z63_gfx_first(g, 11, "FIFO B fence (0xd000) -> event bit 28");
             return true;
         }
+        if (word == 0x2000) {
+            g->op2_pending = true;
+            g->op2_got = 0;
+            return true;
+        }
         if (op == 0xb && (word & 0x0ffc) == 0) {
             g->b_reg = word >> 16;
             g->b_pairs = (word & 3) + 1;
@@ -2248,7 +4488,8 @@ static bool z63_gfx_push_b(Z63Gfx *g, uint32_t word, hwaddr off)
                           g->b_reg, g->b_pairs);
             return true;
         }
-        z63_gfx_refuse(off + 0x60, word, op == 0xc ? "a FIFO B read-back"
+        error_report("Z63_GFX: rejected FIFO B packet family 0x%x", op);
+        z63_gfx_refuse(off, word, op == 0xc ? "a FIFO B read-back"
                                                    : "an unknown FIFO B word");
         return false;
     }
@@ -2262,7 +4503,7 @@ static bool z63_gfx_push_b(Z63Gfx *g, uint32_t word, hwaddr off)
         return true;
     default:                                    /* the next register */
         if (word & 0xffff) {
-            z63_gfx_refuse(off + 0x60, word, "a malformed FIFO B pair");
+            z63_gfx_refuse(off, word, "a malformed FIFO B pair");
             return false;
         }
         g->b_reg = word >> 16;
@@ -2299,15 +4540,34 @@ static const char *z63_gfx_path_descriptor(Z63Gfx *g, const uint32_t desc[2])
         g->inline_path_phase) {
         return "a path descriptor while other work is open";
     }
+    if (program) {
+        g->path_kind = 0;
+        g->path_program = 0;
+    }
     if ((desc[1] >> 30) != 1 ||
-        !z63_gfx_bus(g, desc[1] << 2, program ? 96 : 16, &command)) {
+        !z63_gfx_bus(g, desc[1] << 2,
+                     program ? Z63_GFX_PROGRAM_PREFIX_BYTES : 16, &command)) {
         return "a path descriptor the engine's NoC window does not reach";
     }
     if (program) {
-        uint8_t raw[96];
+        uint8_t raw[Z63_GFX_PROGRAM_PREFIX_BYTES];
         g_autofree char *fp = NULL;
 
-        cpu_physical_memory_read(command, raw, sizeof(raw));
+        /* A failed/unknown bind invalidates the previous binding. Do not
+         * hash invented zeroes from a failed DMA or retain a stale program. */
+        if (address_space_read(&address_space_memory, command,
+                               MEMTXATTRS_UNSPECIFIED, raw,
+                               sizeof(raw)) != MEMTX_OK) {
+            return "a program prefix whose DMA failed";
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(programs); i++) {
+            if (g->cached_prog_valid[i] &&
+                !memcmp(raw, g->cached_prog_raw[i], sizeof(raw))) {
+                g->path_kind = g->cached_prog_kind[i];
+                g->path_program = command;
+                return NULL;
+            }
+        }
         fp = g_compute_checksum_for_data(G_CHECKSUM_SHA256, raw, sizeof(raw));
         for (unsigned i = 0; i < ARRAY_SIZE(programs); i++) {
             if (!strcmp(fp, programs[i].sha256)) {
@@ -2316,15 +4576,17 @@ static const char *z63_gfx_path_descriptor(Z63Gfx *g, const uint32_t desc[2])
                                   "path program (%s, sha256 %.16s...)",
                                   programs[i].where, fp);
                 }
+                memcpy(g->cached_prog_raw[i], raw, sizeof(raw));
+                g->cached_prog_kind[i] = programs[i].kind;
+                g->cached_prog_valid[i] = true;
                 g->path_kind = programs[i].kind;
                 g->path_program = command;
                 return NULL;
             }
         }
-        error_report("Z63_GFX: path program at 0x%" HWADDR_PRIx " has sha256 "
-                     "%s, first words %08x %08x %08x %08x", command, fp,
-                     ldl_le_p(raw), ldl_le_p(raw + 4), ldl_le_p(raw + 8),
-                     ldl_le_p(raw + 12));
+        error_report("Z63_GFX: rejected program at 0x%" HWADDR_PRIx
+                     " prefix_bytes=%u sha256=%s (unknown)", command,
+                     Z63_GFX_PROGRAM_PREFIX_BYTES, fp);
         return "a path program (E0000000) whose fingerprint is not known";
     }
     return z63_gfx_path_queue(g, command);
@@ -2371,12 +4633,17 @@ static bool z63_gfx_ring(Z63Gfx *g, uint32_t count, hwaddr off)
     }
     z63_gfx_first(g, 13, "ring descriptor (%u words at bus 0x%08x)",
                   desc[0] + 1, desc[1] << 2);
-    for (uint32_t i = 0; i <= desc[0]; i++) {
-        uint32_t w;
-
-        cpu_physical_memory_read(list + i * 4, &w, 4);
-        if (!z63_gfx_push_a(g, le32_to_cpu(w), 0)) {
-            return false;
+    {
+        size_t nwords = (size_t)desc[0] + 1;
+        if (nwords > g->scratch_ring_cap) {
+            g->scratch_ring_list = g_renew(uint32_t, g->scratch_ring_list, nwords);
+            g->scratch_ring_cap = nwords;
+        }
+        cpu_physical_memory_read(list, g->scratch_ring_list, nwords * 4);
+        for (size_t i = 0; i < nwords; i++) {
+            if (!z63_gfx_push_a(g, le32_to_cpu(g->scratch_ring_list[i]), 0)) {
+                return false;
+            }
         }
     }
     g->ring_head = (g->ring_head + 1) % Z63_GFX_RING_SLOTS;
@@ -2462,6 +4729,11 @@ static const MemoryRegionOps z63_gfx_ops = {
 static void z63_gfx_init(Object *owner, MemoryRegion *sysmem, Z63Gfx *g,
                          Z63Noc *noc)
 {
+#if !defined(G_DISABLE_ASSERT)
+    if (g_getenv("Z63_GFX_SPAN_DEBUG")) {
+        z63_gfx_image_span_debug_selftest();
+    }
+#endif
     g->noc = noc;
     g->path_edges = g_new(Z63GfxEdge, Z63_GFX_PATH_EDGES);
     memory_region_init_io(&g->mr, owner, &z63_gfx_ops, g, "GFX",

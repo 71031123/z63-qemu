@@ -686,6 +686,17 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
         goto illegal_return;
     }
 
+    /*
+     * Synchronously drain any pending AArch64 TLBI *E1IS batch before
+     * returning from exception (especially when dropping to AArch32 where
+     * AArch32 DSB/ISB will not inspect tlbi_batch_pending). trans_ERET and
+     * trans_ERETA end the TB with DISAS_EXIT, so the queued safe sync barrier
+     * completes before the first instruction at the exception return target.
+     */
+    if (unlikely(env->tlbi_batch_pending)) {
+        arm_tlbi_flush_batch(env, true);
+    }
+
     bql_lock();
     arm_call_pre_el_change_hook(cpu);
     bql_unlock();

@@ -765,10 +765,23 @@ typedef struct CPUArchState {
     uint64_t wl_event_sleeps;
     uint64_t wl_event_wakes;
 
+    /* Transient in-flight inner-shareable TLBI batch, completed by DSB.
+     * Cleared on reset and drained before VMState save (0 wire change). */
+    uint32_t tlbi_batch_pending;
+    uint32_t tlbi_batch_count;
+    uint16_t tlbi_batch_full_mask;
+    struct {
+        uint64_t addr;
+        uint64_t len;
+        uint16_t mask;
+        uint8_t bits;
+    } tlbi_batch[8];
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
     /* Fields after this point are preserved across CPU reset. */
+    uint8_t wl_event_block_fast;
 
     /* Internal CPU feature flags.  */
     uint64_t features;

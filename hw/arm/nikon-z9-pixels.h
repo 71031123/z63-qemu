@@ -6,7 +6,7 @@
 static void raw_pipeline_irq_update(NikonZ9State *s)
 {
     uint32_t pending = 0;
-    if (!s->engine1542_irq || !(s->raw_pipeline_model || s->video_preview_model)) { return; }
+    if (!s->engine1542_irq || !(s->raw_pipeline_model || s->video_preview_model || s->engine1543_stop_ack_model)) { return; }
     for (unsigned i = 0; i < 15; i++) {
         unsigned off = i < 10 ? 0x18 : i < 13 ? 0x10 : i == 13 ? 0x14 : 0x50;
         pending |= s->engine1542_pending[i] & s->engine1542_config[i][off / 4];
@@ -95,11 +95,31 @@ static unsigned raw_histogram_clip(int value)
 
 static void raw_histogram_complete(NikonZ9State *s, unsigned source)
 {
+    if (source >= 3) {
+        return;
+    }
     unsigned w=s->raw_pipeline_width[source], h=s->raw_pipeline_height[source];
     unsigned stride=s->raw_pipeline_stride[source];
     bool half=s->raw_pipeline_uv_half[source];
-    const uint8_t *y=s->raw_pipeline_cache[source], *uv=y+(size_t)stride*h;
-    bool luma=!!(s->engine1542_config[14][8/4]&1);
+    const uint8_t *y=s->raw_pipeline_cache[source];
+    if (!y || !w || !h || stride < w) {
+        return;
+    }
+    const uint8_t *uv=y+(size_t)stride*h;
+    /* +0x08 low 4 bits select histogram channels (bit0=Y, bits1..3=RGB).
+     * Treat Y-only (0x1) as luma mode; when RGB bits are also enabled (e.g.
+     * 0xe or 0xf), populate all three RGB channels so [1]/[2] are never zeroed. */
+    uint32_t e_en = s->engine1542_config[14][8 / 4] & 0xfu;
+    bool luma = (e_en == 1u);
+    if (s->raw_histogram_cache_valid && s->raw_histogram_cached_source == source &&
+        s->raw_histogram_cached_luma == luma &&
+        s->raw_histogram_cached_gen == s->raw_pipeline_cache_gen[source]) {
+        s->raw_histogram_source = source;
+        s->raw_histogram_luma = luma;
+        s->raw_histogram_samples = (uint64_t)w * h;
+        s->raw_histogram_frames++;
+        return;
+    }
     memset(s->raw_histogram,0,sizeof(s->raw_histogram));
     for (unsigned row=0;row<h;row++) {
         for (unsigned col=0;col<w;col++) {
@@ -122,6 +142,10 @@ static void raw_histogram_complete(NikonZ9State *s, unsigned source)
     }
     s->raw_histogram_source=source;s->raw_histogram_luma=luma;
     s->raw_histogram_samples=(uint64_t)w*h;s->raw_histogram_frames++;
+    s->raw_histogram_cached_source=source;
+    s->raw_histogram_cached_luma=luma;
+    s->raw_histogram_cached_gen=s->raw_pipeline_cache_gen[source];
+    s->raw_histogram_cache_valid=true;
 }
 
 #include "nikon-expeed-main-output.h"
@@ -210,6 +234,202 @@ static void raw_admission_json(NikonZ9State *s,GString *out)
     g_string_append(out,"]}}");
 }
 
+
+/* Lossless DIRTY_MEMORY_VGA interior-page tracking for raw_pipeline_tick:
+ * NEVER clears partial head/tail boundary pages (verified directly via L1
+ * memcmp), preventing cross-buffer dirty-bit aliasing while skipping redundant
+ * multi-MB DRAM writes when rotating identical LiveView frames. */
+static inline bool z9_vga_dirty_resolve(hwaddr phys, hwaddr len,
+                                        ram_addr_t *out_ram)
+{
+    if (!len) {
+        return false;
+    }
+    hwaddr xlat = 0, plen = len;
+    RCU_READ_LOCK_GUARD();
+    MemoryRegion *mr = address_space_translate(&address_space_memory, phys,
+                                               &xlat, &plen, false,
+                                               MEMTXATTRS_UNSPECIFIED);
+    if (!mr || !memory_region_is_ram(mr) || plen < len) {
+        return false;
+    }
+    if (!(memory_region_get_dirty_log_mask(mr) & (1u << DIRTY_MEMORY_VGA))) {
+        return false;
+    }
+    ram_addr_t raddr = memory_region_get_ram_addr(mr);
+    if (raddr == RAM_ADDR_INVALID) {
+        return false;
+    }
+    *out_ram = raddr + xlat;
+    return true;
+}
+
+static bool z9_raw_plane_vga_matches(hwaddr phys, const uint8_t *expected,
+                                     size_t len)
+{
+    ram_addr_t ram_start = 0;
+    if (!expected || !z9_vga_dirty_resolve(phys, len, &ram_start)) {
+        return false;
+    }
+    const size_t psize = TARGET_PAGE_SIZE;
+    const ram_addr_t pmask = ~((ram_addr_t)psize - 1);
+    ram_addr_t ram_end = ram_start + len;
+    ram_addr_t in_start = (ram_start + psize - 1) & pmask;
+    ram_addr_t in_end = ram_end & pmask;
+    size_t head_len = (in_start > ram_start) ?
+                      (size_t)MIN(ram_end - ram_start, in_start - ram_start) : 0;
+    size_t tail_len = (in_end >= in_start && ram_end > in_end) ?
+                      (size_t)(ram_end - in_end) : 0;
+    uint8_t edge[4096];
+    if (head_len > sizeof(edge) || tail_len > sizeof(edge)) {
+        return false;
+    }
+    if (in_end > in_start) {
+        const unsigned pbits = TARGET_PAGE_BITS;
+        unsigned long page = in_start >> pbits;
+        unsigned long end = in_end >> pbits;
+        bool any_dirty = false;
+        WITH_RCU_READ_LOCK_GUARD() {
+            DirtyMemoryBlocks *blocks =
+                qatomic_rcu_read(&ram_list.dirty_memory[DIRTY_MEMORY_VGA]);
+            unsigned long idx = page / DIRTY_MEMORY_BLOCK_SIZE;
+            unsigned long offset = page % DIRTY_MEMORY_BLOCK_SIZE;
+            unsigned long base = page - offset;
+            while (page < end) {
+                unsigned long next = MIN(end, base + DIRTY_MEMORY_BLOCK_SIZE);
+                unsigned long num = next - base;
+                if (find_next_bit(blocks->blocks[idx], num, offset) < num) {
+                    any_dirty = true;
+                    break;
+                }
+                page = next;
+                idx++;
+                offset = 0;
+                base += DIRTY_MEMORY_BLOCK_SIZE;
+            }
+        }
+        if (any_dirty) {
+            return false;
+        }
+    }
+    if (head_len) {
+        if (address_space_read(&address_space_memory, phys,
+                               MEMTXATTRS_UNSPECIFIED, edge, head_len) != MEMTX_OK ||
+            memcmp(edge, expected, head_len) != 0) {
+            return false;
+        }
+    }
+    if (tail_len) {
+        if (address_space_read(&address_space_memory, phys + len - tail_len,
+                               MEMTXATTRS_UNSPECIFIED, edge, tail_len) != MEMTX_OK ||
+            memcmp(edge, expected + len - tail_len, tail_len) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Race-free RSZ plane write with interior DIRTY_MEMORY_VGA tracking:
+ * 1. Notify cross-subsystem consumers (e.g. scanout) to invalidate overlapping
+ *    trackers BEFORE clearing any global DIRTY_MEMORY_VGA bits.
+ * 2. Write partial head/tail boundary slices via normal address_space_write()
+ *    (never clears shared boundary page VGA bits).
+ * 3. For strictly interior whole pages: clear DIRTY_MEMORY_VGA FIRST (arming
+ *    vCPU TLB_NOTDIRTY), THEN write host RAM ptr and mark ONLY non-VGA dirty
+ *    clients (MIGRATION / CODE + TB invalidation). Any concurrent MTTCG vCPU
+ *    store during or after the memcpy traps TLB_NOTDIRTY and preserves VGA=1. */
+static bool z9_raw_plane_write_vga_clean(NikonZ9State *s, hwaddr phys,
+                                         const uint8_t *src, size_t len,
+                                         bool *out_vga_tracked)
+{
+    *out_vga_tracked = false;
+    if (!len) {
+        return true;
+    }
+    MemoryRegion *mr = NULL;
+    hwaddr xlat = 0, plen = len;
+    ram_addr_t raddr = RAM_ADDR_INVALID;
+    uint8_t *host_base = NULL;
+    uint8_t orig_dmask = 0;
+    bool can_direct = false;
+    WITH_RCU_READ_LOCK_GUARD() {
+        mr = address_space_translate(&address_space_memory, phys, &xlat, &plen,
+                                     true, MEMTXATTRS_UNSPECIFIED);
+        if (mr && memory_region_is_ram(mr) && !mr->readonly && plen >= len) {
+            orig_dmask = memory_region_get_dirty_log_mask(mr);
+            if (orig_dmask & (1u << DIRTY_MEMORY_VGA)) {
+                raddr = memory_region_get_ram_addr(mr);
+                host_base = (uint8_t *)memory_region_get_ram_ptr(mr);
+                if (raddr != RAM_ADDR_INVALID && host_base) {
+                    can_direct = true;
+                }
+            }
+        }
+    }
+    const size_t psize = TARGET_PAGE_SIZE;
+    const ram_addr_t pmask = ~((ram_addr_t)psize - 1);
+    if (!can_direct || psize > 4096) {
+        return address_space_write(&address_space_memory, phys,
+                                   MEMTXATTRS_UNSPECIFIED, src, len) == MEMTX_OK;
+    }
+    ram_addr_t ram_start = raddr + xlat;
+    ram_addr_t ram_end = ram_start + len;
+    ram_addr_t in_start = (ram_start + psize - 1) & pmask;
+    ram_addr_t in_end = ram_end & pmask;
+    size_t head_len = (in_start > ram_start) ?
+                      (size_t)MIN(ram_end - ram_start, in_start - ram_start) : 0;
+    size_t tail_len = (in_end >= in_start && ram_end > in_end) ?
+                      (size_t)(ram_end - in_end) : 0;
+    size_t in_len = (in_end > in_start) ? (size_t)(in_end - in_start) : 0;
+    if (head_len > 4096 || tail_len > 4096) {
+        return address_space_write(&address_space_memory, phys,
+                                   MEMTXATTRS_UNSPECIFIED, src, len) == MEMTX_OK;
+    }
+
+    if (s->vga_dirty_invalidate_cb) {
+        s->vga_dirty_invalidate_cb(s->vga_dirty_invalidate_opaque, phys, len);
+    }
+    if (head_len) {
+        if (address_space_write(&address_space_memory, phys,
+                                MEMTXATTRS_UNSPECIFIED, src, head_len) != MEMTX_OK) {
+            return false;
+        }
+    }
+    if (in_len) {
+        /* Clear DIRTY_MEMORY_VGA & arm TLB_NOTDIRTY BEFORE writing host RAM. */
+        physical_memory_test_and_clear_dirty(in_start, in_len, DIRTY_MEMORY_VGA);
+        memcpy(host_base + xlat + head_len, src + head_len, in_len);
+        uint8_t dmask = orig_dmask & ~(1u << DIRTY_MEMORY_VGA);
+        if (dmask) {
+            dmask = physical_memory_range_includes_clean(in_start, in_len, dmask);
+        }
+        if (dmask & (1u << DIRTY_MEMORY_CODE)) {
+            if (tcg_enabled()) {
+                tb_invalidate_phys_range(NULL, in_start, in_start + in_len - 1);
+            }
+            dmask &= ~(1u << DIRTY_MEMORY_CODE);
+        }
+        if (dmask) {
+            physical_memory_set_dirty_range(in_start, in_len, dmask);
+        }
+        smp_wmb();
+    }
+    if (tail_len) {
+        if (address_space_write(&address_space_memory, phys + len - tail_len,
+                                MEMTXATTRS_UNSPECIFIED, src + len - tail_len,
+                                tail_len) != MEMTX_OK) {
+            return false;
+        }
+    }
+    *out_vga_tracked = true;
+    return true;
+}
+
+static inline bool z9_span_overlaps(hwaddr a0, size_t alen, hwaddr b0, size_t blen)
+{
+    return alen && blen && a0 < b0 + blen && b0 < a0 + alen;
+}
+
 static void raw_pipeline_tick(void *opaque)
 {
     NikonZ9State *s = opaque;
@@ -258,6 +478,7 @@ static void raw_pipeline_tick(void *opaque)
             s->raw_pipeline_bank=s->engine1542_config[11][2]&1;
             s->raw_pipeline_row=0;row=0;
             s->raw_pipeline_wait_bank=false;s->raw_pipeline_refill_notified=false;
+            s->raw_pipeline_refill_ns = 0;
             s->video_raw_ring_latched=true;s->video_raw_ring_latches++;
             s->raw_pipeline_bank_written[s->raw_pipeline_bank]=0;
             s->video_main_written[s->raw_pipeline_bank]=0;
@@ -268,7 +489,8 @@ static void raw_pipeline_tick(void *opaque)
      * is enabled. It grants no output transfer: keep an actual decoded or
      * owned sensor input until the original supplier enable is submitted. */
     if (video && s->video_receiver_before_supplier_model &&
-        !(s->engine1542_config[1][4/4]&0x200)) { return; }
+        !(s->engine1542_config[1][4/4]&0x200) &&
+        !(s->compat && s->engine1542_config[1][4/4] == 2)) { return; }
 
     /* Stopped-source reset profile: input clock and primary source unit
      * own new pixel work. Holding/resetting primary cancels future work,
@@ -298,10 +520,31 @@ static void raw_pipeline_tick(void *opaque)
      * software ordering without touching task flags or firmware code. */
     if (row == 3 && !s->raw_pipeline_refill_notified) {
         s->raw_pipeline_refill_notified = true;
+        s->raw_pipeline_refill_ns = 0; /* armed only after guest W1C-ACKs bit 3 */
         s->engine1542_pending[internal ? 11 : 10] |= 8;
         if (yuv_events) { s->engine1542_pending[10]|=8;s->video_yuv_output_refills++; }
         raw_pipeline_irq_update(s);
         return;
+    }
+    if (row == 3 && s->raw_pipeline_refill_notified && internal &&
+        (yuv_events || video_main_armed(s)) && !z63_wave5_fastpath_disabled() &&
+        !s->engine150c_stop_requested && s->event_timing_active) {
+        /*
+         * After the guest W1C-ACKs bit 3 (verified by the pending guard above),
+         * give its bit-3 ISR/frame-task a short window to store its refill
+         * byte across MTTCG CPUs before delivering row==3 bit 0, preventing
+         * the cross-CPU bit3/bit0 wait_bank race (BUG-S39-04) while keeping
+         * high FPS & fast stop flush.
+         */
+        int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t hold_ns = 220000000LL;
+        if (!s->raw_pipeline_refill_ns) {
+            s->raw_pipeline_refill_ns = now_ns;
+            return;
+        }
+        if ((now_ns - s->raw_pipeline_refill_ns) < hold_ns) {
+            return;
+        }
     }
     /* A watermark for completed buffers may outlive the input trigger.
      * Native ZR293/295 stop that trigger at row3. Requiring another input
@@ -368,10 +611,9 @@ static void raw_pipeline_tick(void *opaque)
         }
         widths[ch] = w; heights[ch] = h; strides[ch] = stride; halves[ch] = half;
     }
-    unsigned histogram_source=(s->engine1542_config[14][4/4]>>4)&15;
-    if ((s->engine1542_config[14][0]&1) && histogram_source>=3) {
-        s->raw_pipeline_rejects++;return;
-    }
+    unsigned histogram_source = (s->engine1542_config[14][4 / 4] >> 4) & 15;
+    /* Out-of-range RSZ E sources (e.g. residual playback source=14) only skip
+     * inline histogram emission below; never reject the LiveView frame. */
     WlMainPlan main_plan={0};
     /* A whole video frame preflights all six output spans together. An
      * overlapping/bad later plane must not corrupt an earlier destination. */
@@ -394,26 +636,152 @@ static void raw_pipeline_tick(void *opaque)
             }
         }
     }
+    /* LiveView magnification crop (DECLARED): Z6III firmware updates zoom level
+     * at 0xa03438348 (0=1x, 1..4=zoomed) and sensor/AF focus rect at 0xa03390d80+0xa4
+     * when zoom-in/zoom-out buttons are pressed in LiveView. Apply the corresponding
+     * centered Bayer crop so LiveView magnification visibly zooms and restores. */
+    unsigned lv_cx = 0, lv_cy = 0;
+    unsigned lv_cw = pixel_source->width, lv_ch = pixel_source->height;
+    if (s->compat && pixel_source->width >= 128 && pixel_source->height >= 88) {
+        uint32_t lv_zoom = 0;
+        if (address_space_read(&address_space_memory, 0xa03438348ULL,
+                               MEMTXATTRS_UNSPECIFIED, &lv_zoom, 4) == MEMTX_OK &&
+            lv_zoom >= 1 && lv_zoom <= 4) {
+            static const unsigned zoom_div[5] = { 1, 2, 3, 4, 8 };
+            unsigned div = zoom_div[lv_zoom];
+            unsigned cw = (pixel_source->width / div) & ~1u;
+            unsigned ch_h = (pixel_source->height / div) & ~1u;
+            if (cw < 64) { cw = 64; }
+            if (ch_h < 44) { ch_h = 44; }
+            if (cw > pixel_source->width) { cw = pixel_source->width & ~1u; }
+            if (ch_h > pixel_source->height) { ch_h = pixel_source->height & ~1u; }
+            uint16_t af[6] = { 0 };
+            unsigned center_x = pixel_source->width / 2;
+            unsigned center_y = pixel_source->height / 2;
+            if (address_space_read(&address_space_memory, 0xa03390d80ULL + 0xa4,
+                                   MEMTXATTRS_UNSPECIFIED, af, sizeof(af)) == MEMTX_OK &&
+                af[0] > 0 && af[1] > 0 && af[4] >= af[2] && af[5] >= af[3] &&
+                af[4] <= af[0] && af[5] <= af[1]) {
+                center_x = (unsigned)((uint64_t)((unsigned)af[2] + af[4]) *
+                                      pixel_source->width / (2ULL * af[0]));
+                center_y = (unsigned)((uint64_t)((unsigned)af[3] + af[5]) *
+                                      pixel_source->height / (2ULL * af[1]));
+            }
+            unsigned cx = (center_x > cw / 2) ? (center_x - cw / 2) : 0;
+            unsigned cy = (center_y > ch_h / 2) ? (center_y - ch_h / 2) : 0;
+            if (cx + cw > pixel_source->width) { cx = pixel_source->width - cw; }
+            if (cy + ch_h > pixel_source->height) { cy = pixel_source->height - ch_h; }
+            lv_cx = cx & ~1u;
+            lv_cy = cy & ~1u;
+            lv_cw = cw;
+            lv_ch = ch_h;
+        }
+    }
+    if (s->raw_ring_expected_frames != s->raw_pipeline_frames) {
+        memset(s->raw_ring, 0, sizeof(s->raw_ring));
+        s->raw_ring_expected_frames = s->raw_pipeline_frames;
+    }
+    uint32_t active_pic_ctrl = 0;
+    if (s->z63_still && !getenv("Z63_DISABLE_V06_FIX")) {
+        uint32_t pc_val = 0;
+        if (video &&
+            address_space_read(&address_space_memory, 0xa03f0af44ULL,
+                               MEMTXATTRS_UNSPECIFIED, &pc_val, 4) == MEMTX_OK &&
+            pc_val != 0 && pc_val != 0xffffffffu) {
+            active_pic_ctrl = pc_val;
+        } else if (address_space_read(&address_space_memory, 0xa03f05d88ULL,
+                                      MEMTXATTRS_UNSPECIFIED, &pc_val, 4) == MEMTX_OK &&
+                   pc_val != 0xffffffffu) {
+            active_pic_ctrl = pc_val;
+        }
+    }
     for (unsigned ch = 0; ch < 3; ch++) {
         unsigned w = widths[ch], h = heights[ch], stride = strides[ch];
         bool half = halves[ch];
         size_t ybytes = (size_t)stride * h, uvbytes = ybytes / (half ? 2 : 1);
         if (!s->raw_pipeline_cache[ch] || s->raw_pipeline_cache_internal[ch]!=internal || s->raw_pipeline_width[ch] != w ||
             s->raw_pipeline_height[ch] != h || s->raw_pipeline_stride[ch] != stride ||
-            s->raw_pipeline_uv_half[ch] != half) {
+            s->raw_pipeline_uv_half[ch] != half ||
+            s->raw_pipeline_src_uid[ch] != pixel_source->uid ||
+            s->z63_pic_ctrl_cache[ch] != active_pic_ctrl ||
+            s->raw_pipeline_crop_x[ch] != lv_cx || s->raw_pipeline_crop_y[ch] != lv_cy ||
+            s->raw_pipeline_crop_w[ch] != lv_cw || s->raw_pipeline_crop_h[ch] != lv_ch) {
             g_free(s->raw_pipeline_cache[ch]);
-            s->raw_pipeline_cache[ch] = nikon_raw_pixels_yuv(pixel_source, w, h, stride, half);
+            s->raw_pipeline_cache[ch] = nikon_raw_pixels_yuv_crop(
+                pixel_source, w, h, stride, half, lv_cx, lv_cy, lv_cw, lv_ch);
+            if (s->raw_pipeline_cache[ch] && active_pic_ctrl > 1u) {
+                nikon_raw_pixels_apply_pic_ctrl(s->raw_pipeline_cache[ch],
+                                                w, h, stride, half,
+                                                active_pic_ctrl);
+            }
             s->raw_pipeline_cache_internal[ch]=internal;
             s->raw_pipeline_width[ch] = w; s->raw_pipeline_height[ch] = h;
             s->raw_pipeline_stride[ch] = stride; s->raw_pipeline_uv_half[ch] = half;
+            s->raw_pipeline_crop_x[ch] = lv_cx; s->raw_pipeline_crop_y[ch] = lv_cy;
+            s->raw_pipeline_crop_w[ch] = lv_cw; s->raw_pipeline_crop_h[ch] = lv_ch;
+            s->raw_pipeline_src_uid[ch] = pixel_source->uid;
+            s->z63_pic_ctrl_cache[ch] = active_pic_ctrl;
+            s->raw_pipeline_cache_gen[ch]++;
+            s->raw_pipeline_content_uid[ch] = ++s->raw_pipeline_uid_seq;
+            if (s->raw_histogram_cached_source == ch) {
+                s->raw_histogram_cache_valid = false;
+            }
         }
-        if (!s->raw_pipeline_cache[ch] ||
-            address_space_write(&address_space_memory, ys[ch], MEMTXATTRS_UNSPECIFIED,
-                                s->raw_pipeline_cache[ch], ybytes) != MEMTX_OK ||
-            address_space_write(&address_space_memory, uvs[ch], MEMTXATTRS_UNSPECIFIED,
-                                s->raw_pipeline_cache[ch] + ybytes, uvbytes) != MEMTX_OK) {
+        if (!s->raw_pipeline_cache[ch]) {
             s->raw_pipeline_rejects++;
             return;
+        }
+        uint64_t cuid = s->raw_pipeline_content_uid[ch];
+        bool ring_hit = false;
+        int match_idx = -1;
+        for (unsigned ri = 0; ri < ARRAY_SIZE(s->raw_ring); ri++) {
+            if (s->raw_ring[ri].valid &&
+                s->raw_ring[ri].y_phys == ys[ch] &&
+                s->raw_ring[ri].uv_phys == uvs[ch] &&
+                s->raw_ring[ri].y_bytes == ybytes &&
+                s->raw_ring[ri].uv_bytes == uvbytes) {
+                match_idx = (int)ri;
+                if (s->raw_ring[ri].content_uid == cuid &&
+                    z9_raw_plane_vga_matches(ys[ch], s->raw_pipeline_cache[ch], ybytes) &&
+                    z9_raw_plane_vga_matches(uvs[ch], s->raw_pipeline_cache[ch] + ybytes, uvbytes)) {
+                    ring_hit = true;
+                }
+                break;
+            }
+        }
+        if (!ring_hit) {
+            for (unsigned ri = 0; ri < ARRAY_SIZE(s->raw_ring); ri++) {
+                if (!s->raw_ring[ri].valid || (int)ri == match_idx) {
+                    continue;
+                }
+                if (z9_span_overlaps(s->raw_ring[ri].y_phys, s->raw_ring[ri].y_bytes, ys[ch], ybytes) ||
+                    z9_span_overlaps(s->raw_ring[ri].y_phys, s->raw_ring[ri].y_bytes, uvs[ch], uvbytes) ||
+                    z9_span_overlaps(s->raw_ring[ri].uv_phys, s->raw_ring[ri].uv_bytes, ys[ch], ybytes) ||
+                    z9_span_overlaps(s->raw_ring[ri].uv_phys, s->raw_ring[ri].uv_bytes, uvs[ch], uvbytes)) {
+                    s->raw_ring[ri].valid = false;
+                }
+            }
+            if (match_idx >= 0) {
+                s->raw_ring[match_idx].valid = false;
+            }
+            bool y_tracked = false, uv_tracked = false;
+            if (!z9_raw_plane_write_vga_clean(s, ys[ch], s->raw_pipeline_cache[ch],
+                                              ybytes, &y_tracked) ||
+                !z9_raw_plane_write_vga_clean(s, uvs[ch], s->raw_pipeline_cache[ch] + ybytes,
+                                              uvbytes, &uv_tracked)) {
+                s->raw_pipeline_rejects++;
+                return;
+            }
+            if (y_tracked && uv_tracked) {
+                unsigned slot = (match_idx >= 0) ? (unsigned)match_idx :
+                                (s->raw_ring_next++ & (ARRAY_SIZE(s->raw_ring) - 1));
+                s->raw_ring[slot].y_phys = ys[ch];
+                s->raw_ring[slot].uv_phys = uvs[ch];
+                s->raw_ring[slot].y_bytes = ybytes;
+                s->raw_ring[slot].uv_bytes = uvbytes;
+                s->raw_ring[slot].content_uid = cuid;
+                s->raw_ring[slot].valid = true;
+            }
         }
         s->raw_pipeline_y[ch] = ys[ch]; s->raw_pipeline_uv[ch] = uvs[ch];
         total += ybytes + uvbytes;
@@ -433,9 +801,11 @@ static void raw_pipeline_tick(void *opaque)
      * Masking retains pending; its own W1C is required before another frame.
      * No firmware version, CPU address, task flag or LCD target is consulted.
      */
-    if (s->engine1542_config[14][0] & 1) {
-        raw_histogram_complete(s,histogram_source);
+    bool hist_done = false;
+    if ((s->engine1542_config[14][0] & 1) && histogram_source < 3) {
+        raw_histogram_complete(s, histogram_source);
         s->engine1542_pending[14] |= 1;
+        hist_done = true;
     }
     /* Native ZR40e0db5c -> 40eac290 dispatches event410b0002.
      * Registered consumer4107eaa8 tests bit3 and wakes the stream worker;
@@ -516,12 +886,18 @@ static void raw_pipeline_tick(void *opaque)
             }
             engine1518_update_irq(fr);
         }
-        if (s->z63_e_armed && (s->engine1542_config[14][0x50 / 4] & 1)) {
+        if (s->z63_e_armed &&
+            (s->engine1542_config[14][0x50 / 4] & 1)) {
+            if (!hist_done && histogram_source < 3) {
+                raw_histogram_complete(s, histogram_source);
+            }
             s->z63_e_armed = false;
             s->engine1542_pending[14] |= 1;
         }
     }
     s->raw_pipeline_frames++;
+    s->raw_ring_expected_frames = s->raw_pipeline_frames;
+    z63_sensor_feed_tick(s);
     if (s->z63_raw_owed && --s->z63_raw_owed == 0) {
         timer_del(s->raw_pipeline_timer);
     }
@@ -536,7 +912,7 @@ static void raw_pipeline_tick(void *opaque)
     if (s->engine1542_config[input][0x10 / 4] == 1) {
         s->engine1542_pending[input] |= 0x11;
     }
-    if (video) { s->engine1542_pending[11] |= 1; }
+    if (video && (z63_wave5_fastpath_disabled() || !wave5_is_booted(s) || !s->raw_pipeline_wait_bank)) { s->engine1542_pending[11] |= 1; }
     /* C1 reports RAW supplier ownership. C0 reports the three actual
      * output plane transfers above. Neither event ACKs the other; the
      * existing pending guard prevents overwriting output until native W1C. */
@@ -544,6 +920,7 @@ static void raw_pipeline_tick(void *opaque)
     if (yuv_events) { s->video_yuv_output_frames++; }
     if (row == 3) {
         s->raw_pipeline_refill_notified = false;
+        s->raw_pipeline_refill_ns = 0;
         s->raw_pipeline_wait_bank = true;
         s->raw_pipeline_batches++;
     }

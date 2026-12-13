@@ -12,29 +12,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
-typedef struct NikonZ8LosslessBits {
-    uint8_t *out;
-    size_t capacity, used;
-    uint32_t pending;
-    unsigned held;
-} NikonZ8LosslessBits;
-
-static bool nikon_z8_lossless_put(NikonZ8LosslessBits *b,
-                                unsigned value, unsigned bits)
-{
-    b->pending = (b->pending << bits) | value;
-    b->held += bits;
-    while (b->held >= 8) {
-        if (b->used == b->capacity) {
-            return false;
-        }
-        b->held -= 8;
-        b->out[b->used++] = b->pending >> b->held;
-    }
-    b->pending &= (1U << b->held) - 1;
-    return true;
-}
+typedef struct NikonZ8DiffCode {
+    uint32_t bits;
+    uint32_t len;
+} NikonZ8DiffCode;
 
 /* Input rows contain four little-endian 14-bit samples per seven bytes.
  * Row padding is ignored. Output is a continuous MSB-first Huffman stream.
@@ -49,10 +32,9 @@ static bool nikon_z8_lossless14_encode(const uint8_t *input, size_t input_size,
     static const unsigned counts[16] = {0, 1, 4, 2, 2, 3, 1, 2};
     static const unsigned categories[15] =
         {7, 6, 8, 5, 9, 4, 10, 3, 11, 12, 2, 0, 1, 13, 14};
-    unsigned codes[15] = {0}, lengths[15] = {0};
-    unsigned code = 0, index = 0;
+    static NikonZ8DiffCode diff_lut[32767]; /* difference in [-16383, +16383] */
+    static bool lut_ready;
     int vertical[2][2];
-    NikonZ8LosslessBits b = {.out = output, .capacity = capacity};
 
     if (!written) {
         return false;
@@ -69,65 +51,176 @@ static bool nikon_z8_lossless14_encode(const uint8_t *input, size_t input_size,
         }
         vertical[i / 2][i % 2] = seeds[i];
     }
-    for (unsigned n = 1; n <= 16; n++) {
-        for (unsigned j = 0; j < counts[n - 1]; j++) {
-            unsigned category = categories[index++];
-            codes[category] = code++;
-            lengths[category] = n;
+    if (!__atomic_load_n(&lut_ready, __ATOMIC_ACQUIRE)) {
+        unsigned codes[15] = {0}, lengths[15] = {0};
+        unsigned code = 0, index = 0;
+        for (unsigned n = 1; n <= 16; n++) {
+            for (unsigned j = 0; j < counts[n - 1]; j++) {
+                unsigned category = categories[index++];
+                codes[category] = code++;
+                lengths[category] = n;
+            }
+            code <<= 1;
         }
-        code <<= 1;
+        for (int diff = -16383; diff <= 16383; diff++) {
+            unsigned mag = diff < 0 ? (unsigned)(-diff) : (unsigned)diff;
+            unsigned bits = mag ? (32U - (unsigned)__builtin_clz(mag)) : 0U;
+            uint32_t combined = codes[bits];
+            if (bits) {
+                unsigned payload = diff < 0 ?
+                    ((unsigned)(diff - 1) & ((1U << bits) - 1U)) :
+                    (unsigned)diff;
+                combined = (combined << bits) | payload;
+            }
+            diff_lut[diff + 16383].bits = combined;
+            diff_lut[diff + 16383].len = lengths[bits] + bits;
+        }
+        __atomic_store_n(&lut_ready, true, __ATOMIC_RELEASE);
     }
+
+    uint64_t acc = 0;
+    unsigned held = 0;
+    size_t used = 0;
+    const uint8_t *input_end = input + input_size;
+
     for (unsigned y = 0; y < height; y++) {
-        const uint8_t *row = input + (size_t)y * stride;
-        int horizontal[2] = {0};
-        for (unsigned x = 0; x < width; x += 4) {
-            uint64_t packed = 0;
-            for (unsigned i = 0; i < 7; i++) {
-                packed |= (uint64_t)row[x * 7 / 4 + i] << (8 * i);
+        const uint8_t *p = input + (size_t)y * stride;
+        int *vrow = vertical[y & 1];
+        int h0 = 0, h1 = 0;
+
+        for (unsigned x = 0; x < width; x += 4, p += 7) {
+            uint64_t packed;
+            if ((size_t)(input_end - p) >= 8) {
+                memcpy(&packed, p, 8);
+            } else {
+                packed = 0;
+                for (unsigned i = 0; i < 7; i++) {
+                    packed |= (uint64_t)p[i] << (8 * i);
+                }
             }
-            for (unsigned j = 0; j < 4; j++) {
-                unsigned col = x + j;
-                int sample = (packed >> (14 * j)) & 16383;
-                int previous = col < 2 ? vertical[y & 1][col] : horizontal[col & 1];
-                int difference = sample - previous;
-                unsigned magnitude = difference < 0 ? -difference : difference;
-                unsigned bits = 0;
-                if (col < 2) {
-                    vertical[y & 1][col] = sample;
+            int s0 = (int)(packed & 16383U);
+            int s1 = (int)((packed >> 14) & 16383U);
+            int s2 = (int)((packed >> 28) & 16383U);
+            int s3 = (int)((packed >> 42) & 16383U);
+
+            int p0, p1;
+            if (x == 0) {
+                p0 = vrow[0];
+                p1 = vrow[1];
+                vrow[0] = s0;
+                vrow[1] = s1;
+            } else {
+                p0 = h0;
+                p1 = h1;
+            }
+            h0 = s2;
+            h1 = s3;
+
+            const NikonZ8DiffCode e0 = diff_lut[s0 - p0 + 16383];
+            acc = (acc << e0.len) | e0.bits;
+            held += e0.len;
+            if (held >= 32) {
+                if (used + 4 <= capacity) {
+                    held -= 32;
+                    uint32_t w = __builtin_bswap32((uint32_t)(acc >> held));
+                    memcpy(output + used, &w, 4);
+                    used += 4;
+                } else {
+                    while (held >= 8) {
+                        if (used == capacity) { return false; }
+                        held -= 8;
+                        output[used++] = (uint8_t)(acc >> held);
+                    }
                 }
-                horizontal[col & 1] = sample;
-                for (unsigned n = magnitude; n; n >>= 1) {
-                    bits++;
+            }
+
+            const NikonZ8DiffCode e1 = diff_lut[s1 - p1 + 16383];
+            acc = (acc << e1.len) | e1.bits;
+            held += e1.len;
+            if (held >= 32) {
+                if (used + 4 <= capacity) {
+                    held -= 32;
+                    uint32_t w = __builtin_bswap32((uint32_t)(acc >> held));
+                    memcpy(output + used, &w, 4);
+                    used += 4;
+                } else {
+                    while (held >= 8) {
+                        if (used == capacity) { return false; }
+                        held -= 8;
+                        output[used++] = (uint8_t)(acc >> held);
+                    }
                 }
-                if (!nikon_z8_lossless_put(&b, codes[bits], lengths[bits])) {
-                    return false;
+            }
+
+            const NikonZ8DiffCode e2 = diff_lut[s2 - s0 + 16383];
+            acc = (acc << e2.len) | e2.bits;
+            held += e2.len;
+            if (held >= 32) {
+                if (used + 4 <= capacity) {
+                    held -= 32;
+                    uint32_t w = __builtin_bswap32((uint32_t)(acc >> held));
+                    memcpy(output + used, &w, 4);
+                    used += 4;
+                } else {
+                    while (held >= 8) {
+                        if (used == capacity) { return false; }
+                        held -= 8;
+                        output[used++] = (uint8_t)(acc >> held);
+                    }
                 }
-                /* Negative differences use the complement representation
-                 * of their magnitude in the selected category's bit width. */
-                unsigned payload = difference < 0 ?
-                    (unsigned)(difference - 1) & ((1U << bits) - 1) : (unsigned)difference;
-                if (bits && !nikon_z8_lossless_put(&b, payload, bits)) {
-                    return false;
+            }
+
+            const NikonZ8DiffCode e3 = diff_lut[s3 - s1 + 16383];
+            acc = (acc << e3.len) | e3.bits;
+            held += e3.len;
+            if (held >= 32) {
+                if (used + 4 <= capacity) {
+                    held -= 32;
+                    uint32_t w = __builtin_bswap32((uint32_t)(acc >> held));
+                    memcpy(output + used, &w, 4);
+                    used += 4;
+                } else {
+                    while (held >= 8) {
+                        if (used == capacity) { return false; }
+                        held -= 8;
+                        output[used++] = (uint8_t)(acc >> held);
+                    }
                 }
             }
         }
     }
-    if (b.held && !nikon_z8_lossless_put(&b, 0, 8 - b.held)) {
-        return false;
-    }
-    /* Bounded reader lookahead after the final sample, outside image data. */
-    for (unsigned i = 0; i < 4; i++) {
-        if (!nikon_z8_lossless_put(&b, 0, 8)) {
+    while (held >= 8) {
+        if (used == capacity) {
             return false;
         }
+        held -= 8;
+        output[used++] = (uint8_t)(acc >> held);
     }
+    if (held) {
+        if (used == capacity) {
+            return false;
+        }
+        uint64_t mask = (1ULL << held) - 1ULL;
+        output[used++] = (uint8_t)((acc & mask) << (8 - held));
+    }
+    /* Bounded reader lookahead after the final sample, outside image data. */
+    if (used + 4 > capacity) {
+        return false;
+    }
+    output[used++] = 0;
+    output[used++] = 0;
+    output[used++] = 0;
+    output[used++] = 0;
     /* LibRaw recognizes uncompressed Nikon data by its exact padded size.
      * Avoid that ambiguous size even when a compressed stream lands on it. */
     size_t packed_size = (size_t)((width * 7 / 4 + 15) & ~15U) * height;
-    if (b.used == packed_size && !nikon_z8_lossless_put(&b, 0, 8)) {
-        return false;
+    if (used == packed_size) {
+        if (used == capacity) {
+            return false;
+        }
+        output[used++] = 0;
     }
-    *written = b.used;
+    *written = used;
     return true;
 }
 #endif

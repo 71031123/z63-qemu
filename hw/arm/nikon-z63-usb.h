@@ -327,6 +327,14 @@ typedef struct Z63Usb {
      * on the port -- is left where it is: this is the detect line, which
      * is what the firmware's card-detect service polls. */
     bool cfexpress_card_out;
+
+    /* The SD slot's detect line, EXS index 3 bit 0. It follows the card
+     * that is really on the host's bus: -drive if=sd is what puts one
+     * there, and qom-set /machine sd-card false/true takes it out and
+     * puts it back -- the change the camera's card-detect service polls
+     * for. The card device on the SDHCI bus itself is left where it is;
+     * this is the detect line only, exactly as cfexpress_card_out above. */
+    bool sd_card_present;
 } Z63Usb;
 
 /* ------------------------------------------------------------------ */
@@ -506,13 +514,18 @@ static uint64_t z63_exs_read(void *opaque, hwaddr off, unsigned size)
          * slot), said "This memory card cannot be accessed": the open
          * (sub_402E7878 -> sub_4028DBD0) fails, mount state 2, [Err].
          *
-         * DECLARED CHOICE: the slot is empty, the same configuration
-         * nikon-z63-storage.h's Present State declares; bit 0 reads 1
-         * whatever was written. The CFexpress slot needs nothing: its
+         * The line follows the card that is really there. With -drive
+         * if=sd the standard host has a card on its bus, so bit 0 reads 0
+         * (present) and the service's open path runs; with no such drive
+         * it reads 1 (absent) and the camera takes its own no-card arm
+         * instead of opening a volume that is not behind the host. That is
+         * the same state nikon-z63-storage.h's Present State reports, so
+         * the two observations of the slot agree. The CFexpress slot needs
+         * nothing: its
          * detect (sub_4028C1CC, index 2 * port + 13 = +0x044, bit 1,
          * active high -- inferred to be detect rather than link because
          * sub_4028C6B0 tests it before powering the card) reads 0. */
-        return u->exs_regs[off / 4] | 1;
+        return (u->exs_regs[off / 4] & ~1u) | (u->sd_card_present ? 0u : 1u);
     }
 
     if (off == Z63_EXS_PCIE2_STATUS && u->cfexpress) {

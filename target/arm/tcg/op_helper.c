@@ -18,6 +18,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "exec/icount.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "exec/target_page.h"
@@ -371,6 +372,11 @@ static inline int check_wfx_trap(CPUARMState *env, bool is_wfe, uint32_t *excp)
 void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
 {
     env->wl_event_waiting = false;
+#ifndef CONFIG_USER_ONLY
+    if (unlikely(env->tlbi_batch_pending & 1U)) {
+        arm_tlbi_flush_batch(env, false);
+    }
+#endif
 #ifdef CONFIG_USER_ONLY
     /*
      * WFI in the user-mode emulator is technically permitted but not
@@ -470,28 +476,69 @@ void HELPER(wfit)(CPUARMState *env, uint64_t timeout)
 #endif
 }
 
+void HELPER(arm_tlbi_sync)(CPUARMState *env, uint64_t next_pc)
+{
+#ifndef CONFIG_USER_ONLY
+    if (arm_tlbi_flush_batch(env, true)) {
+        env->pc = next_pc;
+        cpu_loop_exit(env_cpu(env));
+    }
+#endif
+}
+
 void HELPER(wl_sev)(CPUARMState *env, uint32_t local)
 {
 #ifndef CONFIG_USER_ONLY
     CPUState *source = env_cpu(env), *target;
+    if (!ARM_CPU(source)->wl_event_peer) {
+        return;
+    }
+    /* Fast Dekker path: mark event pending without taking the BQL unless a
+     * blocking peer is actually halted in WFE. Avoids BQL contention on every
+     * RTOS/Linux spin_unlock() SEV. */
+    bool need_wake = false;
+    CPU_FOREACH(target) {
+        ARMCPU *cpu = ARM_CPU(target);
+        if (!cpu->wl_event_block || (local && source != target)) {
+            continue;
+        }
+        qatomic_set(&cpu->env.wl_event_pending, true);
+        need_wake = true;
+    }
+    if (!need_wake) {
+        return;
+    }
+    smp_mb();
+    bool any_waiting = false;
+    CPU_FOREACH(target) {
+        ARMCPU *cpu = ARM_CPU(target);
+        if (cpu->wl_event_block && (!local || source == target) &&
+            qatomic_read(&cpu->env.wl_event_waiting)) {
+            any_waiting = true;
+            break;
+        }
+    }
+    if (!any_waiting) {
+        return;
+    }
     bool take_lock = !bql_locked();
     if (take_lock) {
         bql_lock();
     }
     CPU_FOREACH(target) {
         ARMCPU *cpu = ARM_CPU(target);
-        if (!cpu->wl_event_peer || (local && source != target)) {
+        if (!cpu->wl_event_block || (local && source != target)) {
             continue;
         }
-        if (cpu->env.wl_event_waiting) {
-            /* This event completes the outstanding WFE. EXITTB wakes the
-             * halted CPU without inventing an architectural interrupt. */
-            cpu->env.wl_event_waiting = false;
-            cpu->env.wl_event_pending = false;
-            cpu->env.wl_event_wakes++;
-            cpu_interrupt(target, CPU_INTERRUPT_EXITTB);
-        } else {
-            cpu->env.wl_event_pending = true;
+        if (qatomic_read(&cpu->env.wl_event_waiting)) {
+            qatomic_set(&cpu->env.wl_event_waiting, false);
+            if (target->halted) {
+                /* This event completes the outstanding WFE. EXITTB wakes the
+                 * halted CPU without inventing an architectural interrupt. */
+                qatomic_set(&cpu->env.wl_event_pending, false);
+                cpu->env.wl_event_wakes++;
+                cpu_interrupt(target, CPU_INTERRUPT_EXITTB);
+            }
         }
     }
     if (take_lock) {
@@ -500,32 +547,69 @@ void HELPER(wl_sev)(CPUARMState *env, uint32_t local)
 #endif
 }
 
+static void arm_do_wfe_block(CPUARMState *env, bool set_pc, uint64_t next_pc)
+{
+#ifndef CONFIG_USER_ONLY
+    ARMCPU *cpu = env_archcpu(env);
+    if (!cpu->wl_event_block || !env->aarch64) {
+        return;
+    }
+    CPUState *cs = env_cpu(env);
+    uint32_t excp;
+    int target_el;
+
+    if (unlikely(env->tlbi_batch_pending & 1U)) {
+        arm_tlbi_flush_batch(env, false);
+    }
+    qatomic_set(&env->wl_event_waiting, false);
+    if (qatomic_xchg(&env->wl_event_pending, false) || cpu_has_work(cs)) {
+        return;
+    }
+    target_el = check_wfx_trap(env, true, &excp);
+    if (target_el) {
+        env->pc = set_pc ? next_pc - 4 : env->pc - 4;
+        raise_exception(env, excp, syn_wfx(1, 0xe, 1, false), target_el);
+    }
+    bool take_lock = !bql_locked();
+    if (take_lock) {
+        bql_lock();
+    }
+    /* Publish waiting=true before re-checking pending (Dekker pair with wl_sev). */
+    qatomic_set(&env->wl_event_waiting, true);
+    smp_mb();
+    if (qatomic_read(&env->wl_event_pending) || cpu_has_work(cs)) {
+        qatomic_set(&env->wl_event_waiting, false);
+        qatomic_set(&env->wl_event_pending, false);
+        if (take_lock) {
+            bql_unlock();
+        }
+        return;
+    }
+    env->wl_event_sleeps++;
+    cs->exception_index = EXCP_HLT;
+    cs->halted = 1;
+    if (take_lock) {
+        bql_unlock();
+    }
+    if (set_pc) {
+        env->pc = next_pc;
+    }
+    cpu_loop_exit(cs);
+#endif
+}
+
+void HELPER(wfe_block)(CPUARMState *env, uint64_t next_pc)
+{
+    arm_do_wfe_block(env, true, next_pc);
+}
+
 void HELPER(wfe)(CPUARMState *env)
 {
 #ifndef CONFIG_USER_ONLY
     ARMCPU *cpu = env_archcpu(env);
     if (cpu->wl_event_block && env->aarch64) {
-        CPUState *cs = env_cpu(env);
-        uint32_t excp;
-        int target_el;
-        env->wl_event_waiting = false;
-        if (env->wl_event_pending) {
-            env->wl_event_pending = false;
-            return;
-        }
-        if (cpu_has_work(cs)) {
-            return;
-        }
-        target_el = check_wfx_trap(env, true, &excp);
-        if (target_el) {
-            env->pc -= 4;
-            raise_exception(env, excp, syn_wfx(1, 0xe, 1, false), target_el);
-        }
-        env->wl_event_waiting = true;
-        env->wl_event_sleeps++;
-        cs->exception_index = EXCP_HLT;
-        cs->halted = 1;
-        cpu_loop_exit(cs);
+        arm_do_wfe_block(env, false, 0);
+        return;
     }
 #endif
     /* This is a hint instruction that is semantically different
@@ -1043,7 +1127,8 @@ uint32_t HELPER(get_cp_reg)(CPUARMState *env, const void *rip)
     const ARMCPRegInfo *ri = rip;
     uint32_t res;
 
-    if (ri->type & ARM_CP_IO) {
+    if ((ri->type & ARM_CP_IO) &&
+        !((ri->type & ARM_CP_NO_BQL) && !icount_enabled())) {
         bql_lock();
         res = ri->readfn(env, ri);
         bql_unlock();
@@ -1072,7 +1157,8 @@ uint64_t HELPER(get_cp_reg64)(CPUARMState *env, const void *rip)
     const ARMCPRegInfo *ri = rip;
     uint64_t res;
 
-    if (ri->type & ARM_CP_IO) {
+    if ((ri->type & ARM_CP_IO) &&
+        !((ri->type & ARM_CP_NO_BQL) && !icount_enabled())) {
         bql_lock();
         res = ri->readfn(env, ri);
         bql_unlock();

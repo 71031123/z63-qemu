@@ -229,6 +229,20 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                vaddr len,
                                                MMUIdxMap idxmap,
                                                unsigned bits);
+typedef bool (*TLBFlushPeerFilter)(CPUState *src, CPUState *dst, void *opaque);
+bool tlb_flush_by_mmuidx_filtered_synced(CPUState *src_cpu,
+                                         MMUIdxMap idxmap,
+                                         TLBFlushPeerFilter filter,
+                                         void *opaque,
+                                         bool flush_src);
+bool tlb_flush_range_by_mmuidx_filtered_async(CPUState *src_cpu,
+                                              vaddr addr,
+                                              vaddr len,
+                                              MMUIdxMap idxmap,
+                                              unsigned bits,
+                                              TLBFlushPeerFilter filter,
+                                              void *opaque);
+void tlb_flush_sync_barrier(CPUState *src_cpu);
 #else
 static inline void tlb_flush_page(CPUState *cpu, vaddr addr)
 {
@@ -280,6 +294,28 @@ static inline void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                              vaddr len,
                                                              MMUIdxMap idxmap,
                                                              unsigned bits)
+{
+}
+typedef bool (*TLBFlushPeerFilter)(CPUState *src, CPUState *dst, void *opaque);
+static inline bool tlb_flush_by_mmuidx_filtered_synced(CPUState *src_cpu,
+                                                       MMUIdxMap idxmap,
+                                                       TLBFlushPeerFilter filter,
+                                                       void *opaque,
+                                                       bool flush_src)
+{
+    return false;
+}
+static inline bool tlb_flush_range_by_mmuidx_filtered_async(CPUState *src_cpu,
+                                                            vaddr addr,
+                                                            vaddr len,
+                                                            MMUIdxMap idxmap,
+                                                            unsigned bits,
+                                                            TLBFlushPeerFilter filter,
+                                                            void *opaque)
+{
+    return false;
+}
+static inline void tlb_flush_sync_barrier(CPUState *src_cpu)
 {
 }
 #endif /* CONFIG_TCG && !CONFIG_USER_ONLY */

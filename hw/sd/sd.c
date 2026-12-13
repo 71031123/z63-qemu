@@ -2250,8 +2250,10 @@ static sd_rsp_type_t sd_acmd_SD_STATUS(SDState *sd, SDRequest req)
 /* ACMD22 */
 static sd_rsp_type_t sd_acmd_SEND_NUM_WR_BLOCKS(SDState *sd, SDRequest req)
 {
+    uint32_t be_written = cpu_to_be32(sd->blk_written);
+
     return sd_cmd_to_sendingdata(sd, req, 0,
-                                 &sd->blk_written, sizeof(sd->blk_written));
+                                 &be_written, sizeof(be_written));
 }
 
 /* ACMD23 */

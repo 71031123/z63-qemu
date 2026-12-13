@@ -24,6 +24,9 @@ typedef struct WlMainProduction {
     unsigned bank, row, selected, table, table_row;
 } WlMainProduction;
 
+#define WL_MAIN_DMA_PROBE_CHUNK 4096u
+#define WL_MAIN_DMA_PROBE_MAX   (WL_MAIN_DMA_PROBE_CHUNK * 3u)
+
 typedef struct WlMainOutputState {
     WlMainSurface surface[WL_MAIN_SURFACES];
     WlMainProduction history[128];
@@ -32,12 +35,81 @@ typedef struct WlMainOutputState {
     uint8_t *packed_packet[2];
     uLongf packet_bytes[2];
     uint32_t cache_crc;
+    uint32_t cache_plane_crc[2];
     unsigned cache_w, cache_h, cache_storage_h, cache_stride, cache_format;
     unsigned source_w, source_h, source_white;
     uint64_t frames, bytes, rejects, blocked, cache_builds, acquisitions, releases;
     uint64_t transport_frames, packet_builds;
+    /* Transient 2-plane DMA decode cache (never serialized in VMState;
+     * invalidated on overlapping video_main_commit, reset, finalize, load). */
+    uint8_t *dma_dec_buf[2];
+    size_t dma_dec_cap[2];
+    uint64_t dma_dec_phys[2], dma_dec_epoch[2], dma_dec_stored[2], dma_dec_bytes[2];
+    uint8_t dma_dec_hdr[2][WL_MAIN_HEADER];
+    uint8_t dma_dec_probe[2][WL_MAIN_DMA_PROBE_MAX];
+    size_t dma_dec_probe_len[2];
+    bool dma_dec_valid[2];
+    uint64_t dma_dec_hits, dma_dec_misses;
     const char *rejection;
 } WlMainOutputState;
+
+static void video_main_dma_cache_clear(WlMainOutputState *m, bool free_bufs)
+{
+    if (!m) {
+        return;
+    }
+    for (unsigned p = 0; p < 2; p++) {
+        m->dma_dec_valid[p] = false;
+        m->dma_dec_phys[p] = 0;
+        m->dma_dec_epoch[p] = 0;
+        m->dma_dec_stored[p] = 0;
+        m->dma_dec_bytes[p] = 0;
+        m->dma_dec_probe_len[p] = 0;
+        if (free_bufs) {
+            g_clear_pointer(&m->dma_dec_buf[p], g_free);
+            m->dma_dec_cap[p] = 0;
+        }
+    }
+}
+
+static bool video_main_dma_read_probe(uint64_t payload_phys, uint64_t payload_len,
+                                      uint8_t out[WL_MAIN_DMA_PROBE_MAX],
+                                      size_t *out_len)
+{
+    if (payload_len <= WL_MAIN_DMA_PROBE_MAX) {
+        if (payload_len &&
+            address_space_read(&address_space_memory, payload_phys,
+                               MEMTXATTRS_UNSPECIFIED, out, payload_len) != MEMTX_OK) {
+            return false;
+        }
+        *out_len = (size_t)payload_len;
+        return true;
+    }
+    uint64_t mid = (payload_len - WL_MAIN_DMA_PROBE_CHUNK) / 2;
+    uint64_t tail = payload_len - WL_MAIN_DMA_PROBE_CHUNK;
+    if (address_space_read(&address_space_memory, payload_phys,
+                           MEMTXATTRS_UNSPECIFIED, out, WL_MAIN_DMA_PROBE_CHUNK) != MEMTX_OK ||
+        address_space_read(&address_space_memory, payload_phys + mid,
+                           MEMTXATTRS_UNSPECIFIED, out + WL_MAIN_DMA_PROBE_CHUNK,
+                           WL_MAIN_DMA_PROBE_CHUNK) != MEMTX_OK ||
+        address_space_read(&address_space_memory, payload_phys + tail,
+                           MEMTXATTRS_UNSPECIFIED, out + 2 * WL_MAIN_DMA_PROBE_CHUNK,
+                           WL_MAIN_DMA_PROBE_CHUNK) != MEMTX_OK) {
+        return false;
+    }
+    *out_len = WL_MAIN_DMA_PROBE_MAX;
+    return true;
+}
+
+static bool video_main_dma_fastpath_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("Z63_WAVE5_NO_FASTPATH");
+        cached = (env && env[0] && strcmp(env, "0") != 0) ? 0 : 1;
+    }
+    return cached != 0;
+}
 
 typedef struct WlMainPlan {
     bool active;
@@ -45,7 +117,7 @@ typedef struct WlMainPlan {
     WlMainSurface surface;
 } WlMainPlan;
 
-static const uint32_t main_table_bases[] = {0x15649000,0x15649800,0x15661000};
+static const uint32_t main_table_bases[] = {0x15649000,0x15649800,0x15661000,0x15661800};
 /* Output and reader clients have separate alias namespaces. Original client
  * dispatch selects +9000/+9800 versus +21000 from the common15640000 base.
  * Native566 enables both with the same aliases and different backing rows.
@@ -239,6 +311,10 @@ static int video_main_prepare(NikonZ9State *s,const NikonRawPixels *pixels,uint6
         m->source_white!=white) {
         g_autofree uint8_t *nv12=nikon_raw_pixels_yuv(pixels,width,height,width,true);
         if (!nv12) { return main_reject(m,"main Bayer conversion failed"); }
+        uint16_t lut10[256];
+        for (unsigned i=0;i<256;i++) {
+            lut10[i]=(uint16_t)((i*1023u+127u)/255u);
+        }
         uint8_t *packed=g_malloc0(f.bytes[0]+f.bytes[1]);
         for (unsigned p=0;p<2;p++) {
             unsigned rows=height/(p?2:1);
@@ -254,7 +330,7 @@ static int video_main_prepare(NikonZ9State *s,const NikonRawPixels *pixels,uint6
                 for (unsigned x=0;x<width;x+=3) {
                     uint32_t word=0;
                     for (unsigned n=0;n<3 && x+n<width;n++) {
-                        unsigned v=((unsigned)input[(size_t)y*width+x+n]*1023+127)/255;
+                        unsigned v=lut10[input[(size_t)y*width+x+n]];
                         word|=v<<(22-n*10);
                     }
                     stl_be_p(output+(size_t)y*stride+(x/3)*4,word);
@@ -265,6 +341,9 @@ static int video_main_prepare(NikonZ9State *s,const NikonRawPixels *pixels,uint6
             g_clear_pointer(&m->packed_packet[p],g_free);m->packet_bytes[p]=0;
         }
         g_free(m->cache);m->cache=packed;m->cache_crc=s->video_raw_pixels_crc;
+        video_main_dma_cache_clear(m,false);
+        m->cache_plane_crc[0]=(uint32_t)crc32(0,packed,f.bytes[0]);
+        m->cache_plane_crc[1]=(uint32_t)crc32(0,packed+f.bytes[0],f.bytes[1]);
         m->cache_source=pixels;
         m->cache_w=width;m->cache_h=height;m->cache_storage_h=f.storage_height;
         m->cache_stride=stride;m->cache_format=format;
@@ -311,7 +390,10 @@ static bool video_main_commit(NikonZ9State *s,const WlMainPlan *plan)
             stl_le_p(h+8,1);stl_le_p(h+12,p);stl_le_p(h+16,f->width);stl_le_p(h+20,f->height);
             stl_le_p(h+24,f->storage_height);stl_le_p(h+28,f->stride);stl_le_p(h+32,f->source_format);
             stl_le_p(h+36,m->packet_bytes[p]);stq_le_p(h+40,f->bytes[p]);stq_le_p(h+48,f->epoch);
-            stl_le_p(h+56,crc32(0,m->cache+(p?f->bytes[0]:0),f->bytes[p]));
+            uint32_t pcrc = video_main_dma_fastpath_enabled()
+                ? m->cache_plane_crc[p]
+                : (uint32_t)crc32(0, m->cache + (p ? f->bytes[0] : 0), f->bytes[p]);
+            stl_le_p(h+56,pcrc);
             stl_le_p(h+60,crc32(0,h,60));
             if (address_space_write(&address_space_memory,f->physical[p],MEMTXATTRS_UNSPECIFIED,h,sizeof(h))!=MEMTX_OK ||
                 address_space_write(&address_space_memory,f->physical[p]+WL_MAIN_HEADER,MEMTXATTRS_UNSPECIFIED,
@@ -334,6 +416,16 @@ static bool video_main_commit(NikonZ9State *s,const WlMainPlan *plan)
         }
         if (replaced) { old->valid=false;old->epoch=0; }
     }
+    for (unsigned p = 0; p < 2; p++) {
+        if (!m->dma_dec_valid[p]) { continue; }
+        for (unsigned q = 0; q < 2; q++) {
+            if (main_overlap(m->dma_dec_phys[p], m->dma_dec_stored[p],
+                             f->physical[q], f->stored[q])) {
+                m->dma_dec_valid[p] = false;
+                break;
+            }
+        }
+    }
     m->surface[plan->slot]=*f;m->surface[plan->slot].valid=true;
     WlMainProduction *record=&m->history[m->frames%G_N_ELEMENTS(m->history)];
     *record=(WlMainProduction){.time_ns=qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
@@ -346,29 +438,115 @@ static bool video_main_commit(NikonZ9State *s,const WlMainPlan *plan)
 static uint64_t video_main_physical_bytes(NikonZ9State *s,unsigned token,unsigned plane)
 { return s->video_main->surface[token-1].stored[plane]; }
 
-static bool video_main_read(NikonZ9State *s,unsigned token,unsigned plane,uint8_t **decoded)
+static bool video_main_read_view(NikonZ9State *s, unsigned token, unsigned plane,
+                                 bool allow_cache, const uint8_t **decoded_ro,
+                                 uint8_t **decoded_owned)
 {
-    const WlMainSurface *f=&s->video_main->surface[token-1];
-    if (!f->transported) { *decoded=NULL;return true; }
+    WlMainOutputState *m = s->video_main;
+    const WlMainSurface *f = &m->surface[token - 1];
+    *decoded_ro = NULL;
+    *decoded_owned = NULL;
+    if (!f->transported) {
+        return true;
+    }
     uint8_t h[WL_MAIN_HEADER];
-    if (address_space_read(&address_space_memory,f->physical[plane],MEMTXATTRS_UNSPECIFIED,h,sizeof(h))!=MEMTX_OK ||
-        memcmp(h,"WLUV0001",8) || ldl_le_p(h+8)!=1 || ldl_le_p(h+12)!=plane ||
-        ldl_le_p(h+16)!=f->width || ldl_le_p(h+20)!=f->height || ldl_le_p(h+24)!=f->storage_height ||
-        ldl_le_p(h+28)!=f->stride || ldl_le_p(h+32)!=f->source_format ||
-        (uint64_t)ldl_le_p(h+36)+WL_MAIN_HEADER!=f->stored[plane] ||
-        ldq_le_p(h+40)!=f->bytes[plane] || ldq_le_p(h+48)!=f->epoch ||
+    if (address_space_read(&address_space_memory, f->physical[plane], MEMTXATTRS_UNSPECIFIED, h, sizeof(h)) != MEMTX_OK ||
+        memcmp(h, "WLUV0001", 8) || ldl_le_p(h + 8) != 1 || ldl_le_p(h + 12) != plane ||
+        ldl_le_p(h + 16) != f->width || ldl_le_p(h + 20) != f->height || ldl_le_p(h + 24) != f->storage_height ||
+        ldl_le_p(h + 28) != f->stride || ldl_le_p(h + 32) != f->source_format ||
+        (uint64_t)ldl_le_p(h + 36) + WL_MAIN_HEADER != f->stored[plane] ||
+        ldq_le_p(h + 40) != f->bytes[plane] || ldq_le_p(h + 48) != f->epoch ||
         /* QEMU ldl_le_p returns signed int; zlib crc32 returns uLong.
          * Preserve the checksum's 32 bits before the LP64 comparison. */
-        (uint32_t)ldl_le_p(h+60)!=crc32(0,h,60)) { return false; }
-    g_autofree uint8_t *packet=g_malloc(f->stored[plane]-WL_MAIN_HEADER);
-    if (address_space_read(&address_space_memory,f->physical[plane]+WL_MAIN_HEADER,MEMTXATTRS_UNSPECIFIED,
-            packet,f->stored[plane]-WL_MAIN_HEADER)!=MEMTX_OK) { return false; }
-    uint8_t *body=g_malloc(f->bytes[plane]);uLongf size=f->bytes[plane];
-    if (uncompress(body,&size,packet,f->stored[plane]-WL_MAIN_HEADER)!=Z_OK ||
-        size!=f->bytes[plane] || crc32(0,body,size)!=(uint32_t)ldl_le_p(h+56)) {
-        g_free(body);return false;
+        (uint32_t)ldl_le_p(h + 60) != crc32(0, h, 60)) {
+        return false;
     }
-    *decoded=body;return true;
+    uint64_t payload_phys = f->physical[plane] + WL_MAIN_HEADER;
+    uint64_t payload_len = f->stored[plane] - WL_MAIN_HEADER;
+    bool use_cache = allow_cache && video_main_dma_fastpath_enabled();
+    if (use_cache && m->dma_dec_valid[plane] && m->dma_dec_buf[plane] &&
+        m->dma_dec_phys[plane] == f->physical[plane] &&
+        m->dma_dec_epoch[plane] == f->epoch &&
+        m->dma_dec_stored[plane] == f->stored[plane] &&
+        m->dma_dec_bytes[plane] == f->bytes[plane] &&
+        memcmp(m->dma_dec_hdr[plane], h, WL_MAIN_HEADER) == 0) {
+        uint8_t probe[WL_MAIN_DMA_PROBE_MAX];
+        size_t probe_len = 0;
+        if (video_main_dma_read_probe(payload_phys, payload_len, probe, &probe_len) &&
+            probe_len == m->dma_dec_probe_len[plane] &&
+            (probe_len == 0 || memcmp(probe, m->dma_dec_probe[plane], probe_len) == 0)) {
+            m->dma_dec_hits++;
+            *decoded_ro = m->dma_dec_buf[plane];
+            return true;
+        }
+        m->dma_dec_valid[plane] = false;
+    }
+    g_autofree uint8_t *packet = g_malloc(payload_len);
+    if (address_space_read(&address_space_memory, payload_phys, MEMTXATTRS_UNSPECIFIED,
+                           packet, payload_len) != MEMTX_OK) {
+        return false;
+    }
+    uint8_t *body = NULL;
+    if (use_cache) {
+        if (m->dma_dec_cap[plane] < f->bytes[plane]) {
+            g_free(m->dma_dec_buf[plane]);
+            m->dma_dec_buf[plane] = g_malloc(f->bytes[plane]);
+            m->dma_dec_cap[plane] = f->bytes[plane];
+        }
+        body = m->dma_dec_buf[plane];
+    } else {
+        body = g_malloc(f->bytes[plane]);
+    }
+    uLongf size = f->bytes[plane];
+    if (uncompress(body, &size, packet, payload_len) != Z_OK ||
+        size != f->bytes[plane] || crc32(0, body, size) != (uint32_t)ldl_le_p(h + 56)) {
+        if (use_cache) {
+            m->dma_dec_valid[plane] = false;
+        } else {
+            g_free(body);
+        }
+        return false;
+    }
+    if (use_cache) {
+        m->dma_dec_phys[plane] = f->physical[plane];
+        m->dma_dec_epoch[plane] = f->epoch;
+        m->dma_dec_stored[plane] = f->stored[plane];
+        m->dma_dec_bytes[plane] = f->bytes[plane];
+        memcpy(m->dma_dec_hdr[plane], h, WL_MAIN_HEADER);
+        if (payload_len <= WL_MAIN_DMA_PROBE_MAX) {
+            if (payload_len) {
+                memcpy(m->dma_dec_probe[plane], packet, payload_len);
+            }
+            m->dma_dec_probe_len[plane] = (size_t)payload_len;
+        } else {
+            uint64_t mid = (payload_len - WL_MAIN_DMA_PROBE_CHUNK) / 2;
+            uint64_t tail = payload_len - WL_MAIN_DMA_PROBE_CHUNK;
+            memcpy(m->dma_dec_probe[plane], packet, WL_MAIN_DMA_PROBE_CHUNK);
+            memcpy(m->dma_dec_probe[plane] + WL_MAIN_DMA_PROBE_CHUNK,
+                   packet + mid, WL_MAIN_DMA_PROBE_CHUNK);
+            memcpy(m->dma_dec_probe[plane] + 2 * WL_MAIN_DMA_PROBE_CHUNK,
+                   packet + tail, WL_MAIN_DMA_PROBE_CHUNK);
+            m->dma_dec_probe_len[plane] = WL_MAIN_DMA_PROBE_MAX;
+        }
+        m->dma_dec_valid[plane] = true;
+        m->dma_dec_misses++;
+        *decoded_ro = body;
+    } else {
+        *decoded_ro = body;
+        *decoded_owned = body;
+    }
+    return true;
+}
+
+static bool G_GNUC_UNUSED video_main_read(NikonZ9State *s, unsigned token, unsigned plane, uint8_t **decoded)
+{
+    const uint8_t *ro = NULL;
+    uint8_t *owned = NULL;
+    if (!video_main_read_view(s, token, plane, false, &ro, &owned)) {
+        return false;
+    }
+    *decoded = owned;
+    return true;
 }
 
 
@@ -380,12 +558,13 @@ static int video_main_dma_snapshot(NikonZ9State *s,uint64_t source,uint64_t span
     uint8_t **snapshot,uint64_t *backing,uint64_t *stored)
 {
     if (!s->video_main_model) { return 0; }
-    bool reader=(main_register(s,0x15661000)&1)||(main_register(s,0x15661400)&1);
+    bool reader=(main_register(s,0x15661000)&1)||(main_register(s,0x15661400)&1)||
+        (main_register(s,0x15661800)&1)||(main_register(s,0x15661c00)&1);
     bool declared=false;unsigned declarations=0,matches=0,token=0,selected_plane=0;
     uint64_t selected_offset=0;
     for (unsigned k=0;k<G_N_ELEMENTS(main_table_bases);k++) {
         uint32_t table=main_table_bases[k];
-        if ((table==0x15661000)!=reader) { continue; }
+        if ((table>=0x15661000)!=reader) { continue; }
         for (unsigned plane=0;plane<2;plane++) {
             uint32_t pb=table+plane*0x400;
             for (unsigned row=0;row<8;row++) {
@@ -412,8 +591,9 @@ static int video_main_dma_snapshot(NikonZ9State *s,uint64_t source,uint64_t span
     }
     if (matches!=1 || declarations!=1) { return declared ? -1 : 0; }
     const WlMainSurface *f=&s->video_main->surface[token-1];
-    g_autofree uint8_t *decoded=NULL;
-    if (!video_main_read(s,token,selected_plane,&decoded)) { return -1; }
+    const uint8_t *decoded=NULL;
+    g_autofree uint8_t *decoded_owned=NULL;
+    if (!video_main_read_view(s,token,selected_plane,true,&decoded,&decoded_owned)) { return -1; }
     uint8_t *body=g_malloc(span);
     if (decoded) { memcpy(body,decoded+selected_offset,span); }
     else if (address_space_read(&address_space_memory,f->physical[selected_plane]+selected_offset,

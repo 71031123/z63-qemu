@@ -214,6 +214,26 @@ Notes:
   `media_verification` object for video-track evidence; do not interpret the overall
   `movie` check failure as “recording did not happen”.
 
+### Standalone C2.01 movie probe
+
+`tools/regression/movie_c201_probe.py` runs the same PTP `0x9435(1)/0x920A/0x920B`
+recording flow as the `movie` case but prints the `152C`/`1530` ACK counters and the
+C2.00 PA word (`0xa03d817b0`) it observed, and writes a JSON report. It is useful
+when investigating C2.01 movie-LiveView readiness:
+
+```bash
+python3 tools/regression/movie_c201_probe.py \
+    --qemu-bin build/qemu-system-aarch64 \
+    --lab-dir . --q-dir . \
+    --assets-dir /path/to/c201_assets \
+    --out /tmp/movie_c201_probe.json
+```
+
+The asset directory needs the same `bios.bi`, `loader.bin`, `mcu.bi`, `bars.raw`,
+`nand.img` and `snor.bin` layout as `stage-assets/`. Like `movie`, the probe does
+not inject audio, so `media_verifier` reports the audio stream as silent
+(`media_pass=0/1`) while the video track is valid.
+
 ### Dual-version comparison (C2.00 vs C2.01)
 
 Each asset directory needs `bios.bi`, `loader.bin`, `mcu.bi`, `bars.raw`, `nand.img`,

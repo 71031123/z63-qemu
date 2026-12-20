@@ -28,7 +28,7 @@ firmware assets; they are not real-camera results.
 | 3-shot 14-bit NEF burst | `true_14bit=3`, `media_pass=3/3`, `fake_43MB=0`, all sizes 19,023,703 B | Both versions |
 | SD write | 2 JPEG files (`DSC_7245/7246.JPG`, 774,825 B each); `media_pass=2/2`; no unmapped | Both versions |
 | Dual CF+SD | Storage IDs `0x10001`/`0x20001`, slot-2 backup (`0xD148=1`), `0x9207=0x2001`, one JPEG per card, `media_pass=1/1` | Both versions |
-| 16:9 4K movie recording | C2.00 `GJC_7245.MOV` 2,098,300 B / 291 frames; C2.01 2,080,513 B / 288 frames; HEVC Main 10, 3840×2160, 60 fps, non-black | PTP `0x9435(1)/0x920A/0x920B`; audio stream silent because test does not inject audio |
+| 16:9 4K movie recording | C2.00 `GJC_7245.MOV` 2,098,300 B / 291 frames; C2.01 2,080,513 B / 288 frames; HEVC Main 10, 3840×2160, 60 fps, non-black | PTP `0x9435(1)/0x920A/0x920B`; audio stream silent because test does not inject audio. C2.01 readiness uses the `152C/1530` ACK counters; the standalone probe `tools/regression/movie_c201_probe.py` records the same flow |
 
 ### 1.3 Debug and stability
 

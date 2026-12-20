@@ -26,10 +26,13 @@ on both C2.00 and C2.01 firmware assets. Exact commands and prerequisites are in
 | USB / PTP | DWC3 device + USB/IP PTP, `VID:PID=04b0:0454`, `OpenSession`, `GetDeviceInfo` 645 bytes. |
 | Still capture | JPEG 774,825 B (6048×4032); single 14-bit lossless NEF 19,023,703 B; 3-shot 14-bit NEF burst (all 19,023,703 B); independent `media_verifier` passes. |
 | Storage | SD-only write: 2 JPEG files; dual CF+SD: two storage IDs, slot-2 backup (`0xD148`), one JPEG on each card. |
-| Movie LiveView / recording | Movie LiveView (152C/1530 ACK handshake). 16:9 4K recording via PTP `0x9435(1)/0x920A/0x920B`: **C2.00** `GJC_7245.MOV` 2,098,300 B / 291 frames, **C2.01** `GJC_7245.MOV` 2,080,513 B / 288 frames; HEVC Main 10, 3840×2160, 60 fps, decoded non-black. |
+| Movie LiveView / recording | Movie LiveView (152C/1530 ACK handshake). 16:9 4K recording via PTP `0x9435(1)/0x920A/0x920B`: **C2.00** `GJC_7245.MOV` 2,098,300 B / 291 frames, **C2.01** `GJC_7245.MOV` 2,080,513 B / 288 frames; HEVC Main 10, 3840×2160, 60 fps, decoded non-black. C2.01 readiness uses the `152C/1530 ACK` counters (the C2.00 PA word `0xa03d817b0 == 2` reads 0 on C2.01); the standalone probe `tools/regression/movie_c201_probe.py` prints those counters. |
 | Debug | GDB stub reply `$T05thread:01;#07`; TCG plugins `libz63ftrace.so` and `libz63watch.so` load and trace. |
 | Stability | 600 s / 40-cycle menu/playback/half-press stress loop: no deadlock, non-black frames, rc=0 on both versions. |
 | Regression harness | Tier 1 repo contracts; Tier 2 4/4 (SDHCI hotplug, GDB stub, ftrace, watch); `--inject-fail` red→green (3/4 FAIL, rc=1); dual-version 11-case matrix 26/26 after serial reruns of two load-jitter cases. |
+
+
+The C2.01 movie figure was first recorded with the standalone probe `tools/regression/movie_c201_probe.py` (ACK-based readiness); the same ACK criterion is now part of `tools/regression/tier3_guest_acceptance.py`, so `--cases movie` works on both firmware versions.
 
 ### Known limits and non-goals
 

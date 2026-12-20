@@ -2,7 +2,7 @@
 import re, os, sys, struct
 sys.path.insert(0, os.path.dirname(__file__))
 import egmem
-DC = '/Users/admin/LiBr/claude-work/dc'
+DC = os.environ.get('Z63_DC', '.')
 D = 0x9BD60F000
 def src(a):
     p = os.path.join(DC, '%x.c' % a)

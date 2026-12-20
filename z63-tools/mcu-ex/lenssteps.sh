@@ -3,7 +3,7 @@
 # record which connect-sequence steps the EXPEED runs (breakpoint on the engine's start call
 # 0x4107d810, x1 = the step's done function) and print them as step numbers, then the last
 # lens frames. Runs on exapfs in claude/lens (run.sh, ../rspbrk.py, steps table steps.txt).
-cd /Volumes/ExAPFS/z63-run/claude/lens
+cd "${Z63_LAB:-.}/claude/lens"
 MX="lens=on,lens-replies=$2" HOLD=1 ./run.sh $1 0
 sleep 2
 python3 ../rspbrk.py 41270 ${3:-40} 0x4107d810 > $1.brk 2>&1

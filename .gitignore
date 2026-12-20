@@ -20,3 +20,10 @@ GTAGS
 *.swp
 *.patch
 *.gcov
+# Local emulator inputs / outputs (never commit firmware or card images)
+__pycache__/
+/stage-assets/
+/assets/
+/run/
+/firmware/
+*.bi

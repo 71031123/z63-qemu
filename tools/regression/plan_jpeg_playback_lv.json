@@ -1,0 +1,372 @@
+{
+  "name": "reg_jpeg_playback_lv",
+  "why": "Derived from proven plan_raw_lossless_v3.json with quality kept as JPEG (skipping e9_to_raw_only down-9) + d6=Electronic Shutter.",
+  "steps": [
+    {
+      "k": "wait",
+      "cond": "live",
+      "timeout": 60,
+      "tag": "live_ready",
+      "abort": true
+    },
+    {
+      "k": "sleep",
+      "s": 6,
+      "tag": "settle6"
+    },
+    {
+      "k": "menuget",
+      "hold": 1.5,
+      "settle": 1.5,
+      "timeout": 25,
+      "tag": "menu1"
+    },
+    {
+      "k": "menuget",
+      "hold": 1.5,
+      "settle": 1.5,
+      "timeout": 20,
+      "tag": "menu2",
+      "if_not": "menu_open"
+    },
+    {
+      "k": "wait",
+      "cond": "menu",
+      "timeout": 12,
+      "tag": "menu_ready",
+      "abort": true
+    },
+    {
+      "k": "key",
+      "name": "left",
+      "hold": 0.12,
+      "settle": 1.4,
+      "tag": "e9_focus_rail"
+    },
+    {
+      "k": "gototab",
+      "n": 0,
+      "max": 12,
+      "tag": "e9_tab_photo",
+      "abort": true
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.0,
+      "tag": "e9_enter_list"
+    },
+    {
+      "k": "untilsha",
+      "key": "down",
+      "tag": "e9_to_rawrec",
+      "abort": true,
+      "targets": [
+        "2e17844a"
+      ],
+      "max": 14,
+      "settle": 1.6
+    },
+    {
+      "k": "shot",
+      "tag": "e9_rawrec_row"
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.2,
+      "tag": "e9_open_rawrec"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_rawrec_menu"
+    },
+    {
+      "k": "key",
+      "name": "up",
+      "hold": 0.12,
+      "settle": 1.4,
+      "tag": "e9_pick_lossless"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_lossless_hl"
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.0,
+      "tag": "e9_confirm_lossless"
+    },
+    {
+      "k": "sleep",
+      "s": 2.0,
+      "tag": "e9_lossless_settle"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_lossless_done"
+    },
+    {
+      "k": "key",
+      "name": "up",
+      "hold": 0.12,
+      "settle": 1.3,
+      "tag": "e9_up1"
+    },
+    {
+      "k": "key",
+      "name": "up",
+      "hold": 0.12,
+      "settle": 1.3,
+      "tag": "e9_up2"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_quality_row"
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.0,
+      "tag": "e9_open_group"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_group"
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.2,
+      "tag": "e9_open_values"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_values_start"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_raw_highlight"
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.2,
+      "tag": "e9_select_raw"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_after_select_raw"
+    },
+    {
+      "k": "keys",
+      "value": "half",
+      "tag": "e9_exit1_half"
+    },
+    {
+      "k": "sleep",
+      "s": 2.0,
+      "tag": "e9_exit1_hold"
+    },
+    {
+      "k": "keys",
+      "value": "",
+      "tag": "e9_exit1_rel"
+    },
+    {
+      "k": "wait",
+      "cond": "live",
+      "timeout": 30,
+      "tag": "e9_back_live1",
+      "abort": true
+    },
+    {
+      "k": "menuget",
+      "hold": 1.5,
+      "settle": 1.5,
+      "timeout": 25,
+      "tag": "menu3"
+    },
+    {
+      "k": "menuget",
+      "hold": 1.5,
+      "settle": 1.5,
+      "timeout": 20,
+      "tag": "menu4",
+      "if_not": "menu_open"
+    },
+    {
+      "k": "wait",
+      "cond": "menu",
+      "timeout": 12,
+      "tag": "menu_ready2",
+      "abort": true
+    },
+    {
+      "k": "key",
+      "name": "left",
+      "hold": 0.12,
+      "settle": 1.4,
+      "tag": "e9_focus_rail2"
+    },
+    {
+      "k": "gototab",
+      "n": 2,
+      "max": 12,
+      "tag": "e9_tab_custom",
+      "abort": true
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.0,
+      "tag": "e9_enter_custom"
+    },
+    {
+      "k": "advance",
+      "n": 3,
+      "key": "down",
+      "stable": 6,
+      "timeout": 6,
+      "extra": 4,
+      "tag": "e9_to_sect_c",
+      "abort": true
+    },
+    {
+      "k": "shot",
+      "tag": "e9_sect_c"
+    },
+    {
+      "k": "assertsha",
+      "targets": [
+        "65d411fb"
+      ],
+      "tag": "assert_anchor_c"
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.0,
+      "tag": "e9_enter_d"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_entry_d"
+    },
+    {
+      "k": "assertsha",
+      "targets": [
+        "3580479d"
+      ],
+      "tag": "assert_entry_c1"
+    },
+    {
+      "k": "untilsha",
+      "key": "down",
+      "targets": [
+        "e38c947a"
+      ],
+      "max": 14,
+      "settle": 1.6,
+      "tag": "e9_seek_d6",
+      "abort": true
+    },
+    {
+      "k": "shot",
+      "tag": "e9_d6_row"
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.0,
+      "tag": "e9_open_d6_opts"
+    },
+    {
+      "k": "sleep",
+      "s": 1.5,
+      "tag": "e9_opts_settle"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_opts_open"
+    },
+    {
+      "k": "assertsha",
+      "targets": [
+        "e8f6ec19"
+      ],
+      "tag": "assert_d6_opts"
+    },
+    {
+      "k": "advance",
+      "n": 3,
+      "key": "down",
+      "stable": 6,
+      "timeout": 6,
+      "extra": 4,
+      "tag": "e9_to_es",
+      "abort": true
+    },
+    {
+      "k": "shot",
+      "tag": "e9_es_option"
+    },
+    {
+      "k": "key",
+      "name": "ok",
+      "hold": 0.15,
+      "settle": 2.0,
+      "tag": "e9_confirm_es"
+    },
+    {
+      "k": "sleep",
+      "s": 3.0,
+      "tag": "e9_confirm_settle"
+    },
+    {
+      "k": "shot",
+      "tag": "e9_d6_es"
+    },
+    {
+      "k": "keys",
+      "value": "half",
+      "tag": "e9_exit2_half"
+    },
+    {
+      "k": "sleep",
+      "s": 2.0,
+      "tag": "e9_exit2_hold"
+    },
+    {
+      "k": "keys",
+      "value": "",
+      "tag": "e9_exit2_rel"
+    },
+    {
+      "k": "wait",
+      "cond": "live",
+      "timeout": 30,
+      "tag": "e9_back_live2",
+      "abort": true
+    },
+    {
+      "k": "shot",
+      "tag": "e9_ready_shoot"
+    },
+    {
+      "k": "mark",
+      "tag": "arm_jpeg_only",
+      "note": "quality=JPEG, d6=ES, LiveView up; PTP capture next"
+    }
+  ]
+}

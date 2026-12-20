@@ -1,12 +1,12 @@
 #!/bin/sh
 # lens/hotplug.sh <name>: boot with no lens (PG0 high), then put a lens on / take it off / on
 # again through qom-set mcu-pins, marking the log line at each step in <name>.steps.
-D=/Volumes/ExAPFS/z63-run/claude/lens
+D=${Z63_LAB:-.}/claude/lens
 cd $D
 MX="mcu-pins=D13=1,,G0=1${MX:+,$MX}" HOLD=1 ./run.sh $1 0
 qmp() { python3 - "$1" <<'PY'
-import json, socket, sys
-s = socket.socket(socket.AF_UNIX); s.connect('/Volumes/ExAPFS/z63-run/claude/lens/qmp.sock')
+import json, os, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(os.environ.get('Z63_LAB', '.') + '/claude/lens/qmp.sock')
 f = s.makefile('rw')
 f.readline(); f.write('{"execute":"qmp_capabilities"}\n'); f.flush(); f.readline()
 f.write(json.dumps({"execute": "qom-set", "arguments": {"path": "/machine", "property": "mcu-pins", "value": sys.argv[1]}}) + '\n'); f.flush()

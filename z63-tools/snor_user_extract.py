@@ -12,7 +12,7 @@ and sequence resources -- and PTP service 0xF032 cannot read them either,
 because its blocklist covers 0x40000000-0x48000000 exactly.
 
 A **full NOR dump taken from a body** does contain them, and that is what
-this reads. `/Users/admin/LiBr/nikon/ida/z63_eg.elf` is one: its single LOAD
+this reads. `/path/to/z63_eg.elf` is one: its single LOAD
 segment spans 0x40160000-0x47fffff0, so it holds the whole window rather than
 just the package component, which is why it is 132 MB against the package's
 88.8 MB. The content is unmistakably real -- `ENDM` trailers exactly where the

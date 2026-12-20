@@ -6,7 +6,10 @@
 set -e
 cd "$(dirname "$0")"
 
-EG=${EG:-/Users/libr/Desktop/life/nikon/out/z63/Z6_3_0200_modules/eg2010_0200i1.bi}
+if [ -z "${EG:-}" ]; then
+    echo 'error: set EG=/path/to/eg2010_0200i1.bi (C2.00) or eg2010_0201i0.bi (C2.01)' >&2
+    exit 2
+fi
 QEMU=${QEMU:-./build/qemu-system-aarch64}
 EXTRA="-serial stdio -monitor none -display none"
 DEBUG=""

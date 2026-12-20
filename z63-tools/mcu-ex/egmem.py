@@ -1,6 +1,6 @@
 # egmem.py -- read z63_eg.elf by virtual address (ELF64 program headers)
 import struct, sys
-F = '/Users/admin/LiBr/nikon/idb/z63_eg.elf'
+F = os.environ.get('Z63_EG_ELF', 'z63_eg.elf')
 _d = open(F, 'rb').read()
 _ph = []
 phoff, = struct.unpack_from('<Q', _d, 0x20); phentsz, phnum = struct.unpack_from('<HH', _d, 0x36)

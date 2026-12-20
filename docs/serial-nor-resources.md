@@ -227,7 +227,7 @@ owns ROMRAM, and its other functions are where the setter will be.
 
 The update package genuinely contains only `eg` and `li`, and the partition
 table proves it. But **a full NOR dump from a body was already in the tree**:
-`/Users/admin/LiBr/nikon/ida/z63_eg.elf`, the IDA input, has a single LOAD
+`/path/to/z63_eg.elf`, the IDA input, has a single LOAD
 segment spanning **0x40160000-0x47fffff0** -- the whole window, not just the
 package component, which is why it is 132 MB against the package's 88.8 MB.
 

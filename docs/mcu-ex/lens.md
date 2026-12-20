@@ -194,7 +194,7 @@ PD15 到底接到哪里还没定（§9）。
 ## 8. 过程（QEMU 验证）
 
 运行脚本在 `z63-tools/mcu-ex/`（`run.sh`、`hotplug.sh`、`m4mem.py`，exapfs 上
-`/Volumes/ExAPFS/z63-run/claude/lens/`）。运行时用 `qom-set /machine mcu-pins G0=0|1` 装上/拔下镜头
+`$Z63_LAB/claude/lens/`）。运行时用 `qom-set /machine mcu-pins G0=0|1` 装上/拔下镜头
 （nikon-z63.c 本次改动：mcu-pins 现在可以在运行时设置）。
 
 **开机，悬空（相当于装着镜头）**：

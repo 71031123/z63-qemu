@@ -1,0 +1,3 @@
+{"name":"b1_min","why":"B1: minimal plan (wait live + settle) so captures use PTP 0x9207 without brittle UI menu navigation. Tests whether default quality already yields lossless14 NEF per shot under contention.","steps":[
+{"k":"wait","cond":"live","timeout":60,"tag":"live_ready","abort":true},
+{"k":"sleep","s":6,"tag":"settle6"}]}
